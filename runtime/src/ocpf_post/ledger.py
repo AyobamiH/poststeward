@@ -31,11 +31,22 @@ def _transaction_file(path: Path) -> Path:
 
 def _segment_files(path: Path) -> list[Path]:
     root = _segments_dir(path)
+    if root.is_symlink():
+        raise LedgerIntegrityError(f"Unexpected ledger segment directory: {path.name}")
     if not root.exists():
         return []
-    files = sorted(p for p in root.iterdir() if p.is_file() and p.suffix == ".jsonl")
+    if not root.is_dir():
+        raise LedgerIntegrityError(f"Unexpected ledger segment directory: {path.name}")
+    files = sorted(p for p in root.iterdir() if p.suffix == ".jsonl")
     if len(files) > MAX_SEGMENTS:
         raise LedgerIntegrityError(f"Ledger has too many segments: {path.name}")
+    # A visible numbered gap or noncanonical entry must not erase historical
+    # consequence evidence. This detects leading/interior gaps, not loss of
+    # the last/all segments without an independent durable manifest.
+    for number, segment in enumerate(files, start=1):
+        if (segment.name != f"{number:08d}.jsonl"
+                or segment.is_symlink() or not segment.is_file()):
+            raise LedgerIntegrityError(f"Invalid or missing numbered ledger segment: {path.name}")
     return files
 
 
@@ -113,6 +124,7 @@ def append_jsonl_if(path: Path, select: Callable[[], dict[str, Any] | None]) -> 
     with ledger_lock(path):
         if _transaction_file(path).exists():
             raise LedgerIntegrityError(f"Ledger segmentation recovery required: {path.name}")
+        _segment_files(path)
         value = select()
         if value is None:
             return False
@@ -220,13 +232,9 @@ def segmentation_status(path: Path) -> dict[str, Any]:
 
 def _next_segment_name(path: Path) -> str:
     existing = _segment_files(path)
-    number = 1
-    if existing:
-        try:
-            number = max(int(p.stem) for p in existing) + 1
-        except ValueError as exc:
-            raise LedgerIntegrityError(f"Unexpected ledger segment name: {path.name}") from exc
-    return f"{number:08d}.jsonl"
+    if len(existing) >= MAX_SEGMENTS:
+        raise LedgerIntegrityError(f"Ledger segment limit reached: {path.name}")
+    return f"{len(existing) + 1:08d}.jsonl"
 
 
 def _load_transaction(path: Path) -> dict[str, Any]:
@@ -319,6 +327,7 @@ def segment_jsonl(
                 "ledger": path.name,
                 "reason": "segmentation_recovery_required",
             }
+        _segment_files(path)
         if not path.exists():
             return {
                 "schema_version": 1,

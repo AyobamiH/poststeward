@@ -682,6 +682,91 @@ class ConditionalLedgerIntegrityTests(unittest.TestCase):
                 append_jsonl_if(path, lambda: {"id": 3})
             self.assertEqual(path.read_bytes(), damaged)
 
+    def test_numbered_history_gap_cannot_hide_a_terminal_receipt(self):
+        import json
+        from pathlib import Path
+        from unittest.mock import Mock
+        from ocpf_post import ledger, state
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "publish-receipts.jsonl"
+            other = {"campaign": "other", "provider": "x", "account_id": "A",
+                     "status": "published_verified"}
+            target = dict(other, campaign="target")
+            rows = [other, target] + [other] * 999
+            path.write_text("".join(json.dumps(row) + "\n" for row in rows))
+            for index in range(3):
+                review = ledger.segment_jsonl(path, keep_lines=1000)
+                ledger.segment_jsonl(path, keep_lines=1000, apply=True,
+                                     expected_sha256=review["review_sha256"])
+                if index < 2:
+                    ledger.append_jsonl(path, other)
+                    rows.append(other)
+            root = ledger._segments_dir(path)
+            self.assertEqual([p.name for p in sorted(root.glob("*.jsonl"))],
+                             ["00000001.jsonl", "00000002.jsonl", "00000003.jsonl"])
+            with patch.object(state, "receipts_file", return_value=path):
+                self.assertEqual(state.terminal_effect_receipt("target", "x", "A"), target)
+                for name in ("00000002.jsonl", "00000001.jsonl"):
+                    with self.subTest(missing=name):
+                        segment = root / name
+                        saved = Path(tmp) / name
+                        segment.rename(saved)
+                        active = path.read_bytes()
+                        selector = Mock(return_value=other)
+                        try:
+                            with self.assertRaises(ledger.LedgerIntegrityError):
+                                state.terminal_effect_receipt("target", "x", "A")
+                            with self.assertRaises(ledger.LedgerIntegrityError):
+                                ledger.append_jsonl_if(path, selector)
+                            selector.assert_not_called()
+                            with self.assertRaises(ledger.LedgerIntegrityError):
+                                ledger.append_jsonl(path, other)
+                            with self.assertRaises(ledger.LedgerIntegrityError):
+                                ledger.segment_jsonl(path, keep_lines=1000)
+                            self.assertEqual(path.read_bytes(), active)
+                        finally:
+                            saved.rename(segment)
+                self.assertEqual(state.terminal_effect_receipt("target", "x", "A"), target)
+            self.assertEqual(ledger.read_jsonl(path), rows)
+
+    def test_unexpected_segment_name_and_nonregular_entries_fail_closed(self):
+        from pathlib import Path
+        from ocpf_post import ledger
+        for kind in ("noncanonical", "directory", "symlink"):
+            with self.subTest(kind=kind), tempfile.TemporaryDirectory() as tmp:
+                path = Path(tmp) / "events.jsonl"
+                path.write_text('{"id":2}\n')
+                root = ledger._segments_dir(path)
+                root.mkdir()
+                if kind == "noncanonical":
+                    (root / "1.jsonl").write_text('{"id":1}\n')
+                elif kind == "directory":
+                    (root / "00000001.jsonl").mkdir()
+                else:
+                    other = Path(tmp) / "fixture.jsonl"
+                    other.write_text('{"id":1}\n')
+                    (root / "00000001.jsonl").symlink_to(other)
+                with self.assertRaises(ledger.LedgerIntegrityError):
+                    ledger.read_jsonl(path)
+                with self.assertRaises(ledger.LedgerIntegrityError):
+                    ledger.append_jsonl(path, {"id":3})
+                self.assertEqual(path.read_text(), '{"id":2}\n')
+
+    def test_segment_limit_does_not_commit_unreadable_history(self):
+        from pathlib import Path
+        from ocpf_post import ledger
+        with tempfile.TemporaryDirectory() as tmp, patch.object(ledger, "MAX_SEGMENTS", 1):
+            path = Path(tmp) / "events.jsonl"
+            path.write_text("".join('{"id":%d}\n' % i for i in range(1001)))
+            review = ledger.segment_jsonl(path, keep_lines=1000)
+            ledger.segment_jsonl(path, keep_lines=1000, apply=True,
+                                 expected_sha256=review["review_sha256"])
+            ledger.append_jsonl(path, {"id": 1001})
+            original = ledger.read_jsonl(path)
+            with self.assertRaises(ledger.LedgerIntegrityError):
+                ledger.segment_jsonl(path, keep_lines=1000)
+            self.assertEqual(ledger.read_jsonl(path), original)
+
     def test_stale_segmentation_review_refuses_after_conditional_append(self):
         from pathlib import Path
         from ocpf_post.ledger import append_jsonl, append_jsonl_if, segment_jsonl, read_jsonl
