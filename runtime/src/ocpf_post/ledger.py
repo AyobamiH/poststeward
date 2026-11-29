@@ -50,6 +50,13 @@ def _segment_files(path: Path) -> list[Path]:
     return files
 
 
+def _require_active_tail(path: Path, segments: list[Path]) -> None:
+    # Rotation replaces the active file atomically; an archived ledger must
+    # therefore never appear to be a fresh ledger with no active history.
+    if segments and (path.is_symlink() or not path.is_file()):
+        raise LedgerIntegrityError(f"Missing or invalid active ledger tail: {path.name}")
+
+
 def _sha256_bytes(value: bytes) -> str:
     return hashlib.sha256(value).hexdigest()
 
@@ -124,7 +131,7 @@ def append_jsonl_if(path: Path, select: Callable[[], dict[str, Any] | None]) -> 
     with ledger_lock(path):
         if _transaction_file(path).exists():
             raise LedgerIntegrityError(f"Ledger segmentation recovery required: {path.name}")
-        _segment_files(path)
+        _require_active_tail(path, _segment_files(path))
         value = select()
         if value is None:
             return False
@@ -191,9 +198,12 @@ def iter_jsonl(
         raise LedgerIntegrityError(f"Ledger segmentation recovery required: {path.name}")
     required_tuple = tuple(required)
     segments = _segment_files(path)
+    _require_active_tail(path, segments)
     try:
         handle = path.open("rb")
-    except FileNotFoundError:
+    except FileNotFoundError as exc:
+        if segments:
+            raise LedgerIntegrityError(f"Missing active ledger tail: {path.name}") from exc
         handle = None
     try:
         size = os.fstat(handle.fileno()).st_size if handle is not None else 0
@@ -255,11 +265,20 @@ def recover_segmentation(path: Path, *, apply: bool = False) -> dict[str, Any]:
     with ledger_lock(path):
         txn = _load_transaction(path)
         if not txn:
+            _require_active_tail(path, _segment_files(path))
             return {"schema_version": 1, "status": "not_required", "applied": False, "ledger": path.name}
         root = _segments_dir(path)
         pending = root / str(txn.get("pending_name"))
         final = root / str(txn.get("final_name"))
-        live_sha = _sha256_file(path) if path.exists() else _sha256_bytes(b"")
+        if path.is_symlink() or not path.is_file():
+            return {
+                "schema_version": 1,
+                "status": "blocked",
+                "applied": False,
+                "ledger": path.name,
+                "reason": "segmentation_state_not_reconcilable",
+            }
+        live_sha = _sha256_file(path)
         old_sha = txn.get("old_live_sha256")
         new_sha = txn.get("new_live_sha256")
         pending_sha = txn.get("pending_sha256")
@@ -327,7 +346,7 @@ def segment_jsonl(
                 "ledger": path.name,
                 "reason": "segmentation_recovery_required",
             }
-        _segment_files(path)
+        _require_active_tail(path, _segment_files(path))
         if not path.exists():
             return {
                 "schema_version": 1,

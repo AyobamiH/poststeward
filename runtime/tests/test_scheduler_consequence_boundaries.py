@@ -665,6 +665,107 @@ class SchedulerConsequenceBoundaryTests(unittest.TestCase):
 
 
 class ConditionalLedgerIntegrityTests(unittest.TestCase):
+    def test_missing_active_tail_cannot_hide_terminal_receipt_or_recreate_history(self):
+        import json
+        from pathlib import Path
+        from unittest.mock import Mock
+        from ocpf_post import ledger, state
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "publish-receipts.jsonl"
+            saved = path.with_suffix(".saved")
+            other = {"campaign": "other", "provider": "x", "account_id": "A",
+                     "status": "published_verified"}
+            target = dict(other, campaign="target")
+            rows = [other] * 1001 + [target]
+            path.write_text("".join(json.dumps(row) + "\n" for row in rows))
+            review = ledger.segment_jsonl(path, keep_lines=1000)
+            ledger.segment_jsonl(path, keep_lines=1000, apply=True,
+                                 expected_sha256=review["review_sha256"])
+            with patch.object(state, "receipts_file", return_value=path):
+                self.assertEqual(state.terminal_effect_receipt("target", "x", "A"), target)
+                path.rename(saved)
+                for kind in ("missing", "symlink", "directory"):
+                    with self.subTest(kind=kind):
+                        if kind == "symlink":
+                            path.symlink_to(saved)
+                        elif kind == "directory":
+                            path.mkdir()
+                        try:
+                            selector = Mock(return_value=other)
+                            with self.assertRaises(ledger.LedgerIntegrityError):
+                                state.terminal_effect_receipt("target", "x", "A")
+                            with self.assertRaises(ledger.LedgerIntegrityError):
+                                ledger.append_jsonl_if(path, selector)
+                            selector.assert_not_called()
+                            with self.assertRaises(ledger.LedgerIntegrityError):
+                                ledger.append_jsonl(path, other)
+                            with self.assertRaises(ledger.LedgerIntegrityError):
+                                ledger.segment_jsonl(path, keep_lines=1000)
+                            with self.assertRaises(ledger.LedgerIntegrityError):
+                                ledger.recover_segmentation(path)
+                            if kind == "missing":
+                                self.assertFalse(path.exists())
+                        finally:
+                            if path.is_symlink():
+                                path.unlink()
+                            elif path.is_dir():
+                                path.rmdir()
+                saved.rename(path)
+                self.assertEqual(state.terminal_effect_receipt("target", "x", "A"), target)
+            self.assertEqual(ledger.read_jsonl(path), rows)
+            ledger.append_jsonl(path, other)
+            self.assertEqual(ledger.read_jsonl(path), rows + [other])
+
+    def test_missing_active_tail_cannot_clear_interrupted_rotation_marker(self):
+        from pathlib import Path
+        from ocpf_post import ledger
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "events.jsonl"
+            saved = path.with_suffix(".saved")
+            rows = [{"id": i} for i in range(1002)]
+            path.write_text("".join('{"id":%d}\n' % i for i in range(1002)))
+            review = ledger.segment_jsonl(path, keep_lines=1000)
+            replace = os.replace
+            def interrupt(source, destination):
+                if str(source).endswith(".pending"):
+                    raise OSError("injected interruption")
+                return replace(source, destination)
+            with patch.object(ledger.os, "replace", side_effect=interrupt):
+                with self.assertRaises(OSError):
+                    ledger.segment_jsonl(path, keep_lines=1000, apply=True,
+                                         expected_sha256=review["review_sha256"])
+            marker = ledger._transaction_file(path)
+            original = marker.read_bytes()
+            path.rename(saved)
+            try:
+                for kind in ("missing", "symlink", "directory"):
+                    if kind == "symlink":
+                        path.symlink_to(saved)
+                    elif kind == "directory":
+                        path.mkdir()
+                    try:
+                        for apply in (False, True):
+                            with self.subTest(kind=kind, apply=apply):
+                                result = ledger.recover_segmentation(path, apply=apply)
+                                self.assertEqual(result["status"], "blocked")
+                                self.assertFalse(result["applied"])
+                                self.assertEqual(marker.read_bytes(), original)
+                                if kind == "missing":
+                                    self.assertFalse(path.exists())
+                                elif kind == "symlink":
+                                    self.assertTrue(path.is_symlink())
+                                else:
+                                    self.assertTrue(path.is_dir())
+                    finally:
+                        if path.is_symlink():
+                            path.unlink()
+                        elif path.is_dir():
+                            path.rmdir()
+            finally:
+                saved.rename(path)
+            self.assertEqual(ledger.recover_segmentation(path, apply=True)["status"], "recovered")
+            self.assertEqual(ledger.read_jsonl(path), rows)
+
     def test_conditional_append_does_not_write_on_refusal_or_bad_tail(self):
         from pathlib import Path
         from ocpf_post.ledger import append_jsonl, append_jsonl_if, read_jsonl, LedgerIntegrityError
