@@ -97,6 +97,44 @@ class FinalPlatformHardeningTests(unittest.TestCase):
         self.assertEqual(verified["ledger_segmentation"]["publish-receipts.jsonl"]["segment_count"], 1)
 
     def test_interrupted_segmentation_fails_closed_then_rolls_back_pending_copy(self):
+        from ocpf_post import ledger
+
+        path = self.root / "state" / "publish-receipts.jsonl"
+        path.parent.mkdir(parents=True)
+        original = [self._receipt(index) for index in range(1005)]
+        path.write_text("".join(json.dumps(row) + "\n" for row in original), encoding="utf-8")
+        before = path.read_bytes()
+        review = state_registry.segment("receipts", keep_lines=1000)
+        replace = os.replace
+
+        def interrupt(source, destination):
+            if Path(destination) == path:
+                raise OSError("injected interruption before active replacement")
+            return replace(source, destination)
+
+        with patch.object(ledger.os, "replace", side_effect=interrupt):
+            with self.assertRaises(OSError):
+                state_registry.segment("receipts", keep_lines=1000, apply=True,
+                                       expected_sha256=review["review_sha256"])
+        root = path.with_name(path.name + ".segments")
+        marker = root / "SEGMENTATION.json"
+        pending = root / "00000001.jsonl.pending"
+        self.assertEqual(path.read_bytes(), before)
+        self.assertTrue(marker.is_file())
+        self.assertTrue(pending.is_file())
+        with self.assertRaises(LedgerIntegrityError):
+            list(iter_receipts())
+        preview = state_registry.segment_recover("receipts")
+        self.assertEqual(preview["status"], "recovery_preview")
+        self.assertEqual(preview["action"], "rollback_pending_segment")
+        self.assertEqual(state_registry.segment_recover("receipts", apply=True)["status"], "recovered")
+        self.assertEqual(path.read_bytes(), before)
+        self.assertEqual(list(iter_receipts()), original)
+        self.assertFalse(marker.exists())
+        self.assertFalse(pending.exists())
+        self.assertEqual(state_registry.segment_recover("receipts", apply=True)["status"], "not_required")
+
+    def test_invalid_segmentation_marker_preserves_recovery_evidence(self):
         path = self.root / "state" / "publish-receipts.jsonl"
         path.parent.mkdir(parents=True)
         row = self._receipt(1)
@@ -117,14 +155,13 @@ class FinalPlatformHardeningTests(unittest.TestCase):
         }), encoding="utf-8")
         with self.assertRaises(LedgerIntegrityError):
             list(iter_receipts())
-        preview = state_registry.segment_recover("receipts")
-        self.assertEqual(preview["status"], "recovery_preview")
-        self.assertEqual(preview["action"], "rollback_pending_segment")
-        applied = state_registry.segment_recover("receipts", apply=True)
-        self.assertEqual(applied["status"], "recovered")
-        self.assertEqual(list(iter_receipts()), [row])
-        self.assertFalse((root / "SEGMENTATION.json").exists())
-        self.assertFalse(pending.exists())
+        marker = root / "SEGMENTATION.json"
+        before = [item.read_bytes() for item in (path, pending, marker)]
+        for apply in (False, True):
+            self.assertEqual(state_registry.segment_recover("receipts", apply=apply)["status"], "blocked")
+            self.assertEqual([item.read_bytes() for item in (path, pending, marker)], before)
+        with self.assertRaises(LedgerIntegrityError):
+            list(iter_receipts())
 
     def test_inventory_never_decodes_credential_shaped_config_json(self):
         path = self.root / "config" / "threads-token.json"
