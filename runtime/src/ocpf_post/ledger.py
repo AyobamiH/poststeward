@@ -53,7 +53,11 @@ def _segment_files(path: Path) -> list[Path]:
 def _require_active_tail(path: Path, segments: list[Path]) -> None:
     # Rotation replaces the active file atomically; an archived ledger must
     # therefore never appear to be a fresh ledger with no active history.
-    if segments and (path.is_symlink() or not path.is_file()):
+    # A hard-linked active path can alias an archived segment, hiding the
+    # real tail and causing future appends to mutate immutable history.
+    if (path.is_symlink()
+            or (path.exists() and (not path.is_file() or path.stat().st_nlink != 1))
+            or (segments and not path.exists())):
         raise LedgerIntegrityError(f"Missing or invalid active ledger tail: {path.name}")
 
 
@@ -129,7 +133,7 @@ def append_jsonl_if(path: Path, select: Callable[[], dict[str, Any] | None]) -> 
     acquire its lock, or perform external effects. None means no transition.
     """
     with ledger_lock(path):
-        if _transaction_file(path).exists():
+        if _transaction_pending(path):
             raise LedgerIntegrityError(f"Ledger segmentation recovery required: {path.name}")
         _require_active_tail(path, _segment_files(path))
         value = select()
@@ -194,7 +198,7 @@ def iter_jsonl(
     before yielding any rows. Bound the active read to its captured size.
     """
     transaction = _transaction_file(path)
-    if transaction.exists():
+    if (transaction.exists() or transaction.is_symlink()):
         raise LedgerIntegrityError(f"Ledger segmentation recovery required: {path.name}")
     required_tuple = tuple(required)
     segments = _segment_files(path)
@@ -207,7 +211,7 @@ def iter_jsonl(
         handle = None
     try:
         size = os.fstat(handle.fileno()).st_size if handle is not None else 0
-        if transaction.exists() or _segment_files(path) != segments or transaction.exists():
+        if (transaction.exists() or transaction.is_symlink()) or _segment_files(path) != segments or (transaction.exists() or transaction.is_symlink()):
             raise LedgerIntegrityError(f"Ledger segmentation changed during read: {path.name}")
         for segment in segments:
             yield from _iter_one(segment, required=required_tuple, max_bytes=max_bytes)
@@ -235,7 +239,7 @@ def segmentation_status(path: Path) -> dict[str, Any]:
         "ledger": path.name,
         "segment_count": len(segments),
         "active_size": path.stat().st_size if path.exists() else 0,
-        "transaction_pending": transaction.exists(),
+        "transaction_pending": (transaction.exists() or transaction.is_symlink()),
         "segment_bytes": sum(p.stat().st_size for p in segments),
     }
 
@@ -247,30 +251,88 @@ def _next_segment_name(path: Path) -> str:
     return f"{len(existing) + 1:08d}.jsonl"
 
 
+def _transaction_pending(path: Path) -> bool:
+    marker = _transaction_file(path)
+    return marker.exists() or marker.is_symlink()
+
+
 def _load_transaction(path: Path) -> dict[str, Any]:
     marker = _transaction_file(path)
+    if marker.is_symlink() or (marker.exists() and not marker.is_file()):
+        raise LedgerIntegrityError(f"Invalid segmentation transaction: {path.name}")
     if not marker.exists():
         return {}
     try:
         value = json.loads(marker.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as exc:
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
         raise LedgerIntegrityError(f"Invalid segmentation transaction: {path.name}") from exc
-    if not isinstance(value, dict) or value.get("schema_version") != 1:
+    if not isinstance(value, dict) or type(value.get("schema_version")) is not int or value["schema_version"] != 1:
         raise LedgerIntegrityError(f"Invalid segmentation transaction: {path.name}")
     return value
+
+
+def _validate_recovery_content(path: Path, segment: Path, txn: dict[str, Any], *, old_live: bool) -> bool:
+    # Reconstruct the reviewed split and ordered original history without
+    # loading the entire ledger or accepting the marker as new authority.
+    old_hash = hashlib.sha256()
+    prefix_hash = hashlib.sha256()
+    tail_hash = hashlib.sha256()
+    moved = kept = 0
+    with path.open("rb") as live, segment.open("rb") as prefix:
+        for line in prefix:
+            if old_live and live.read(len(line)) != line:
+                return False
+            prefix_hash.update(line)
+            old_hash.update(line)
+            moved += len(line.splitlines())
+        for line in live:
+            tail_hash.update(line)
+            old_hash.update(line)
+            kept += len(line.splitlines())
+    review_payload = {
+        "ledger": path.name,
+        "old_live_sha256": old_hash.hexdigest(),
+        "prefix_sha256": prefix_hash.hexdigest(),
+        "new_live_sha256": tail_hash.hexdigest(),
+        "segment_name": txn["final_name"],
+        "moved_lines": moved,
+        "keep_lines": kept,
+    }
+    review = _sha256_bytes(json.dumps(review_payload, sort_keys=True, separators=(",", ":")).encode())
+    return (moved > 0 and 1_000 <= kept <= 1_000_000
+            and review_payload["old_live_sha256"] == txn["old_live_sha256"]
+            and review_payload["prefix_sha256"] == txn["pending_sha256"]
+            and review_payload["new_live_sha256"] == txn["new_live_sha256"]
+            and review == txn["review_sha256"])
 
 
 def recover_segmentation(path: Path, *, apply: bool = False) -> dict[str, Any]:
     """Finish or roll back an interrupted two-file segment commit."""
     with ledger_lock(path):
+        segments = _segment_files(path)
         txn = _load_transaction(path)
         if not txn:
-            _require_active_tail(path, _segment_files(path))
+            _require_active_tail(path, segments)
             return {"schema_version": 1, "status": "not_required", "applied": False, "ledger": path.name}
         root = _segments_dir(path)
-        pending = root / str(txn.get("pending_name"))
-        final = root / str(txn.get("final_name"))
-        if path.is_symlink() or not path.is_file():
+        final_name = txn.get("final_name")
+        pending_name = txn.get("pending_name")
+        next_name = f"{len(segments)+1:08d}.jsonl" if len(segments) < MAX_SEGMENTS else None
+        last_name = segments[-1].name if segments else None
+        if (not isinstance(final_name, str) or final_name not in (next_name, last_name)
+                or pending_name != final_name + ".pending"
+                or any(not isinstance(txn.get(key), str) or len(txn[key]) != 64
+                       or any(c not in "0123456789abcdef" for c in txn[key])
+                       for key in ("old_live_sha256", "new_live_sha256",
+                                   "pending_sha256", "review_sha256"))
+                or txn["old_live_sha256"] == txn["new_live_sha256"]):
+            raise LedgerIntegrityError(f"Invalid segmentation transaction metadata: {path.name}")
+        pending = root / pending_name
+        final = root / final_name
+        if (pending.is_symlink() or (pending.exists() and not pending.is_file())
+                or (final.exists() and pending.exists())):
+            raise LedgerIntegrityError(f"Conflicting segmentation files: {path.name}")
+        if path.is_symlink() or not path.is_file() or path.stat().st_nlink != 1:
             return {
                 "schema_version": 1,
                 "status": "blocked",
@@ -281,12 +343,16 @@ def recover_segmentation(path: Path, *, apply: bool = False) -> dict[str, Any]:
         live_sha = _sha256_file(path)
         old_sha = txn.get("old_live_sha256")
         new_sha = txn.get("new_live_sha256")
-        pending_sha = txn.get("pending_sha256")
-        if live_sha == old_sha:
+        if (live_sha == old_sha and final_name == next_name and not final.exists()
+                and (not pending.exists() or _validate_recovery_content(path, pending, txn, old_live=True))):
+            # Pending may already have been removed by an interrupted rollback.
+            # The verified original active file remains intact in that case.
             action = "rollback_pending_segment"
-        elif live_sha == new_sha and pending.exists() and _sha256_file(pending) == pending_sha:
+        elif (live_sha == new_sha and final_name == next_name and pending.exists()
+              and _validate_recovery_content(path, pending, txn, old_live=False)):
             action = "complete_segment_commit"
-        elif live_sha == new_sha and final.exists() and _sha256_file(final) == pending_sha:
+        elif (live_sha == new_sha and final_name == last_name and final.exists()
+              and _validate_recovery_content(path, final, txn, old_live=False)):
             action = "clear_completed_marker"
         else:
             return {
@@ -304,6 +370,12 @@ def recover_segmentation(path: Path, *, apply: bool = False) -> dict[str, Any]:
                 "ledger": path.name,
                 "action": action,
             }
+        # Persist the observed active pathname before changing recovery evidence.
+        state_fd = os.open(path.parent, os.O_RDONLY)
+        try:
+            os.fsync(state_fd)
+        finally:
+            os.close(state_fd)
         if action == "rollback_pending_segment":
             pending.unlink(missing_ok=True)
         elif action == "complete_segment_commit":
@@ -312,9 +384,11 @@ def recover_segmentation(path: Path, *, apply: bool = False) -> dict[str, Any]:
                 final.chmod(0o600)
             except OSError:
                 pass
-        _transaction_file(path).unlink(missing_ok=True)
         directory = os.open(root, os.O_RDONLY)
         try:
+            # Make the segment transition durable before removing recovery evidence.
+            os.fsync(directory)
+            _transaction_file(path).unlink(missing_ok=True)
             os.fsync(directory)
         finally:
             os.close(directory)
@@ -338,7 +412,7 @@ def segment_jsonl(
     if type(keep_lines) is not int or not 1_000 <= keep_lines <= 1_000_000:
         raise ValueError("keep_lines must be between 1000 and 1000000")
     with ledger_lock(path):
-        if _transaction_file(path).exists():
+        if _transaction_pending(path):
             return {
                 "schema_version": 1,
                 "status": "blocked",
@@ -402,6 +476,9 @@ def segment_jsonl(
         pending_name = final_name + ".pending"
         pending = root / pending_name
         final = root / final_name
+        if (pending.is_symlink() or (pending.exists() and
+                (not pending.is_file() or pending.stat().st_nlink != 1))):
+            raise LedgerIntegrityError(f"Invalid pending ledger segment: {path.name}")
 
         fd, tail_name = tempfile.mkstemp(prefix=path.name + ".", suffix=".tail", dir=path.parent)
         try:
@@ -410,10 +487,18 @@ def segment_jsonl(
                 handle.flush()
                 os.fsync(handle.fileno())
             Path(tail_name).chmod(0o600)
-            pending.write_bytes(prefix)
-            pending.chmod(0o600)
-            with pending.open("rb") as handle:
-                os.fsync(handle.fileno())
+            # A crash before the transaction marker can leave a regular orphan.
+            # Replace it with a fresh inode; never truncate a path that could
+            # alias immutable history or another file.
+            prefix_fd, prefix_name = tempfile.mkstemp(prefix=final_name + ".", suffix=".tmp", dir=root)
+            try:
+                with os.fdopen(prefix_fd, "wb") as handle:
+                    handle.write(prefix)
+                    handle.flush()
+                    os.fsync(handle.fileno())
+                os.replace(prefix_name, pending)
+            finally:
+                Path(prefix_name).unlink(missing_ok=True)
             marker = {
                 "schema_version": 1,
                 "old_live_sha256": review_payload["old_live_sha256"],
@@ -434,6 +519,13 @@ def segment_jsonl(
                 os.fsync(root_fd)
             finally:
                 os.close(root_fd)
+
+            # Persist the segment directory entry before replacing the active ledger.
+            state_fd = os.open(path.parent, os.O_RDONLY)
+            try:
+                os.fsync(state_fd)
+            finally:
+                os.close(state_fd)
 
             os.replace(tail_name, path)
             state_fd = os.open(path.parent, os.O_RDONLY)

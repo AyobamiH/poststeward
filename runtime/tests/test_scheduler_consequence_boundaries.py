@@ -665,6 +665,276 @@ class SchedulerConsequenceBoundaryTests(unittest.TestCase):
 
 
 class ConditionalLedgerIntegrityTests(unittest.TestCase):
+    def test_recovery_directory_barriers_preserve_evidence_until_durable(self):
+        import json
+        from pathlib import Path
+        from ocpf_post import ledger
+
+        for stage in ("old", "new", "final"):
+            for failure in (None, "parent", "segment"):
+                with self.subTest(stage=stage, failure=failure), tempfile.TemporaryDirectory() as tmp:
+                    root = Path(tmp)
+                    path = root / "events.jsonl"
+                    rows = [{"id": i} for i in range(2005)]
+                    path.write_text("".join(json.dumps(row) + "\n" for row in rows))
+                    review = ledger.segment_jsonl(path, keep_lines=2000)
+                    ledger.segment_jsonl(path, keep_lines=2000, apply=True,
+                                         expected_sha256=review["review_sha256"])
+                    review = ledger.segment_jsonl(path, keep_lines=1000)
+                    marker = ledger._transaction_file(path)
+                    segments = ledger._segments_dir(path)
+                    replace, unlink = os.replace, Path.unlink
+
+                    def interrupt(source, destination):
+                        if ((stage == "old" and Path(destination) == path)
+                                or (stage == "new" and str(source).endswith(".pending"))):
+                            raise OSError("injected interruption")
+                        return replace(source, destination)
+
+                    def stop(target, *args, **kwargs):
+                        if stage == "final" and target == marker:
+                            raise OSError("injected interruption")
+                        return unlink(target, *args, **kwargs)
+
+                    with patch.object(ledger.os, "replace", interrupt), patch.object(Path, "unlink", stop):
+                        with self.assertRaises(OSError):
+                            ledger.segment_jsonl(path, keep_lines=1000, apply=True,
+                                                 expected_sha256=review["review_sha256"])
+                    before = marker.read_bytes()
+                    sync = os.fsync
+                    calls = []
+
+                    def observe(fd):
+                        stat = os.fstat(fd)
+                        identity = (stat.st_dev, stat.st_ino)
+                        parent_stat, segment_stat = root.stat(), segments.stat()
+                        kind = ("parent" if identity == (parent_stat.st_dev, parent_stat.st_ino)
+                                else "segment" if identity == (segment_stat.st_dev, segment_stat.st_ino) else "other")
+                        calls.append((kind, marker.exists()))
+                        if failure == kind:
+                            raise OSError("injected directory barrier failure")
+                        return sync(fd)
+
+                    with patch.object(ledger.os, "fsync", observe):
+                        if failure is None:
+                            self.assertEqual(ledger.recover_segmentation(path, apply=True)["status"], "recovered")
+                        else:
+                            with self.assertRaises(OSError):
+                                ledger.recover_segmentation(path, apply=True)
+                    if failure is None:
+                        self.assertEqual(calls, [("parent", True), ("segment", True), ("segment", False)])
+                    else:
+                        self.assertEqual(marker.read_bytes(), before)
+                        self.assertEqual(ledger.recover_segmentation(path, apply=True)["status"], "recovered")
+                    self.assertEqual(ledger.read_jsonl(path), rows)
+                    self.assertEqual(ledger.recover_segmentation(path, apply=True)["status"], "not_required")
+
+    def test_initial_rotation_persists_parent_before_active_replacement(self):
+        import json
+        from pathlib import Path
+        from ocpf_post import ledger
+
+        for failure in (None, 1, 2):
+            with self.subTest(parent_failure=failure), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                path = root / "events.jsonl"
+                rows = [{"id": i} for i in range(2005)]
+                path.write_text("".join(json.dumps(row) + "\n" for row in rows))
+                original = path.read_bytes()
+                marker = ledger._transaction_file(path)
+                review = ledger.segment_jsonl(path, keep_lines=1000)
+                sync, replace = os.fsync, os.replace
+                calls = []
+                parent_calls = 0
+
+                def observe(fd):
+                    nonlocal parent_calls
+                    stat, parent_stat = os.fstat(fd), root.stat()
+                    if (stat.st_dev, stat.st_ino) == (parent_stat.st_dev, parent_stat.st_ino):
+                        parent_calls += 1
+                        calls.append("parent")
+                        if failure == parent_calls:
+                            raise OSError("injected parent barrier failure")
+                    return sync(fd)
+
+                def observe_replace(source, destination):
+                    if Path(destination) == path:
+                        calls.append("replace_active")
+                    return replace(source, destination)
+
+                with patch.object(ledger.os, "fsync", observe), patch.object(ledger.os, "replace", observe_replace):
+                    if failure is None:
+                        self.assertEqual(ledger.segment_jsonl(path, keep_lines=1000, apply=True,
+                                             expected_sha256=review["review_sha256"])["status"], "segmented")
+                    else:
+                        with self.assertRaises(OSError):
+                            ledger.segment_jsonl(path, keep_lines=1000, apply=True,
+                                                 expected_sha256=review["review_sha256"])
+                if failure == 1:
+                    self.assertEqual(calls, ["parent"])
+                    self.assertEqual(path.read_bytes(), original)
+                else:
+                    self.assertEqual(calls, ["parent", "replace_active", "parent"])
+                if failure is not None:
+                    self.assertTrue(marker.is_file())
+                    self.assertEqual(ledger.recover_segmentation(path, apply=True)["status"], "recovered")
+                self.assertEqual(ledger.read_jsonl(path), rows)
+                self.assertEqual(ledger.recover_segmentation(path, apply=True)["status"], "not_required")
+
+
+    def test_recovery_marker_binds_existing_history_and_segment_identity(self):
+        import json
+        from pathlib import Path
+        from ocpf_post import ledger
+
+        cases = (
+            ("old", "valid"), ("new", "valid"), ("final", "valid"),
+            ("old", "missing_pending"), ("final", "at_limit"),
+            ("old", "alias_pending"), ("new", "alias_final"),
+            ("old", "missing_review"), ("new", "bad_pending_digest"),
+            ("new", "wrong_old_digest"), ("new", "wrong_review_digest"),
+            ("old", "wrong_review_digest"), ("new", "limit_exceeded"),
+            ("old", "boolean_schema"), ("old", "invalid_utf8"),
+            ("old", "symlink_marker"), ("old", "dangling_marker"),
+            ("old", "pending_symlink"), ("final", "wrong_review_digest"),
+            ("new", "conflicting_final"),
+        )
+        for stage, kind in cases:
+            with self.subTest(stage=stage, kind=kind), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                path = root / "events.jsonl"
+                rows = [{"id": i} for i in range(2005)]
+                path.write_text("".join(json.dumps(row) + "\n" for row in rows))
+                review = ledger.segment_jsonl(path, keep_lines=2000)
+                ledger.segment_jsonl(path, keep_lines=2000, apply=True,
+                                     expected_sha256=review["review_sha256"])
+                review = ledger.segment_jsonl(path, keep_lines=1000)
+                marker = ledger._transaction_file(path)
+                replace, unlink = os.replace, Path.unlink
+
+                def interrupt(source, destination):
+                    if ((stage == "old" and Path(destination) == path)
+                            or (stage == "new" and str(source).endswith(".pending"))):
+                        raise OSError("injected interruption")
+                    return replace(source, destination)
+
+                def stop(target, *args, **kwargs):
+                    if stage == "final" and target == marker:
+                        raise OSError("injected interruption")
+                    return unlink(target, *args, **kwargs)
+
+                with patch.object(ledger.os, "replace", side_effect=interrupt), patch.object(Path, "unlink", stop):
+                    with self.assertRaises(OSError):
+                        ledger.segment_jsonl(path, keep_lines=1000, apply=True,
+                                             expected_sha256=review["review_sha256"])
+                txn = json.loads(marker.read_text())
+                segments = ledger._segments_dir(path)
+                pending = segments / txn["pending_name"]
+                if kind == "missing_pending":
+                    pending.unlink()
+                elif kind == "alias_pending":
+                    txn["pending_name"] = "00000001.jsonl"
+                elif kind == "alias_final":
+                    txn["final_name"] = "00000001.jsonl"
+                elif kind == "missing_review":
+                    del txn["review_sha256"]
+                elif kind == "bad_pending_digest":
+                    txn["pending_sha256"] = "0" * 64
+                elif kind == "wrong_old_digest":
+                    txn["old_live_sha256"] = "0" * 64
+                elif kind == "wrong_review_digest":
+                    txn["review_sha256"] = "0" * 64
+                elif kind == "boolean_schema":
+                    txn["schema_version"] = True
+                marker.write_text(json.dumps(txn))
+                if kind == "invalid_utf8":
+                    marker.write_bytes(b"\xff")
+                elif kind in ("symlink_marker", "dangling_marker"):
+                    marker.rename(root / "saved-marker")
+                    marker.symlink_to(root / ("saved-marker" if kind == "symlink_marker" else "absent"))
+                elif kind == "pending_symlink":
+                    pending.rename(root / "saved-pending")
+                    pending.symlink_to(root / "saved-pending")
+                elif kind == "conflicting_final":
+                    (segments / txn["final_name"]).write_bytes(b'{"id":-1}\n')
+
+                def snapshot():
+                    return {str(p.relative_to(root)):
+                            ("symlink", os.readlink(p)) if p.is_symlink()
+                            else ("directory",) if p.is_dir()
+                            else ("file", p.read_bytes())
+                            for p in root.rglob("*") if not p.name.endswith(".ledger.lock")}
+
+                before = snapshot()
+                limit = 1 if kind == "limit_exceeded" else 2 if kind == "at_limit" else ledger.MAX_SEGMENTS
+                with patch.object(ledger, "MAX_SEGMENTS", limit):
+                    if kind in ("valid", "missing_pending", "at_limit"):
+                        self.assertEqual(ledger.recover_segmentation(path)["status"], "recovery_preview")
+                        self.assertEqual(snapshot(), before)
+                        self.assertEqual(ledger.recover_segmentation(path, apply=True)["status"], "recovered")
+                        self.assertEqual(ledger.read_jsonl(path), rows)
+                        self.assertEqual(ledger.recover_segmentation(path, apply=True)["status"], "not_required")
+                    else:
+                        for apply in (False, True):
+                            with self.subTest(apply=apply):
+                                try:
+                                    result = ledger.recover_segmentation(path, apply=apply)
+                                except ledger.LedgerIntegrityError:
+                                    pass
+                                else:
+                                    self.assertEqual(result["status"], "blocked")
+                                self.assertEqual(snapshot(), before)
+                        if kind == "dangling_marker":
+                            self.assertTrue(ledger.segmentation_status(path)["transaction_pending"])
+                            with self.assertRaises(ledger.LedgerIntegrityError):
+                                ledger.read_jsonl(path)
+                            with self.assertRaises(ledger.LedgerIntegrityError):
+                                ledger.append_jsonl(path, {"id": 9999})
+                            self.assertEqual(ledger.segment_jsonl(path, keep_lines=1000)["status"], "blocked")
+                            self.assertEqual(snapshot(), before)
+
+    def test_rotation_pending_path_cannot_overwrite_archived_history(self):
+        import json
+        from pathlib import Path
+        from ocpf_post import ledger
+
+        for kind in ("symlink", "dangling", "hardlink", "directory", "orphan"):
+            with self.subTest(kind=kind), tempfile.TemporaryDirectory() as tmp:
+                path = Path(tmp) / "events.jsonl"
+                rows = [{"id": i} for i in range(2005)]
+                path.write_text("".join(json.dumps(row) + "\n" for row in rows))
+                first = ledger.segment_jsonl(path, keep_lines=2000)
+                ledger.segment_jsonl(path, keep_lines=2000, apply=True,
+                                     expected_sha256=first["review_sha256"])
+                segments = ledger._segments_dir(path)
+                previous = segments / "00000001.jsonl"
+                pending = segments / "00000002.jsonl.pending"
+                prior, active = previous.read_bytes(), path.read_bytes()
+                if kind == "symlink":
+                    pending.symlink_to(previous)
+                elif kind == "dangling":
+                    pending.symlink_to(segments / "absent")
+                elif kind == "hardlink":
+                    os.link(previous, pending)
+                elif kind == "directory":
+                    pending.mkdir()
+                else:
+                    pending.write_bytes(b"orphan from interrupted pre-marker rotation")
+                review = ledger.segment_jsonl(path, keep_lines=1000)
+                if kind == "orphan":
+                    self.assertEqual(ledger.segment_jsonl(path, keep_lines=1000, apply=True,
+                                         expected_sha256=review["review_sha256"])["status"], "segmented")
+                    self.assertEqual(ledger.read_jsonl(path), rows)
+                else:
+                    with self.assertRaises(ledger.LedgerIntegrityError):
+                        ledger.segment_jsonl(path, keep_lines=1000, apply=True,
+                                             expected_sha256=review["review_sha256"])
+                    self.assertEqual(path.read_bytes(), active)
+                    self.assertFalse((segments / "00000002.jsonl").exists())
+                    self.assertFalse(ledger._transaction_file(path).exists())
+                    self.assertFalse((segments / "absent").exists())
+                self.assertEqual(previous.read_bytes(), prior)
+
     def test_missing_active_tail_cannot_hide_terminal_receipt_or_recreate_history(self):
         import json
         from pathlib import Path
@@ -684,12 +954,16 @@ class ConditionalLedgerIntegrityTests(unittest.TestCase):
             with patch.object(state, "receipts_file", return_value=path):
                 self.assertEqual(state.terminal_effect_receipt("target", "x", "A"), target)
                 path.rename(saved)
-                for kind in ("missing", "symlink", "directory"):
+                for kind in ("missing", "symlink", "directory", "hardlink"):
                     with self.subTest(kind=kind):
                         if kind == "symlink":
                             path.symlink_to(saved)
                         elif kind == "directory":
                             path.mkdir()
+                        elif kind == "hardlink":
+                            archive = ledger._segments_dir(path) / "00000001.jsonl"
+                            archive_before = archive.read_bytes()
+                            os.link(archive, path)
                         try:
                             selector = Mock(return_value=other)
                             with self.assertRaises(ledger.LedgerIntegrityError):
@@ -710,6 +984,9 @@ class ConditionalLedgerIntegrityTests(unittest.TestCase):
                                 path.unlink()
                             elif path.is_dir():
                                 path.rmdir()
+                            elif kind == "hardlink":
+                                self.assertEqual(archive.read_bytes(), archive_before)
+                                path.unlink()
                 saved.rename(path)
                 self.assertEqual(state.terminal_effect_receipt("target", "x", "A"), target)
             self.assertEqual(ledger.read_jsonl(path), rows)
@@ -738,11 +1015,13 @@ class ConditionalLedgerIntegrityTests(unittest.TestCase):
             original = marker.read_bytes()
             path.rename(saved)
             try:
-                for kind in ("missing", "symlink", "directory"):
+                for kind in ("missing", "symlink", "directory", "hardlink"):
                     if kind == "symlink":
                         path.symlink_to(saved)
                     elif kind == "directory":
                         path.mkdir()
+                    elif kind == "hardlink":
+                        os.link(saved, path)
                     try:
                         for apply in (False, True):
                             with self.subTest(kind=kind, apply=apply):
@@ -754,13 +1033,17 @@ class ConditionalLedgerIntegrityTests(unittest.TestCase):
                                     self.assertFalse(path.exists())
                                 elif kind == "symlink":
                                     self.assertTrue(path.is_symlink())
-                                else:
+                                elif kind == "directory":
                                     self.assertTrue(path.is_dir())
+                                else:
+                                    self.assertEqual(path.stat().st_ino, saved.stat().st_ino)
                     finally:
                         if path.is_symlink():
                             path.unlink()
                         elif path.is_dir():
                             path.rmdir()
+                        elif kind == "hardlink":
+                            path.unlink()
             finally:
                 saved.rename(path)
             self.assertEqual(ledger.recover_segmentation(path, apply=True)["status"], "recovered")
