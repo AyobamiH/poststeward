@@ -45,7 +45,7 @@ def _segment_files(path: Path) -> list[Path]:
     # the last/all segments without an independent durable manifest.
     for number, segment in enumerate(files, start=1):
         if (segment.name != f"{number:08d}.jsonl"
-                or segment.is_symlink() or not segment.is_file()):
+                or segment.is_symlink() or not segment.is_file() or segment.stat().st_nlink != 1):
             raise LedgerIntegrityError(f"Invalid or missing numbered ledger segment: {path.name}")
     return files
 
@@ -329,7 +329,7 @@ def recover_segmentation(path: Path, *, apply: bool = False) -> dict[str, Any]:
             raise LedgerIntegrityError(f"Invalid segmentation transaction metadata: {path.name}")
         pending = root / pending_name
         final = root / final_name
-        if (pending.is_symlink() or (pending.exists() and not pending.is_file())
+        if (pending.is_symlink() or (pending.exists() and (not pending.is_file() or pending.stat().st_nlink != 1))
                 or (final.exists() and pending.exists())):
             raise LedgerIntegrityError(f"Conflicting segmentation files: {path.name}")
         if path.is_symlink() or not path.is_file() or path.stat().st_nlink != 1:
