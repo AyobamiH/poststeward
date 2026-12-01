@@ -97,6 +97,64 @@ else:
   return { root, prefix, bin, env, run, receipt: join(root, "state/poststeward/install.json") };
 }
 
+function inactiveAuthority(overrides = {}) {
+  return {
+    schema_version: 1, status: "inactive",
+    operation_id: "00000000-0000-4000-8000-000000000001",
+    installation_id: "00000000-0000-4000-8000-000000000002",
+    authority_generation: 1, review_sha256: "a".repeat(64),
+    runtime_revision: revision,
+    activated_at: "2026-11-01T12:00:00Z",
+    updated_at: "2026-11-01T12:01:00Z",
+    deactivated_at: "2026-11-01T12:01:00Z",
+    reason: "Reviewed fixture deactivation",
+    ...overrides,
+  };
+}
+
+function writeInactiveAuthority(path) {
+  writeFileSync(path, JSON.stringify(inactiveAuthority()), { mode: 0o600 });
+  chmodSync(path, 0o600);
+}
+
+test("installer requires private, schema-valid inactive authority before metadata changes", (t) => {
+  const m = machine(t);
+  const first = m.run("--version", revision);
+  assert.equal(first.status, 0, first.stderr);
+  const state = join(m.root, "state/poststeward/runtime");
+  mkdirSync(state, { recursive: true });
+  const path = join(state, "automation-authority.json");
+  const before = readFileSync(m.receipt, "utf8");
+  const target = realpathSync(join(m.prefix, "current"));
+  const shim = readFileSync(join(m.bin, "poststeward"), "utf8");
+  const requests = readFileSync(m.env.FIXTURE_REQUESTS, "utf8");
+  for (const [value, mode] of [
+    [{ status: "inactive" }, 0o600],
+    [inactiveAuthority(), 0o644],
+    [inactiveAuthority({ operation_id: "invalid" }), 0o600],
+    [inactiveAuthority({ authority_generation: true }), 0o600],
+    [inactiveAuthority({ review_sha256: "invalid" }), 0o600],
+    [inactiveAuthority({ runtime_revision: "invalid" }), 0o600],
+    [inactiveAuthority({ deactivated_at: "2026-11-01T12:01:00" }), 0o600],
+    [inactiveAuthority({ reason: " " }), 0o600],
+    [inactiveAuthority({ unexpected: true }), 0o600],
+  ]) {
+    writeFileSync(path, JSON.stringify(value), { mode });
+    chmodSync(path, mode);
+    const denied = m.run("--version", revision);
+    assert.equal(denied.status, 2, denied.stdout + denied.stderr);
+    assert.match(denied.stderr, /local publishing authority is active or cannot be verified/);
+    assert.equal(readFileSync(m.receipt, "utf8"), before);
+    assert.equal(realpathSync(join(m.prefix, "current")), target);
+    assert.equal(readFileSync(join(m.bin, "poststeward"), "utf8"), shim);
+    assert.equal(existsSync(join(m.root, "state/poststeward/install.pending.json")), false);
+    assert.equal(readFileSync(m.env.FIXTURE_REQUESTS, "utf8"), requests);
+  }
+  writeInactiveAuthority(path);
+  const accepted = m.run("--version", revision);
+  assert.equal(accepted.status, 0, accepted.stderr);
+});
+
 test("inherited Cloud origin never changes the public release distribution", (t) => {
   const m = machine(t);
   delete m.env.POSTSTEWARD_DISTRIBUTION_ORIGIN;
@@ -346,7 +404,7 @@ test("unbound legacy roots require explicit reviewed adoption and inactive origi
   assert.notEqual(active.status, 0);
   assert.match(active.stderr, /local publishing authority is active/);
   assert.equal(JSON.parse(readFileSync(m.receipt, "utf8")).resolved_revision, revision);
-  writeFileSync(marker, '{"status":"inactive"}');
+  writeInactiveAuthority(marker);
   const adopted = m.run("--version", next, "--legacy-quiescent", "--adopt-data-roots");
   assert.equal(adopted.status, 0, adopted.stderr || adopted.stdout);
   assert.equal(JSON.parse(readFileSync(m.receipt, "utf8")).data_roots.state, custom);
@@ -391,7 +449,7 @@ test("installer recovery cannot change the original reviewed data roots", (t) =>
   const active = m.run("--version", next);
   assert.notEqual(active.status, 0);
   assert.match(active.stderr, /local publishing authority is active/);
-  writeFileSync(authority, '{"status":"inactive"}');
+  writeInactiveAuthority(authority);
   const recovered = m.run("--version", next);
   assert.equal(recovered.status, 0, recovered.stderr || recovered.stdout);
   assert.equal(existsSync(pending), false);

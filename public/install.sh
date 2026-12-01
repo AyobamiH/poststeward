@@ -472,6 +472,49 @@ if legacy:
               "Legacy shim quarantine changed independently")
 else:
     check(not exists(quarantine), "Unexpected legacy shim quarantine; inspect before lifecycle changes")
+def verified_inactive_authority(marker):
+    # Match the runtime's schema-v1 inactive authority contract. A status string
+    # alone is not evidence of reviewed deactivation. The standalone installer
+    # cannot import the runtime before it has validated the installation.
+    import stat, uuid
+    try:
+        flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+        with os.fdopen(os.open(marker, flags), "r", encoding="utf-8") as stream:
+            info = os.fstat(stream.fileno())
+            if not stat.S_ISREG(info.st_mode) or info.st_mode & 0o077:
+                return False
+            authority = json.load(stream)
+        required = {"schema_version", "status", "operation_id", "installation_id",
+                    "authority_generation", "review_sha256", "runtime_revision",
+                    "activated_at", "updated_at", "deactivated_at", "reason"}
+        if (not isinstance(authority, dict) or set(authority) != required
+                or authority["schema_version"] != 1 or authority["status"] != "inactive"):
+            return False
+        for name in ("operation_id", "installation_id"):
+            value = authority[name]
+            parsed = uuid.UUID(str(value))
+            if parsed.version != 4 or str(parsed) != str(value):
+                return False
+        generation = authority["authority_generation"]
+        if type(generation) is not int or generation < 1:
+            return False
+        for name, length in (("review_sha256", 64), ("runtime_revision", 40)):
+            value = authority[name]
+            if not isinstance(value, str) or not re.fullmatch(r"[0-9a-f]{" + str(length) + "}", value):
+                return False
+        for name in ("activated_at", "updated_at", "deactivated_at"):
+            value = authority[name]
+            if not isinstance(value, str) or not value:
+                return False
+            parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+            if parsed.tzinfo is None:
+                return False
+            parsed.astimezone(timezone.utc)
+        reason = authority["reason"]
+        return isinstance(reason, str) and bool(reason.strip()) and len(reason) <= 500
+    except (OSError, ValueError, TypeError, AttributeError, OverflowError):
+        return False
+
 # Check the recorded installation root on every attempt, including recovery.
 # An unbound legacy receipt cannot establish custom-root provenance by itself.
 # Require explicit reviewed adoption and also check its receipt-relative default.
@@ -485,12 +528,7 @@ def check_authority():
         marker = root / "automation-authority.json"
         if exists(marker):
             message = "local publishing authority is active or cannot be verified; deactivate/review the runtime before changing releases"
-            check(plain(marker), message)
-            try:
-                authority = json.loads(marker.read_text(encoding="utf-8"))
-            except (OSError, ValueError):
-                raise SystemExit(message)
-            check(isinstance(authority, dict) and authority.get("status") == "inactive", message)
+            check(verified_inactive_authority(marker), message)
 
 check_authority()
 if mode == "preflight":
