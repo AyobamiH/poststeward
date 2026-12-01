@@ -67,6 +67,14 @@ if url in ('https://poststeward.example/releases/stable.json', 'https://poststew
     shutil.copyfile(os.environ['FIXTURE_MANIFEST'], target)
 elif url == 'https://github.com/AyobamiH/poststeward/archive/' + os.environ['FIXTURE_REVISION'] + '.tar.gz':
     shutil.copyfile(os.environ['FIXTURE_ARCHIVE'], target)
+    if os.environ.get('FIXTURE_ACTIVATE_DURING_TRANSFER'):
+        with open(os.environ['FIXTURE_ACTIVATE_DURING_TRANSFER'], 'w') as marker:
+            json.dump({'status': 'active'}, marker)
+    if os.environ.get('FIXTURE_RETARGET_DURING_TRANSFER'):
+        link = os.environ['FIXTURE_RETARGET_DURING_TRANSFER']
+        os.unlink(link)
+        os.symlink(os.environ['FIXTURE_RETARGET_DESTINATION'], link)
+
 else:
     sys.exit('Unexpected network request: ' + url)
 `);
@@ -276,8 +284,156 @@ for (const surface of ["install.pending.json", "poststeward", "current", "instal
   });
 }
 
+test("completed installation refuses a different authority root before promotion", (t) => {
+  const m = machine(t);
+  const original = join(m.root, "reviewed-state");
+  const alternate = join(m.root, "wrong-state");
+  mkdirSync(original);
+  mkdirSync(alternate);
+  m.env.POSTSTEWARD_RUNTIME_STATE_DIR = original;
+  const first = m.run("--version", revision);
+  assert.equal(first.status, 0, first.stderr || first.stdout);
+  const receipt = readFileSync(m.receipt, "utf8");
+  assert.equal(JSON.parse(receipt).data_roots.state, original);
+  const shim = readFileSync(join(m.bin, "poststeward"), "utf8");
+  const oldTarget = realpathSync(join(m.prefix, "current"));
+  writeFileSync(join(original, "automation-authority.json"), '{"status":"active"}');
+  const next = revision === "a".repeat(40) ? "b".repeat(40) : "a".repeat(40);
+  m.env.FIXTURE_REVISION = next;
+  m.env.POSTSTEWARD_RUNTIME_STATE_DIR = alternate;
+  const denied = m.run("--version", next, "--legacy-quiescent", "--adopt-data-roots");
+  assert.notEqual(denied.status, 0);
+  assert.match(denied.stderr, /data roots differ from the recorded installation/);
+  assert.equal(readFileSync(m.receipt, "utf8"), receipt);
+  assert.equal(readFileSync(join(m.bin, "poststeward"), "utf8"), shim);
+  assert.equal(realpathSync(join(m.prefix, "current")), oldTarget);
+  assert.equal(existsSync(join(m.root, "state/poststeward/install.pending.json")), false);
+  m.env.POSTSTEWARD_RUNTIME_STATE_DIR = original;
+  const active = m.run("--version", next);
+  assert.notEqual(active.status, 0);
+  assert.match(active.stderr, /local publishing authority is active/);
+});
+
+test("unbound legacy roots require explicit reviewed adoption and inactive original default", (t) => {
+  const m = machine(t);
+  const first = m.run("--version", revision);
+  assert.equal(first.status, 0, first.stderr || first.stdout);
+  const old = JSON.parse(readFileSync(m.receipt, "utf8"));
+  delete old.data_roots;
+  delete old.receipt_path;
+  writeFileSync(m.receipt, JSON.stringify(old));
+  const command = join(m.bin, "poststeward");
+  writeFileSync(command, [
+    "#!/bin/sh", "# managed-by: poststeward-installer", "set -eu",
+    "export POSTSTEWARD_ORIGIN=https://poststeward.example",
+    "export POSTSTEWARD_RUNTIME_ROOT=" + join(m.prefix, "current"),
+    "export POSTSTEWARD_RUNTIME_RELEASE_SHA=" + revision,
+    "exec /bin/sh " + join(m.prefix, "current/poststeward") + ' "$@"', ""
+  ].join("\n"));
+  const original = join(m.root, "state/poststeward/runtime");
+  const custom = join(m.root, "reviewed-custom-state");
+  mkdirSync(original, { recursive:true });
+  mkdirSync(custom);
+  const marker = join(original, "automation-authority.json");
+  writeFileSync(marker, '{"status":"active"}');
+  m.env.POSTSTEWARD_RUNTIME_STATE_DIR = custom;
+  const next = revision === "a".repeat(40) ? "b".repeat(40) : "a".repeat(40);
+  m.env.FIXTURE_REVISION = next;
+  const missing = m.run("--version", next, "--legacy-quiescent");
+  assert.notEqual(missing.status, 0);
+  assert.match(missing.stderr, /--adopt-data-roots/);
+  const active = m.run("--version", next, "--legacy-quiescent", "--adopt-data-roots");
+  assert.notEqual(active.status, 0);
+  assert.match(active.stderr, /local publishing authority is active/);
+  assert.equal(JSON.parse(readFileSync(m.receipt, "utf8")).resolved_revision, revision);
+  writeFileSync(marker, '{"status":"inactive"}');
+  const adopted = m.run("--version", next, "--legacy-quiescent", "--adopt-data-roots");
+  assert.equal(adopted.status, 0, adopted.stderr || adopted.stdout);
+  assert.equal(JSON.parse(readFileSync(m.receipt, "utf8")).data_roots.state, custom);
+});
+
+test("installer recovery cannot change the original reviewed data roots", (t) => {
+  const m = machine(t);
+  const originalState = join(m.root, "custom-state");
+  mkdirSync(originalState);
+  m.env.POSTSTEWARD_RUNTIME_STATE_DIR = originalState;
+  const first = m.run("--version", revision);
+  assert.equal(first.status, 0, first.stderr || first.stdout);
+  const next = revision === "a".repeat(40) ? "b".repeat(40) : "a".repeat(40);
+  m.env.FIXTURE_REVISION = next;
+  const stop = injectTransactionTermination(m, "install.pending.json");
+  const interrupted = m.run("--version", next);
+  stop();
+  assert.notEqual(interrupted.status, 0);
+  const pending = join(m.root, "state/poststeward/install.pending.json");
+  const intent = readFileSync(pending, "utf8");
+  const receipt = readFileSync(m.receipt, "utf8");
+  const authority = join(originalState, "automation-authority.json");
+  writeFileSync(authority, '{"status":"active"}');
+  const alternate = join(m.root, "alternate-state");
+  mkdirSync(alternate);
+  m.env.POSTSTEWARD_RUNTIME_STATE_DIR = alternate;
+  const wrong = m.run("--version", next);
+  assert.notEqual(wrong.status, 0, "recovery must not inspect an alternate inactive state root");
+  assert.match(wrong.stderr, /data roots differ/);
+  assert.equal(readFileSync(pending, "utf8"), intent);
+  assert.equal(readFileSync(m.receipt, "utf8"), receipt);
+  m.env.POSTSTEWARD_RUNTIME_STATE_DIR = originalState;
+  for (const key of ["POSTSTEWARD_RUNTIME_CONFIG_DIR", "POSTSTEWARD_SETUP_STATE_DIR"]) {
+    m.env[key] = join(m.root, "alternate-" + key);
+    const wrong = m.run("--version", next);
+    delete m.env[key];
+    assert.notEqual(wrong.status, 0);
+    assert.match(wrong.stderr, /data roots differ/);
+    assert.equal(readFileSync(pending, "utf8"), intent);
+    assert.equal(readFileSync(m.receipt, "utf8"), receipt);
+  }
+  const active = m.run("--version", next);
+  assert.notEqual(active.status, 0);
+  assert.match(active.stderr, /local publishing authority is active/);
+  writeFileSync(authority, '{"status":"inactive"}');
+  const recovered = m.run("--version", next);
+  assert.equal(recovered.status, 0, recovered.stderr || recovered.stdout);
+  assert.equal(existsSync(pending), false);
+  assert.equal(JSON.parse(readFileSync(m.receipt, "utf8")).resolved_revision, next);
+});
+
+for (const drift of ["active", "retarget"]) {
+  test("installer commit rechecks authority and data roots after transfer (" + drift + ")", (t) => {
+    const m = machine(t);
+    const original = join(m.root, "original-state");
+    const alternate = join(m.root, "other-state");
+    const selected = join(m.root, "selected-state");
+    mkdirSync(original);
+    mkdirSync(alternate);
+    symlinkSync(original, selected);
+    m.env.POSTSTEWARD_RUNTIME_STATE_DIR = selected;
+    assert.equal(m.run("--version", revision).status, 0);
+    const receipt = readFileSync(m.receipt, "utf8");
+    const shim = readFileSync(join(m.bin, "poststeward"), "utf8");
+    const oldTarget = realpathSync(join(m.prefix, "current"));
+    const next = revision === "a".repeat(40) ? "b".repeat(40) : "a".repeat(40);
+    m.env.FIXTURE_REVISION = next;
+    if (drift === "active") {
+      m.env.FIXTURE_ACTIVATE_DURING_TRANSFER = join(original, "automation-authority.json");
+    } else {
+      m.env.FIXTURE_RETARGET_DURING_TRANSFER = selected;
+      m.env.FIXTURE_RETARGET_DESTINATION = alternate;
+    }
+    const denied = m.run("--version", next);
+    assert.notEqual(denied.status, 0);
+    assert.match(denied.stderr, drift === "active" ? /local publishing authority is active/ : /data roots differ from preflight/);
+    assert.equal(readFileSync(m.receipt, "utf8"), receipt);
+    assert.equal(readFileSync(join(m.bin, "poststeward"), "utf8"), shim);
+    assert.equal(realpathSync(join(m.prefix, "current")), oldTarget);
+    assert.equal(existsSync(join(m.root, "state/poststeward/install.pending.json")), false);
+  });
+}
+
 test("legacy shim migration refuses absent explicit quiescence and preserves identity", (t) => {
   const m = machine(t);
+  // Use the platform's real descriptor backend: lsof where available,
+  // otherwise Linux procfs (including the minimal protected verifier).
   const installed = m.run("--version", revision);
   assert.equal(installed.status, 0, installed.stderr);
   const command = join(m.bin, "poststeward");
@@ -312,9 +468,14 @@ test("legacy shim migration refuses absent explicit quiescence and preserves ide
   assert.match(readFileSync(command, "utf8"), new RegExp("releases/" + next));
   assert.equal(JSON.parse(readFileSync(m.receipt, "utf8")).resolved_revision, next);
   assert.equal(existsSync(join(m.bin, ".poststeward-legacy-quarantine")), false);
+  // The exact candidate archive now contains the recoverable lifecycle
+  // protocol. Legacy-target fencing is tested separately by the Python suite.
+  assert.doesNotMatch(readFileSync(command, "utf8"), /predates recoverable lifecycle/);
   const blocked = spawnSync(command, ["rollback", "--apply"], { env: m.env, encoding: "utf8" });
-  assert.equal(blocked.status, 2, blocked.stderr || blocked.stdout);
-  assert.match(blocked.stderr, /predates recoverable lifecycle/);
+  assert.equal(blocked.status, 3, blocked.stderr || blocked.stdout);
+  assert.match(blocked.stderr, /Installed lifecycle review changed/);
+  assert.equal(realpathSync(join(m.prefix, "current")), join(m.prefix, "releases", next));
+  assert.equal(JSON.parse(readFileSync(m.receipt, "utf8")).resolved_revision, next);
 });
 
 test("installer refuses to replace an unrelated command", (t) => {

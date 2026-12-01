@@ -59,6 +59,29 @@ def pending_path() -> Path:
     return receipt_path().with_name('install.pending.json')
 
 
+DATA_ROOT_ENV = (
+    ('config', 'POSTSTEWARD_RUNTIME_CONFIG_DIR'),
+    ('state', 'POSTSTEWARD_RUNTIME_STATE_DIR'),
+    ('setup', 'POSTSTEWARD_SETUP_STATE_DIR'),
+    ('xdg_config_home', 'XDG_CONFIG_HOME'),
+)
+
+
+def _resolved_data_roots() -> dict[str, str]:
+    paths = resolved_paths()
+    roots = {name: str(paths[name].resolve()) for name in ('config', 'state', 'setup')}
+    roots['xdg_config_home'] = str(Path(os.environ.get('XDG_CONFIG_HOME') or Path.home() / '.config').expanduser().resolve())
+    return roots
+
+
+def _validate_data_roots(value: dict[str, Any]) -> None:
+    if 'data_roots' not in value and 'receipt_path' not in value:
+        return  # legacy receipt: inspect only; installer must review adoption before mutation
+    roots = _resolved_data_roots()
+    if value.get('receipt_path') != str(receipt_path().resolve()) or value.get('data_roots') != roots:
+        raise ValueError('Installation data roots differ from the recorded installation')
+
+
 def pinned_shim_text(value: dict[str, Any], prefix: Path) -> str:
     """Bind code and claimed release to one immutable path, including stale readers."""
     # Reuse the exact legacy identity validation; never interpolate untrusted shell text.
@@ -77,11 +100,22 @@ def pinned_shim_text(value: dict[str, Any], prefix: Path) -> str:
                         + "  rollback|uninstall|update)\n"
                         + "    printf '%s\\n' 'Retained runtime predates recoverable lifecycle; use the verified installer for software changes' >&2\n"
                         + "    exit 2 ;;\nesac\n")
+    root_exports = ''
+    if 'data_roots' in value:
+        roots = value['data_roots']
+        if (not isinstance(roots, dict) or set(roots) != {name for name, _ in DATA_ROOT_ENV}
+                or any(not isinstance(path, str) or not Path(path).is_absolute() for path in roots.values())
+                or value.get('receipt_path') != str(receipt_path().resolve())):
+            raise ValueError('Installer receipt data-root identity is invalid')
+        root_exports = "export XDG_STATE_HOME=" + shlex.quote(str(receipt_path().resolve().parent.parent)) + "\n"
+        for name, env in DATA_ROOT_ENV:
+            root_exports += "export " + env + "=" + shlex.quote(roots[name]) + "\n"
     return ("#!/bin/sh\n# managed-by: poststeward-installer\nset -eu\n"
             + "if [ -e " + pending + " ] || [ -L " + pending + " ]; then\n"
             + "  printf '%s\\n' 'PostSteward installation transaction is pending; recover before running commands. Inspect install.pending.json: retry the exact install, or use the original reviewed rollback recovery_command.' >&2\n"
             + "  exit 2\nfi\n"
             + legacy_guard
+            + root_exports
             + "export POSTSTEWARD_ORIGIN=" + shlex.quote(value['origin']) + "\n"
             + "export POSTSTEWARD_RUNTIME_ROOT=" + shlex.quote(str(target)) + "\n"
             + "export POSTSTEWARD_RUNTIME_RELEASE_SHA=" + shlex.quote(revision) + "\n"
@@ -98,6 +132,7 @@ def installation() -> tuple[dict[str, Any], Path, Path]:
     if (not isinstance(value, dict) or value.get('product') != 'poststeward'
             or not SHA.fullmatch(str(value.get('resolved_revision', '')))):
         raise ValueError('Installer receipt identity is invalid')
+    _validate_data_roots(value)
     prefix = Path(value.get('install_prefix') or Path(value['release_path']).parent.parent)
     binary = Path(value.get('bin_dir') or Path.home() / '.local' / 'bin')
     current = prefix / 'current'
@@ -120,7 +155,11 @@ def installation() -> tuple[dict[str, Any], Path, Path]:
 
 
 def require_inactive() -> None:
-    marker = automation_authority.read(resolved_paths()['state'])
+    root = resolved_paths()['state']
+    path = automation_authority.path(root)
+    if path.is_symlink() or (path.exists() and not path.is_file()):
+        raise ValueError('Publishing authority marker is not a plain file; deactivate/review first')
+    marker = automation_authority.read(root)
     if marker.get('status') == 'active':
         raise ValueError('Deactivate with the reviewed cloud-first workflow before lifecycle changes')
     from ocpf_post.host_platform import service_controller
@@ -195,7 +234,7 @@ def _validate_rollback_intent(intent: dict[str, Any], expected_sha256: str | Non
         raise ValueError('Pending rollback review is invalid')
     # Recovery must use the same reviewed state and configuration roots.
     # Otherwise the inactive check could inspect a different installation.
-    if review.get('data_paths') != [str(resolved_paths()[name]) for name in ('config', 'state', 'setup')]:
+    if review.get('data_paths') != [str(resolved_paths()[name].resolve()) for name in ('config', 'state', 'setup')]:
         raise ValueError('Pending rollback data paths differ from the original review')
     prefix, binary = Path(review['install_prefix']), Path(review['bin_dir'])
     if (not prefix.is_absolute() or not binary.is_absolute()
@@ -203,6 +242,7 @@ def _validate_rollback_intent(intent: dict[str, Any], expected_sha256: str | Non
             or (prefix / 'releases').is_symlink()):
         raise ValueError('Pending rollback has unsafe installation paths')
     for value in (old, new):
+        _validate_data_roots(value)
         revision = value.get('resolved_revision')
         if (value.get('product') != 'poststeward' or not SHA.fullmatch(str(revision))
                 or value.get('install_prefix', str(prefix)) != str(prefix)
@@ -252,6 +292,8 @@ def _commit_rollback(intent: dict[str, Any], expected_sha256: str | None, *, rec
         staged.append(staged_shim)
         for directory in {prefix, receipt.parent, binary}:
             _sync_directory(directory)
+        _validate_data_roots(value)
+        require_inactive()
         if not recovering:
             if pending.exists() or pending.is_symlink():
                 raise ValueError('Another installation transaction is pending')
@@ -303,6 +345,8 @@ def _lifecycle(action: str, *, retain_data: bool, apply: bool,
                expected_sha256: str | None) -> dict[str, Any]:
     require_inactive()
     value, prefix, binary = installation()
+    if apply and 'data_roots' not in value:
+        raise ValueError('Legacy installation data roots are unrecorded; use the verified installer to review and adopt original roots before lifecycle changes')
     running = os.environ.get('POSTSTEWARD_RUNTIME_RELEASE_SHA')
     if running and running != value['resolved_revision']:
         raise ValueError('Running command release is stale; obtain a new lifecycle review')
@@ -328,7 +372,7 @@ def _lifecycle(action: str, *, retain_data: bool, apply: bool,
                 raise ValueError('Custom data root cannot be safely deleted; retain data and remove it manually after review')
     review = {'action': action, 'install_prefix': str(prefix), 'bin_dir': str(binary),
               'current_revision': value['resolved_revision'], 'previous_revision': previous,
-              'retain_data': retain_data, 'data_paths': [str(x) for x in data_paths],
+              'retain_data': retain_data, 'data_paths': [str(x.resolve()) if action == 'rollback' else str(x) for x in data_paths],
               'receipt_sha256': hashlib.sha256(receipt_path().read_bytes()).hexdigest()}
     review_hash = hashlib.sha256(json.dumps(review, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
     if not apply:
@@ -343,7 +387,12 @@ def _lifecycle(action: str, *, retain_data: bool, apply: bool,
         if shim.read_bytes() != pinned_shim_text(value, prefix).encode():
             raise ValueError('Legacy command shim requires a quiescent installer migration before rollback')
         old_receipt = receipt_path().read_bytes().decode('utf-8')
-        recovery_command = shlex.join(['env', 'POSTSTEWARD_RUNTIME_RELEASE_SHA=' + value['resolved_revision'],
+        # Recovery bypasses the pending shim, so it must restore the same
+        # recorded environment that the shim would have supplied.
+        recovery_env = ['XDG_STATE_HOME=' + str(receipt_path().resolve().parent.parent)]
+        recovery_env.extend(env + '=' + value['data_roots'][name] for name, env in DATA_ROOT_ENV)
+        recovery_command = shlex.join(['env', *recovery_env,
+                                      'POSTSTEWARD_RUNTIME_RELEASE_SHA=' + value['resolved_revision'],
                                       'POSTSTEWARD_ORIGIN=' + value['origin'], '/bin/sh',
                                       str(Path(value['release_path']) / 'poststeward'), 'rollback',
                                       '--apply', '--expected-sha256', review_hash])

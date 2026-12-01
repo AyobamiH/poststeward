@@ -29,10 +29,14 @@ class InstalledLifecycleTests(unittest.TestCase):
             value={'product':'poststeward','resolved_revision':revision,'release_path':str(release),
                 'install_prefix':str(prefix),'bin_dir':str(binary),'runtime_tree_sha256':tree_digest(release),
                 'origin':'https://app.poststeward.com'}
-            receipt.write_text(json.dumps(value))
-            (binary/'poststeward').write_text(legacy_shim_text(value, prefix))
-            data=root/'state'/'poststeward'/'runtime';data.mkdir();(data/'receipt.json').write_text('durable evidence')
+            data=root/'state'/'poststeward'/'runtime';data.parent.mkdir(parents=True,exist_ok=True);data.mkdir();(data/'receipt.json').write_text('durable evidence')
             with patch.dict(os.environ,{'XDG_STATE_HOME':str(root/'state'),'XDG_CONFIG_HOME':str(root/'config')}),patch('ocpf_post.installed_lifecycle.require_inactive'):
+                from ocpf_post.product_runtime import resolved_paths
+                value['data_roots'] = {name:str(resolved_paths()[name].resolve()) for name in ('config','state','setup')}
+                value['data_roots']['xdg_config_home'] = str(Path(os.environ['XDG_CONFIG_HOME']).resolve())
+                value['receipt_path'] = str(receipt.resolve())
+                receipt.write_text(json.dumps(value))
+                (binary/'poststeward').write_text(pinned_shim_text(value, prefix))
                 review=lifecycle('uninstall',retain_data=True)
                 with self.assertRaises(ValueError):lifecycle('uninstall',retain_data=True,apply=True,expected_sha256='wrong')
                 self.assertTrue((binary/'poststeward').exists())
@@ -67,6 +71,11 @@ class InstalledLifecycleTests(unittest.TestCase):
             with patch.dict(os.environ, {'XDG_STATE_HOME':str(root/'state')}):
                 shim.write_text(historical)
                 self.assertEqual(installation()[0]['resolved_revision'], revision)
+                with patch('ocpf_post.installed_lifecycle.require_inactive'):
+                    review = lifecycle('uninstall')
+                    with self.assertRaisesRegex(ValueError, 'data roots are unrecorded'):
+                        lifecycle('uninstall', apply=True, expected_sha256=review['review_sha256'])
+                self.assertTrue(receipt.is_file())
                 for changed in (historical.replace(revision, 'b'*40),
                                 historical.replace(str(prefix), str(root/'other')),
                                 historical.replace('https://app.poststeward.com', 'https://other.example'),
@@ -127,6 +136,49 @@ class InstalledLifecycleTests(unittest.TestCase):
                     installation()
 
 
+    def test_bound_shim_pins_data_roots_and_direct_lifecycle_refuses_drift(self):
+        from ocpf_post.product_runtime import resolved_paths
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp).resolve()
+            prefix, binary = root/'data', root/'bin'
+            binary.mkdir()
+            revision = 'a'*40
+            release = prefix/'releases'/revision
+            release.mkdir(parents=True)
+            (release/'poststeward').write_text(
+                'printf "%s\\n" "$POSTSTEWARD_RUNTIME_CONFIG_DIR" "$POSTSTEWARD_RUNTIME_STATE_DIR" "$POSTSTEWARD_SETUP_STATE_DIR" "$XDG_STATE_HOME" "$XDG_CONFIG_HOME"\n')
+            (prefix/'current').symlink_to(release)
+            receipt = root/'state'/'poststeward'/'install.json'
+            receipt.parent.mkdir(parents=True)
+            env = {'HOME': str(root), 'XDG_STATE_HOME': str(root/'state'),
+                   'XDG_CONFIG_HOME': str(root/'config'),
+                   'POSTSTEWARD_RUNTIME_STATE_DIR': str(root/'custom-state')}
+            with patch.dict(os.environ, env, clear=True), patch('ocpf_post.installed_lifecycle.require_inactive'):
+                roots = {name:str(resolved_paths()[name].resolve()) for name in ('config','state','setup')}
+                roots['xdg_config_home'] = str(Path(os.environ['XDG_CONFIG_HOME']).resolve())
+                value = {'product':'poststeward', 'resolved_revision':revision,
+                         'release_path':str(release), 'install_prefix':str(prefix),
+                         'bin_dir':str(binary), 'runtime_tree_sha256':tree_digest(release),
+                         'origin':'https://app.poststeward.com', 'data_roots':roots,
+                         'receipt_path':str(receipt)}
+                receipt.write_text(json.dumps(value))
+                shim = binary/'poststeward'
+                shim.write_text(pinned_shim_text(value, prefix))
+                review = lifecycle('uninstall')
+                with patch.dict(os.environ, {'POSTSTEWARD_RUNTIME_STATE_DIR':str(root/'wrong')}):
+                    with self.assertRaisesRegex(ValueError, 'data roots differ'):
+                        lifecycle('uninstall',apply=True,expected_sha256=review['review_sha256'])
+                    result = subprocess.run(['/bin/sh',str(shim)],capture_output=True,text=True,check=True)
+                    self.assertEqual(result.stdout.splitlines(), [roots['config'],roots['state'],roots['setup'],str(root/'state'),roots['xdg_config_home']])
+                with patch.dict(os.environ, {'POSTSTEWARD_RUNTIME_CONFIG_DIR':roots['config'],
+                                             'XDG_CONFIG_HOME':str(root/'wrong-client-home')}):
+                    with self.assertRaisesRegex(ValueError, 'data roots differ'):
+                        lifecycle('uninstall', apply=True, expected_sha256=review['review_sha256'])
+                    result = subprocess.run(['/bin/sh',str(shim)],capture_output=True,text=True,check=True)
+                    self.assertEqual(result.stdout.splitlines()[-1],roots['xdg_config_home'])
+                self.assertTrue(receipt.is_file())
+                self.assertEqual((prefix/'current').resolve(), release)
+
     def test_reviewed_rollback_recovers_each_interrupted_replace(self):
         from ocpf_post import installed_lifecycle, local_store
         for surface in ('poststeward', 'current', 'install.json'):
@@ -160,6 +212,11 @@ class InstalledLifecycleTests(unittest.TestCase):
                 env = {'XDG_STATE_HOME':str(root/'state'), 'XDG_CONFIG_HOME':str(root/'config'),
                        'POSTSTEWARD_RUNTIME_RELEASE_SHA':old}
                 with patch.dict(os.environ, env), patch.object(installed_lifecycle,'require_inactive'):
+                    from ocpf_post.product_runtime import resolved_paths
+                    value['data_roots'] = {name:str(resolved_paths()[name].resolve()) for name in ('config','state','setup')}
+                    value['data_roots']['xdg_config_home'] = str(Path(os.environ['XDG_CONFIG_HOME']).resolve())
+                    value['receipt_path'] = str(receipt.resolve())
+                    receipt.write_text(json.dumps(value))
                     shim = binary/'poststeward'
                     shim.write_text(pinned_shim_text(value, prefix))
                     review = lifecycle('rollback')
@@ -252,17 +309,25 @@ class InstalledLifecycleTests(unittest.TestCase):
             env = {'PATH':str(binary)+os.pathsep+os.environ.get('PATH', os.defpath),
                    'HOME':str(home), 'XDG_STATE_HOME':str(state),
                    'XDG_CONFIG_HOME':str(config), 'XDG_DATA_HOME':str(root/'xdgdata'),
+                   'POSTSTEWARD_RUNTIME_CONFIG_DIR':str(root/'custom config'),
+                   'POSTSTEWARD_RUNTIME_STATE_DIR':str(root/'custom state'),
+                   'POSTSTEWARD_SETUP_STATE_DIR':str(root/'custom setup'),
                    'PYTHONDONTWRITEBYTECODE':'1', 'LANG':'C.UTF-8'}
             receipt.write_text(json.dumps(value))
             shim = binary/'poststeward'
             with patch.dict(os.environ, env, clear=True):
+                from ocpf_post.product_runtime import resolved_paths
+                value['data_roots'] = {name:str(resolved_paths()[name].resolve()) for name in ('config','state','setup')}
+                value['data_roots']['xdg_config_home'] = str(Path(os.environ['XDG_CONFIG_HOME']).resolve())
+                value['receipt_path'] = str(receipt.resolve())
+                receipt.write_text(json.dumps(value))
                 shim.write_text(pinned_shim_text(value, prefix))
             shim.chmod(0o700)
             for name in ('systemctl', 'launchctl'):
                 fake = binary/name
                 fake.write_text(chr(10).join(['#!/bin/sh', 'exit 1', '']))
                 fake.chmod(0o700)
-            evidence = state/'poststeward'/'runtime'/'evidence.json'
+            evidence = Path(env['POSTSTEWARD_RUNTIME_STATE_DIR'])/'evidence.json'
             evidence.parent.mkdir()
             evidence.write_text('durable evidence')
 
@@ -295,12 +360,41 @@ class InstalledLifecycleTests(unittest.TestCase):
             blocked = invoke(['/bin/sh', str(shim), '--version'])
             self.assertEqual(blocked.returncode, 2, blocked.stderr)
             command = shlex.split(json.loads(journal.read_text())['recovery_command'])
-            wrong = invoke(command+['--json'], {**env,
+            direct = ['env', 'POSTSTEWARD_RUNTIME_RELEASE_SHA='+old,
+                      'POSTSTEWARD_ORIGIN='+value['origin'], '/bin/sh',
+                      str(old_path/'poststeward'), 'rollback', '--apply',
+                      '--expected-sha256', review['review_sha256'], '--json']
+            original_journal = journal.read_bytes()
+            wrong = invoke(direct, {**env,
                 'POSTSTEWARD_RUNTIME_STATE_DIR':str(root/'different-state')})
             self.assertNotEqual(wrong.returncode, 0, wrong.stdout)
             self.assertIn('data paths differ', wrong.stdout+wrong.stderr)
-            self.assertTrue(journal.is_file())
-            result = invoke(command+['--json'])
+            self.assertEqual(journal.read_bytes(), original_journal)
+            # The journal's own command must be usable from a fresh shell
+            # without reconstructing the environment of the managed shim.
+            ambient = {**env,
+                'XDG_STATE_HOME':str(root/'ambient-state'),
+                'XDG_CONFIG_HOME':str(root/'ambient-config'),
+                'POSTSTEWARD_RUNTIME_CONFIG_DIR':str(root/'ambient-runtime-config'),
+                'POSTSTEWARD_RUNTIME_STATE_DIR':str(root/'ambient-runtime-state'),
+                'POSTSTEWARD_SETUP_STATE_DIR':str(root/'ambient-setup')}
+            # A fresh shell must not make the real authority invisible.
+            # These are inert fixture records, never a provider activation.
+            import uuid
+            marker = evidence.parent/'automation-authority.json'
+            authority = {'schema_version':1, 'status':'active',
+                         'operation_id':str(uuid.uuid4()), 'installation_id':str(uuid.uuid4()),
+                         'authority_generation':1, 'review_sha256':'c'*64, 'runtime_revision':old,
+                         'activated_at':'2026-01-01T00:00:00Z', 'updated_at':'2026-01-01T00:00:00Z'}
+            marker.write_text(json.dumps(authority))
+            marker.chmod(0o600)
+            denied = invoke(command+['--json'], ambient)
+            self.assertNotEqual(denied.returncode, 0, denied.stdout)
+            self.assertIn('Deactivate with the reviewed cloud-first workflow', denied.stdout+denied.stderr)
+            self.assertEqual(journal.read_bytes(), original_journal)
+            self.assertEqual(json.loads(marker.read_text()), authority)
+            marker.unlink()
+            result = invoke(command+['--json'], ambient)
             self.assertEqual(result.returncode, 0, result.stdout+result.stderr)
             recovered = json.loads(result.stdout)
             self.assertTrue(recovered['recovered'])

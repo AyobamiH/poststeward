@@ -11,6 +11,7 @@ NO_ONBOARD=0
 DRY_RUN=0
 VERIFY=1
 LEGACY_QUIESCENT=0
+ADOPT_DATA_ROOTS=0
 
 usage() {
   cat <<'EOF'
@@ -27,7 +28,8 @@ Options:
   --bin-dir <absolute-path> Command directory (default: ~/.local/bin)
   --origin <https-origin>   Hosted PostSteward origin (default: https://app.poststeward.com)
   --no-onboard              Install and verify without starting machine pairing
-  --legacy-quiescent        Confirm all legacy commands are stopped before shim migration
+  --legacy-quiescent        Confirm all legacy commands and services are stopped before migration
+  --adopt-data-roots         Confirm reviewed original config/state/setup roots for an unbound legacy receipt
   --no-verify               Skip candidate runtime smoke verification
   --dry-run                 Resolve and print the plan without changing files
   -h, --help                Show this help
@@ -48,6 +50,7 @@ while (($#)); do
     --origin) (($# >= 2)) || fail "--origin requires a value"; ORIGIN="$2"; shift 2 ;;
     --no-onboard) NO_ONBOARD=1; shift ;;
     --legacy-quiescent) LEGACY_QUIESCENT=1; shift ;;
+    --adopt-data-roots) ADOPT_DATA_ROOTS=1; shift ;;
     --no-verify) VERIFY=0; shift ;;
     --dry-run) DRY_RUN=1; shift ;;
     -h|--help) usage; exit 0 ;;
@@ -227,18 +230,36 @@ PY_LOCK
 # The standalone installer cannot import lifecycle code from a legacy runtime.
 # Keep its journal and pinned shim format compatible with installed_lifecycle.py.
 installation_transaction() {
-  python3 - "$1" "$PREFIX" "$BIN_DIR" "$RECEIPT" "$RESOLVED_SHA" "$ORIGIN" "$REPOSITORY" "$VERSION" "$LEGACY_QUIESCENT" "$EXPECTED_RUNTIME_TREE_SHA" "${ACTUAL_RUNTIME_TREE_SHA:-}" <<'PY_TRANSACTION'
+  python3 - "$1" "$PREFIX" "$BIN_DIR" "$RECEIPT" "$RESOLVED_SHA" "$ORIGIN" "$REPOSITORY" "$VERSION" "$LEGACY_QUIESCENT" "$ADOPT_DATA_ROOTS" "$EXPECTED_RUNTIME_TREE_SHA" "${ACTUAL_RUNTIME_TREE_SHA:-}" "${TRANSACTION_ROOTS:-}" <<'PY_TRANSACTION'
 from datetime import datetime, timezone
 from hashlib import sha256
 from pathlib import Path
 import json, os, re, shlex, shutil, subprocess, sys, tempfile
 
-mode, prefix, binary, receipt, revision, origin, repository, requested, quiescent, expected_digest, actual_digest = sys.argv[1:]
+mode, prefix, binary, receipt, revision, origin, repository, requested, quiescent, adopt_roots, expected_digest, actual_digest, preflight_roots = sys.argv[1:]
 prefix, binary, receipt = map(Path, (prefix, binary, receipt))
 current, shim = prefix / "current", binary / "poststeward"
 pending = receipt.with_name("install.pending.json")
 quarantine = binary / ".poststeward-legacy-quarantine"
 release = prefix / "releases" / revision
+
+# Match the product entrypoint's path resolution, including public overrides.
+# Bind the actual roots, not only the release and receipt path, to the intent.
+home = Path.home()
+config_home = Path(os.environ.get("XDG_CONFIG_HOME") or home / ".config").expanduser()
+state_home = Path(os.environ.get("XDG_STATE_HOME") or home / ".local" / "state").expanduser()
+root_settings = (
+    ("config", "POSTSTEWARD_RUNTIME_CONFIG_DIR", config_home / "poststeward" / "runtime"),
+    ("state", "POSTSTEWARD_RUNTIME_STATE_DIR", state_home / "poststeward" / "runtime"),
+    ("setup", "POSTSTEWARD_SETUP_STATE_DIR", state_home / "poststeward" / "setup"),
+    ("xdg_config_home", "XDG_CONFIG_HOME", config_home),
+)
+
+def resolve_data_roots():
+    return {name: str(Path(os.environ.get(env) or default).expanduser().resolve())
+            for name, env, default in root_settings}
+
+data_roots = resolve_data_roots()
 
 def exists(path):
     return path.exists() or path.is_symlink()
@@ -277,6 +298,9 @@ def validate(value):
           and value.get("install_prefix", str(prefix)) == str(prefix)
           and value.get("bin_dir", str(binary)) == str(binary),
           "Installer receipt identity is invalid")
+    if "data_roots" in value or "receipt_path" in value:
+        check(value.get("receipt_path") == str(receipt) and value.get("data_roots") == data_roots,
+              "Installation data roots differ from the recorded installation; restore the original environment")
     target = prefix / "releases" / value["resolved_revision"]
     check(value.get("release_path") == str(target) and target.is_dir() and not target.is_symlink()
           and plain(target / "poststeward")
@@ -299,10 +323,54 @@ def shim_bytes(value, legacy=False):
                      + "  rollback|uninstall|update)\n"
                      + "    printf '%s\\n' 'Retained runtime predates recoverable lifecycle; use the verified installer for software changes' >&2\n"
                      + "    exit 2 ;;\nesac\n")
+        if "data_roots" in value:
+            text += "export XDG_STATE_HOME=" + shlex.quote(str(receipt.parent.parent)) + "\n"
+            for name, env, _ in root_settings:
+                text += "export " + env + "=" + shlex.quote(value["data_roots"][name]) + "\n"
     return (text + "export POSTSTEWARD_ORIGIN=" + shlex.quote(value["origin"]) + "\n"
             + "export POSTSTEWARD_RUNTIME_ROOT=" + shlex.quote(str(target)) + "\n"
             + "export POSTSTEWARD_RUNTIME_RELEASE_SHA=" + shlex.quote(value["resolved_revision"]) + "\n"
             + "exec /bin/sh " + shlex.quote(str(target / "poststeward")) + ' "$@"\n').encode()
+
+def legacy_descriptor_clear(path):
+    # Explicit maintenance quiescence remains required across users/namespaces.
+    # This additionally fences visible descriptors of the installation account.
+    if shutil.which("lsof") is not None:
+        readers = subprocess.run(["lsof", "-t", str(path)], capture_output=True, text=True, timeout=10)
+        return readers.returncode == 1 and not readers.stdout.strip() and not readers.stderr.strip()
+    if sys.platform != "linux":
+        return False
+    try:
+        proc = Path("/proc")
+        if not (proc / "self" / "fd").is_dir():
+            return False
+        info = path.stat()
+        identity = (info.st_dev, info.st_ino)
+        uid = os.geteuid()
+        for process in proc.iterdir():
+            if not process.name.isdecimal():
+                continue
+            try:
+                status = (process / "status").read_text()
+                uids = next(line.split()[1:] for line in status.splitlines() if line.startswith("Uid:"))
+                if uid not in map(int, uids):
+                    continue
+                for thread in (process / "task").iterdir():
+                    try:
+                        for descriptor in (thread / "fd").iterdir():
+                            try:
+                                opened = descriptor.stat()
+                            except (FileNotFoundError, ProcessLookupError):
+                                continue
+                            if (opened.st_dev, opened.st_ino) == identity:
+                                return False
+                    except (FileNotFoundError, ProcessLookupError):
+                        continue
+            except (FileNotFoundError, ProcessLookupError):
+                continue
+        return True
+    except (OSError, StopIteration, ValueError):
+        return False
 
 def sync_dir(path):
     fd = os.open(path, os.O_RDONLY)
@@ -326,6 +394,9 @@ def replace(path, staged):
 
 check(all(p.is_absolute() and p.resolve() == p for p in (prefix, binary, receipt.parent))
       and not (prefix / "releases").is_symlink(), "Unsafe installation paths")
+if mode == "commit":
+    check(json.loads(preflight_roots) == data_roots,
+          "Installation data roots differ from preflight; retry after restoring the original environment")
 old_text = None
 old = None
 legacy = False
@@ -335,12 +406,16 @@ if recovering:
     intent = json.loads(pending.read_text())
     check(isinstance(intent, dict) and intent.get("schema_version") == 1 and intent.get("action") == "install",
           "Pending rollback requires the original reviewed rollback recovery, not installation")
+    check(intent.get("data_roots") == data_roots,
+          "Pending install data roots differ; restore the original transaction environment")
     old_text, new, legacy = intent["old_receipt"], intent["new"], intent["legacy"]
     check(isinstance(legacy, bool) and (old_text is None or isinstance(old_text, str)),
           "Invalid pending installation intent")
     old = json.loads(old_text) if old_text is not None else None
     check(not legacy or old is not None, "Invalid legacy migration intent")
     new_target = validate(new)
+    check(new.get("data_roots") == data_roots and new.get("receipt_path") == str(receipt),
+          "Pending install does not contain the reviewed installation data roots")
     check(new_target == release and new.get("origin") == origin and new.get("repository") == repository
           and (not expected_digest or new.get("runtime_tree_sha256") == expected_digest),
           "Pending install requires the same exact revision, origin and repository")
@@ -375,9 +450,14 @@ else:
         check(plain(shim), "refusing to overwrite unrelated command")
         legacy = shim.read_bytes() == shim_bytes(old, True)
         check(legacy or shim.read_bytes() == shim_bytes(old), "refusing to overwrite unrelated command or mixed release identity")
+unbound_old = old is not None and "data_roots" not in old
+if unbound_old:
+    check(quiescent == "1" and adopt_roots == "1",
+          "Legacy installation data roots are unrecorded; verify original config/state/setup roots and stop all commands/services, then use --legacy-quiescent --adopt-data-roots")
 if legacy:
     check(quiescent == "1", "Legacy command migration requires --legacy-quiescent after all commands and services are stopped")
-    check(shutil.which("lsof") is not None, "Legacy migration requires lsof to verify old shim descriptors are closed")
+    check(shutil.which("lsof") is not None or (sys.platform == "linux" and Path("/proc/self/fd").is_dir()),
+          "Legacy migration requires lsof or Linux procfs to verify old shim descriptors are closed")
     if recovering:
         identity = intent.get("legacy_inode")
         check(isinstance(identity, list) and len(identity) == 2 and all(isinstance(x, int) for x in identity),
@@ -392,8 +472,30 @@ if legacy:
               "Legacy shim quarantine changed independently")
 else:
     check(not exists(quarantine), "Unexpected legacy shim quarantine; inspect before lifecycle changes")
+# Check the recorded installation root on every attempt, including recovery.
+# An unbound legacy receipt cannot establish custom-root provenance by itself.
+# Require explicit reviewed adoption and also check its receipt-relative default.
+def check_authority():
+    check(resolve_data_roots() == data_roots,
+          "Installation data roots changed during the transaction; restore the original environment")
+    roots = {Path(data_roots["state"])}
+    if unbound_old:
+        roots.add(receipt.parent / "runtime")
+    for root in roots:
+        marker = root / "automation-authority.json"
+        if exists(marker):
+            message = "local publishing authority is active or cannot be verified; deactivate/review the runtime before changing releases"
+            check(plain(marker), message)
+            try:
+                authority = json.loads(marker.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                raise SystemExit(message)
+            check(isinstance(authority, dict) and authority.get("status") == "inactive", message)
+
+check_authority()
 if mode == "preflight":
     print("recovering" if recovering else ("legacy" if legacy else "ready"))
+    print(json.dumps(data_roots, sort_keys=True, separators=(",", ":")))
     raise SystemExit(0)
 
 if not recovering:
@@ -404,12 +506,13 @@ if not recovering:
            "requested_ref": requested, "resolved_revision": revision,
            "runtime_tree_sha256": actual_digest, "runtime_provenance": json.loads(provenance_path.read_text()),
            "release_path": str(release), "install_prefix": str(prefix), "bin_dir": str(binary),
+           "data_roots": data_roots, "receipt_path": str(receipt),
            "previous_revision": (old["resolved_revision"] if changed else (old or {}).get("previous_revision")),
            "previous_runtime_tree_sha256": (old["runtime_tree_sha256"] if changed else (old or {}).get("previous_runtime_tree_sha256")),
            "origin": origin, "installed_at": datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")}
     validate(new)
     check(isinstance(new["runtime_provenance"], dict), "Candidate provenance is invalid")
-    intent = {"schema_version": 1, "action": "install", "old_receipt": old_text, "new": new, "legacy": legacy}
+    intent = {"schema_version": 1, "action": "install", "old_receipt": old_text, "new": new, "legacy": legacy, "data_roots": data_roots}
     if legacy:
         intent["legacy_inode"] = identity
 else:
@@ -431,14 +534,15 @@ try:
     staged.append(staged_receipt)
     for directory in {prefix, binary, receipt.parent}:
         sync_dir(directory)
+    check_authority()
     if not recovering:
         staged_pending = stage(pending, receipt_bytes(intent), 0o600)
         staged.append(staged_pending)
         replace(pending, staged_pending)
     if legacy:
         # Preserve the old inode while replacing its canonical name. New
-        # invocations see the pending fence; lsof can still find readers of
-        # the old inode through its quarantine hardlink.
+        # invocations see the pending fence; descriptor inspection can still
+        # find readers of the old inode through its quarantine hardlink.
         complete = (plain(shim) and shim.read_bytes() == shim_bytes(new)
                     and current.is_symlink() and current.resolve() == release
                     and plain(receipt) and receipt.read_bytes() == receipt_bytes(new))
@@ -450,11 +554,11 @@ try:
             sync_dir(binary)
         replace(shim, staged_shim)
         if exists(quarantine):
-            readers = subprocess.run(["lsof", "-t", str(quarantine)], capture_output=True, text=True, timeout=10)
-            check(readers.returncode == 1 and not readers.stdout.strip() and not readers.stderr.strip(),
+            check(legacy_descriptor_clear(quarantine),
                   "Legacy command descriptors remain open or quiescence cannot be verified; close them and retry")
     else:
         replace(shim, staged_shim)
+    check_authority()
     for destination, temporary in ((current, staged_current), (receipt, staged_receipt)):
         replace(destination, temporary)
     if legacy and exists(quarantine):
@@ -468,7 +572,9 @@ finally:
 PY_TRANSACTION
 }
 
-TRANSACTION_STATE="$(installation_transaction preflight)" || fail "installation metadata validation failed"
+TRANSACTION_PREFLIGHT="$(installation_transaction preflight)" || fail "installation metadata validation failed"
+TRANSACTION_STATE="${TRANSACTION_PREFLIGHT%%$'\n'*}"
+TRANSACTION_ROOTS="${TRANSACTION_PREFLIGHT#*$'\n'}"
 if [[ "$TRANSACTION_STATE" = "recovering" ]]; then
   # A retry resumes the exact metadata transaction, never onboarding.
   NO_ONBOARD=1
@@ -476,25 +582,7 @@ fi
 
 if [[ -L "$CURRENT" || "$TRANSACTION_STATE" = "recovering" ]]; then
   # Even a same-revision retry can replace a legacy shim or complete metadata.
-  # Recheck inactive authority before any replacement.
-    MARKER="${POSTSTEWARD_RUNTIME_STATE_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/poststeward/runtime}/automation-authority.json"
-    if [[ -e "$MARKER" || -L "$MARKER" ]]; then
-      python3 - "$MARKER" <<'PY' || fail "local publishing authority is active or cannot be verified; deactivate/review the runtime before changing releases"
-import json,sys
-from pathlib import Path
-path=Path(sys.argv[1])
-if not path.is_file() or path.is_symlink():
-    raise SystemExit("automation authority marker must be a plain file")
-try:
-    value=json.loads(path.read_text(encoding="utf-8"))
-except Exception:
-    raise SystemExit("automation authority marker is unreadable")
-if not isinstance(value,dict) or value.get("status") not in {"active","inactive"}:
-    raise SystemExit("automation authority marker is invalid")
-if value["status"] == "active":
-    raise SystemExit("local publishing authority is active")
-PY
-    fi
+  # Publishing authority is checked inside installation_transaction.
     if command -v launchctl >/dev/null 2>&1; then
       for label in com.poststeward.run-due com.poststeward.portfolio-refill com.poststeward.collection com.poststeward.replies; do
         if launchctl print "gui/$(id -u)/$label" >/dev/null 2>&1; then
