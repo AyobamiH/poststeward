@@ -10,6 +10,7 @@ REPOSITORY="${POSTSTEWARD_INSTALL_REPOSITORY:-AyobamiH/poststeward}"
 NO_ONBOARD=0
 DRY_RUN=0
 VERIFY=1
+LEGACY_QUIESCENT=0
 
 usage() {
   cat <<'EOF'
@@ -26,6 +27,7 @@ Options:
   --bin-dir <absolute-path> Command directory (default: ~/.local/bin)
   --origin <https-origin>   Hosted PostSteward origin (default: https://app.poststeward.com)
   --no-onboard              Install and verify without starting machine pairing
+  --legacy-quiescent        Confirm all legacy commands are stopped before shim migration
   --no-verify               Skip candidate runtime smoke verification
   --dry-run                 Resolve and print the plan without changing files
   -h, --help                Show this help
@@ -45,6 +47,7 @@ while (($#)); do
     --bin-dir) (($# >= 2)) || fail "--bin-dir requires a value"; BIN_DIR="$2"; shift 2 ;;
     --origin) (($# >= 2)) || fail "--origin requires a value"; ORIGIN="$2"; shift 2 ;;
     --no-onboard) NO_ONBOARD=1; shift ;;
+    --legacy-quiescent) LEGACY_QUIESCENT=1; shift ;;
     --no-verify) VERIFY=0; shift ;;
     --dry-run) DRY_RUN=1; shift ;;
     -h|--help) usage; exit 0 ;;
@@ -204,19 +207,276 @@ fi
 umask 077
 mkdir -p "$RELEASES" "$BIN_DIR" "$(dirname "$RECEIPT")"
 
-if [[ -e "$CURRENT" && ! -L "$CURRENT" ]]; then
-  fail "managed current runtime path exists but is not a symlink: $CURRENT"
-fi
-if [[ -e "$SHIM" ]]; then
-  [[ -f "$SHIM" && ! -L "$SHIM" ]] || fail "existing poststeward command is not a plain managed file"
-  grep -Fq '# managed-by: poststeward-installer' "$SHIM" ||
-    fail "refusing to overwrite unrelated command: $SHIM"
+# Hold the same receipt-sibling flock as the Python lifecycle writer for the
+# whole installation. The parent shell retains the inherited open description;
+# the Python child merely acquires its non-blocking lock. This also works
+# without the Linux-only flock command.
+LOCK="$RECEIPT.lock"
+[[ ! -L "$LOCK" ]] || fail "installation writer lock is not a plain file"
+exec 9<> "$LOCK"
+python3 - "$LOCK" <<'PY_LOCK' || fail "another installation lifecycle writer holds the lock or lock is invalid"
+import fcntl, os, stat, sys
+opened = os.fstat(9)
+named = os.stat(sys.argv[1], follow_symlinks=False)
+if (not stat.S_ISREG(opened.st_mode) or opened.st_uid != os.getuid()
+        or (opened.st_dev, opened.st_ino) != (named.st_dev, named.st_ino)):
+    raise SystemExit(2)
+fcntl.flock(9, fcntl.LOCK_EX | fcntl.LOCK_NB)
+PY_LOCK
+
+# The standalone installer cannot import lifecycle code from a legacy runtime.
+# Keep its journal and pinned shim format compatible with installed_lifecycle.py.
+installation_transaction() {
+  python3 - "$1" "$PREFIX" "$BIN_DIR" "$RECEIPT" "$RESOLVED_SHA" "$ORIGIN" "$REPOSITORY" "$VERSION" "$LEGACY_QUIESCENT" "$EXPECTED_RUNTIME_TREE_SHA" "${ACTUAL_RUNTIME_TREE_SHA:-}" <<'PY_TRANSACTION'
+from datetime import datetime, timezone
+from hashlib import sha256
+from pathlib import Path
+import json, os, re, shlex, shutil, subprocess, sys, tempfile
+
+mode, prefix, binary, receipt, revision, origin, repository, requested, quiescent, expected_digest, actual_digest = sys.argv[1:]
+prefix, binary, receipt = map(Path, (prefix, binary, receipt))
+current, shim = prefix / "current", binary / "poststeward"
+pending = receipt.with_name("install.pending.json")
+quarantine = binary / ".poststeward-legacy-quarantine"
+release = prefix / "releases" / revision
+
+def exists(path):
+    return path.exists() or path.is_symlink()
+
+def plain(path):
+    return path.is_file() and not path.is_symlink()
+
+def check(condition, message):
+    if not condition:
+        raise SystemExit(message)
+
+def digest(root):
+    result = sha256()
+    skip = {"__pycache__", ".pytest_cache", ".ruff_cache", ".mypy_cache", ".git",
+            ".venv", "venv", "dist", "build", "htmlcov"}
+    for path in sorted(root.rglob("*"), key=lambda p: p.relative_to(root).as_posix()):
+        rel = path.relative_to(root)
+        if any(p in skip or p.endswith(".egg-info") for p in rel.parts):
+            continue
+        check(not path.is_symlink(), "Managed runtime contains a symbolic link")
+        if not path.is_file() or path.name.endswith(".pyc") or path.name in {".coverage", "coverage.xml", "unittest-results.log"}:
+            continue
+        data = path.read_bytes()
+        result.update(rel.as_posix().encode() + b"\0" + str(len(data)).encode() + b"\0"
+                      + sha256(data).hexdigest().encode() + b"\n")
+    return result.hexdigest()
+
+def receipt_bytes(value):
+    return (json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False) + "\n").encode()
+
+def validate(value):
+    check(isinstance(value, dict) and value.get("schema_version") == 1
+          and value.get("product") == "poststeward"
+          and re.fullmatch(r"[a-f0-9]{40}", str(value.get("resolved_revision")))
+          and isinstance(value.get("origin"), str) and value["origin"].startswith("https://")
+          and value.get("install_prefix", str(prefix)) == str(prefix)
+          and value.get("bin_dir", str(binary)) == str(binary),
+          "Installer receipt identity is invalid")
+    target = prefix / "releases" / value["resolved_revision"]
+    check(value.get("release_path") == str(target) and target.is_dir() and not target.is_symlink()
+          and plain(target / "poststeward")
+          and digest(target) == value.get("runtime_tree_sha256"),
+          "existing embedded runtime does not match its recorded tree digest")
+    return target
+
+def shim_bytes(value, legacy=False):
+    target = current if legacy else prefix / "releases" / value["resolved_revision"]
+    text = "#!/bin/sh\n# managed-by: poststeward-installer\nset -eu\n"
+    if not legacy:
+        marker = shlex.quote(str(pending))
+        text += ("if [ -e " + marker + " ] || [ -L " + marker + " ]; then\n"
+                 + "  printf '%s\\n' 'PostSteward installation transaction is pending; recover before running commands. Inspect install.pending.json: retry the exact install, or use the original reviewed rollback recovery_command.' >&2\n"
+                 + "  exit 2\nfi\n")
+        source = target / "src" / "ocpf_post" / "installed_lifecycle.py"
+        if not (source.is_file() and not source.is_symlink()
+                and "LIFECYCLE_TRANSACTION_PROTOCOL = 1" in source.read_text().splitlines()):
+            text += ("case \"${1:-}\" in\n"
+                     + "  rollback|uninstall|update)\n"
+                     + "    printf '%s\\n' 'Retained runtime predates recoverable lifecycle; use the verified installer for software changes' >&2\n"
+                     + "    exit 2 ;;\nesac\n")
+    return (text + "export POSTSTEWARD_ORIGIN=" + shlex.quote(value["origin"]) + "\n"
+            + "export POSTSTEWARD_RUNTIME_ROOT=" + shlex.quote(str(target)) + "\n"
+            + "export POSTSTEWARD_RUNTIME_RELEASE_SHA=" + shlex.quote(value["resolved_revision"]) + "\n"
+            + "exec /bin/sh " + shlex.quote(str(target / "poststeward")) + ' "$@"\n').encode()
+
+def sync_dir(path):
+    fd = os.open(path, os.O_RDONLY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+def stage(path, data, mode):
+    fd, name = tempfile.mkstemp(prefix="." + path.name + "-", dir=path.parent)
+    with os.fdopen(fd, "wb") as out:
+        os.fchmod(out.fileno(), mode)
+        out.write(data)
+        out.flush()
+        os.fsync(out.fileno())
+    return Path(name)
+
+def replace(path, staged):
+    os.replace(staged, path)
+    sync_dir(path.parent)
+
+check(all(p.is_absolute() and p.resolve() == p for p in (prefix, binary, receipt.parent))
+      and not (prefix / "releases").is_symlink(), "Unsafe installation paths")
+old_text = None
+old = None
+legacy = False
+recovering = exists(pending)
+if recovering:
+    check(plain(pending), "Pending installation transaction is not a plain file")
+    intent = json.loads(pending.read_text())
+    check(isinstance(intent, dict) and intent.get("schema_version") == 1 and intent.get("action") == "install",
+          "Pending rollback requires the original reviewed rollback recovery, not installation")
+    old_text, new, legacy = intent["old_receipt"], intent["new"], intent["legacy"]
+    check(isinstance(legacy, bool) and (old_text is None or isinstance(old_text, str)),
+          "Invalid pending installation intent")
+    old = json.loads(old_text) if old_text is not None else None
+    check(not legacy or old is not None, "Invalid legacy migration intent")
+    new_target = validate(new)
+    check(new_target == release and new.get("origin") == origin and new.get("repository") == repository
+          and (not expected_digest or new.get("runtime_tree_sha256") == expected_digest),
+          "Pending install requires the same exact revision, origin and repository")
+    targets = {new_target}
+    shims = {shim_bytes(new)}
+    receipts = {receipt_bytes(new)}
+    if old is not None:
+        targets.add(validate(old))
+        check(old["origin"] == new["origin"], "Pending installation changes paired Cloud origin")
+        changed = old["resolved_revision"] != new["resolved_revision"]
+        check(new.get("previous_revision") == (old["resolved_revision"] if changed else old.get("previous_revision"))
+              and new.get("previous_runtime_tree_sha256") == (old["runtime_tree_sha256"] if changed else old.get("previous_runtime_tree_sha256")),
+              "Pending installation retained release provenance differs")
+        shims.add(shim_bytes(old, legacy))
+        receipts.add(old_text.encode())
+    check((not exists(current) and old is None) or (current.is_symlink() and current.resolve() in targets),
+          "Pending installation current target changed independently")
+    check((not exists(shim) and old is None) or (plain(shim) and shim.read_bytes() in shims),
+          "Pending installation command changed independently")
+    check((not exists(receipt) and old is None) or (plain(receipt) and receipt.read_bytes() in receipts),
+          "Pending installation receipt changed independently")
+else:
+    if any(exists(p) for p in (receipt, current, shim)):
+        check(plain(receipt), "refusing to overwrite unrelated command or incomplete installation receipt")
+        old_text = receipt.read_bytes().decode("utf-8")
+        old = json.loads(old_text)
+        target = validate(old)
+        running = os.environ.get("POSTSTEWARD_RUNTIME_RELEASE_SHA")
+        check(not running or running == old["resolved_revision"], "Running command release is stale; obtain a new lifecycle review")
+        check(old["origin"] == origin, "Existing installation Cloud origin differs; preserve pairing origin")
+        check(current.is_symlink() and current.resolve() == target, "Current release differs from installation receipt")
+        check(plain(shim), "refusing to overwrite unrelated command")
+        legacy = shim.read_bytes() == shim_bytes(old, True)
+        check(legacy or shim.read_bytes() == shim_bytes(old), "refusing to overwrite unrelated command or mixed release identity")
+if legacy:
+    check(quiescent == "1", "Legacy command migration requires --legacy-quiescent after all commands and services are stopped")
+    check(shutil.which("lsof") is not None, "Legacy migration requires lsof to verify old shim descriptors are closed")
+    if recovering:
+        identity = intent.get("legacy_inode")
+        check(isinstance(identity, list) and len(identity) == 2 and all(isinstance(x, int) for x in identity),
+              "Pending legacy migration inode is invalid")
+    else:
+        info = shim.stat()
+        identity = [info.st_dev, info.st_ino]
+    if exists(quarantine):
+        check(recovering and plain(quarantine)
+              and quarantine.read_bytes() == shim_bytes(old, True)
+              and [quarantine.stat().st_dev, quarantine.stat().st_ino] == identity,
+              "Legacy shim quarantine changed independently")
+else:
+    check(not exists(quarantine), "Unexpected legacy shim quarantine; inspect before lifecycle changes")
+if mode == "preflight":
+    print("recovering" if recovering else ("legacy" if legacy else "ready"))
+    raise SystemExit(0)
+
+if not recovering:
+    provenance_path = release / "POSTSTEWARD_RUNTIME_PROVENANCE.json"
+    check(plain(provenance_path), "Candidate runtime provenance is missing")
+    changed = old is not None and old["resolved_revision"] != revision
+    new = {"schema_version": 1, "product": "poststeward", "repository": repository,
+           "requested_ref": requested, "resolved_revision": revision,
+           "runtime_tree_sha256": actual_digest, "runtime_provenance": json.loads(provenance_path.read_text()),
+           "release_path": str(release), "install_prefix": str(prefix), "bin_dir": str(binary),
+           "previous_revision": (old["resolved_revision"] if changed else (old or {}).get("previous_revision")),
+           "previous_runtime_tree_sha256": (old["runtime_tree_sha256"] if changed else (old or {}).get("previous_runtime_tree_sha256")),
+           "origin": origin, "installed_at": datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")}
+    validate(new)
+    check(isinstance(new["runtime_provenance"], dict), "Candidate provenance is invalid")
+    intent = {"schema_version": 1, "action": "install", "old_receipt": old_text, "new": new, "legacy": legacy}
+    if legacy:
+        intent["legacy_inode"] = identity
+else:
+    check(new["runtime_tree_sha256"] == actual_digest, "Pending install candidate digest changed")
+
+# Stage on each destination filesystem; make intent durable before replacing any
+# live metadata. The pinned shim refuses commands while the journal exists.
+staged = []
+try:
+    fd, name = tempfile.mkstemp(prefix=".current-", dir=prefix)
+    os.close(fd)
+    staged_current = Path(name)
+    staged.append(staged_current)
+    staged_current.unlink()
+    staged_current.symlink_to(release)
+    staged_shim = stage(shim, shim_bytes(new), 0o755)
+    staged.append(staged_shim)
+    staged_receipt = stage(receipt, receipt_bytes(new), 0o600)
+    staged.append(staged_receipt)
+    for directory in {prefix, binary, receipt.parent}:
+        sync_dir(directory)
+    if not recovering:
+        staged_pending = stage(pending, receipt_bytes(intent), 0o600)
+        staged.append(staged_pending)
+        replace(pending, staged_pending)
+    if legacy:
+        # Preserve the old inode while replacing its canonical name. New
+        # invocations see the pending fence; lsof can still find readers of
+        # the old inode through its quarantine hardlink.
+        complete = (plain(shim) and shim.read_bytes() == shim_bytes(new)
+                    and current.is_symlink() and current.resolve() == release
+                    and plain(receipt) and receipt.read_bytes() == receipt_bytes(new))
+        if not exists(quarantine) and not complete:
+            check(plain(shim) and shim.read_bytes() == shim_bytes(old, True)
+                  and [shim.stat().st_dev, shim.stat().st_ino] == identity,
+                  "Legacy migration lost its original shim quarantine")
+            os.link(shim, quarantine, follow_symlinks=False)
+            sync_dir(binary)
+        replace(shim, staged_shim)
+        if exists(quarantine):
+            readers = subprocess.run(["lsof", "-t", str(quarantine)], capture_output=True, text=True, timeout=10)
+            check(readers.returncode == 1 and not readers.stdout.strip() and not readers.stderr.strip(),
+                  "Legacy command descriptors remain open or quiescence cannot be verified; close them and retry")
+    else:
+        replace(shim, staged_shim)
+    for destination, temporary in ((current, staged_current), (receipt, staged_receipt)):
+        replace(destination, temporary)
+    if legacy and exists(quarantine):
+        quarantine.unlink()
+        sync_dir(binary)
+    pending.unlink()
+    sync_dir(pending.parent)
+finally:
+    for path in staged:
+        path.unlink(missing_ok=True)
+PY_TRANSACTION
+}
+
+TRANSACTION_STATE="$(installation_transaction preflight)" || fail "installation metadata validation failed"
+if [[ "$TRANSACTION_STATE" = "recovering" ]]; then
+  # A retry resumes the exact metadata transaction, never onboarding.
+  NO_ONBOARD=1
 fi
 
-if [[ -L "$CURRENT" ]]; then
-  CURRENT_TARGET="$(python3 -c 'from pathlib import Path; import sys; print(Path(sys.argv[1]).resolve())' "$CURRENT")"
-  CURRENT_REVISION="$(basename "$CURRENT_TARGET")"
-  if [[ "$CURRENT_REVISION" != "$RESOLVED_SHA" ]]; then
+if [[ -L "$CURRENT" || "$TRANSACTION_STATE" = "recovering" ]]; then
+  # Even a same-revision retry can replace a legacy shim or complete metadata.
+  # Recheck inactive authority before any replacement.
     MARKER="${POSTSTEWARD_RUNTIME_STATE_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/poststeward/runtime}/automation-authority.json"
     if [[ -e "$MARKER" || -L "$MARKER" ]]; then
       python3 - "$MARKER" <<'PY' || fail "local publishing authority is active or cannot be verified; deactivate/review the runtime before changing releases"
@@ -245,14 +505,14 @@ PY
     if command -v systemctl >/dev/null 2>&1; then
       for unit in         poststeward-run-due.timer         poststeward-portfolio-refill.timer         poststeward-collection.timer         poststeward-replies.timer
       do
-        if systemctl --user is-active --quiet "$unit" 2>/dev/null; then
+        if systemctl --user is-active --quiet "$unit" 2>/dev/null || systemctl --user is-enabled --quiet "$unit" 2>/dev/null; then
           fail "PostSteward automation timer $unit is active; close runtime authority before changing releases"
         fi
       done
     fi
-  fi
 fi
 
+[[ ! -L "$RELEASE" ]] || fail "release target must not be a symlink"
 if [[ ! -d "$RELEASE" ]]; then
   fetch_file "https://github.com/$REPOSITORY/archive/$RESOLVED_SHA.tar.gz" "$ARCHIVE"
   mkdir -p "$EXTRACTED"
@@ -321,8 +581,38 @@ PY
       /bin/sh "$CANDIDATE/poststeward" help --json >/dev/null
   fi
 
-  mv "$CANDIDATE" "$RELEASE"
-  chmod -R go-rwx "$RELEASE" 2>/dev/null || true
+  # Never expose a partially copied release, including across filesystems.
+  python3 - "$CANDIDATE" "$RELEASE" <<'PY_RELEASE'
+import os, shutil, sys, tempfile
+from pathlib import Path
+source, release = map(Path, sys.argv[1:])
+def sync(path):
+    fd = os.open(path, os.O_RDONLY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+staging = Path(tempfile.mkdtemp(prefix=".release-", dir=release.parent))
+try:
+    shutil.copytree(source, staging / "runtime", symlinks=True)
+    target = staging / "runtime"
+    for path in target.rglob("*"):
+        if path.is_symlink():
+            raise ValueError("Candidate runtime contains a symbolic link")
+        path.chmod(path.stat().st_mode & 0o700)
+        if path.is_file():
+            sync(path)
+    for directory in sorted((p for p in target.rglob("*") if p.is_dir()), key=lambda p: -len(p.parts)):
+        sync(directory)
+    sync(target)
+    sync(staging)
+    if release.exists() or release.is_symlink():
+        raise ValueError("Release target appeared independently")
+    os.replace(target, release)
+    sync(release.parent)
+finally:
+    shutil.rmtree(staging)
+PY_RELEASE
 fi
 
 if [[ -z "${ACTUAL_RUNTIME_TREE_SHA:-}" ]]; then
@@ -359,66 +649,9 @@ if [[ -n "$EXPECTED_RUNTIME_TREE_SHA" && "$ACTUAL_RUNTIME_TREE_SHA" != "$EXPECTE
   fail "existing embedded runtime does not match the channel manifest digest"
 fi
 
-TMP_LINK="$PREFIX/.current.$.tmp"
-ln -s "$RELEASE" "$TMP_LINK"
-python3 - "$TMP_LINK" "$CURRENT" <<'PY'
-import os, sys
-os.replace(sys.argv[1], sys.argv[2])
-PY
+installation_transaction commit || fail "installation transaction failed; retry the exact revision to recover"
 
-TMP_SHIM="$(mktemp "$BIN_DIR/.poststeward.XXXXXX")"
-python3 - "$TMP_SHIM" "$ORIGIN" "$CURRENT" "$RESOLVED_SHA" <<'PYSHIM'
-from pathlib import Path
-import shlex,sys
-path,origin,current,revision=sys.argv[1:]
-Path(path).write_text("#!/bin/sh\n# managed-by: poststeward-installer\nset -eu\n"
-    + "export POSTSTEWARD_ORIGIN=" + shlex.quote(origin) + "\n"
-    + "export POSTSTEWARD_RUNTIME_ROOT=" + shlex.quote(current) + "\n"
-    + "export POSTSTEWARD_RUNTIME_RELEASE_SHA=" + shlex.quote(revision) + "\n"
-    + "exec /bin/sh " + shlex.quote(current + "/poststeward") + ' "$@"\n')
-PYSHIM
-chmod 0755 "$TMP_SHIM"
-mv -f "$TMP_SHIM" "$SHIM"
-
-POSTSTEWARD_INSTALL_PREFIX_VALUE="$PREFIX" \
-POSTSTEWARD_BIN_DIR_VALUE="$BIN_DIR" \
-POSTSTEWARD_RECEIPT="$RECEIPT" \
-POSTSTEWARD_REQUESTED="$VERSION" \
-POSTSTEWARD_REVISION="$RESOLVED_SHA" \
-POSTSTEWARD_RELEASE="$RELEASE" \
-POSTSTEWARD_ORIGIN_VALUE="$ORIGIN" \
-POSTSTEWARD_REPOSITORY="$REPOSITORY" \
-POSTSTEWARD_RUNTIME_TREE_SHA="$ACTUAL_RUNTIME_TREE_SHA" \
-POSTSTEWARD_RUNTIME_PROVENANCE="$RELEASE/POSTSTEWARD_RUNTIME_PROVENANCE.json" \
-python3 - <<'PY'
-from datetime import datetime, timezone
-import json, os
-from pathlib import Path
-path=Path(os.environ["POSTSTEWARD_RECEIPT"])
-previous=json.loads(path.read_text()) if path.is_file() and not path.is_symlink() else {}
-changed=previous.get("resolved_revision") != os.environ["POSTSTEWARD_REVISION"]
-value={
- "schema_version":1,
- "product":"poststeward",
- "repository":os.environ["POSTSTEWARD_REPOSITORY"],
- "requested_ref":os.environ["POSTSTEWARD_REQUESTED"],
- "resolved_revision":os.environ["POSTSTEWARD_REVISION"],
- "runtime_tree_sha256":os.environ["POSTSTEWARD_RUNTIME_TREE_SHA"],
- "runtime_provenance":json.load(open(os.environ["POSTSTEWARD_RUNTIME_PROVENANCE"],encoding="utf-8")),
- "release_path":os.environ["POSTSTEWARD_RELEASE"],
- "install_prefix":os.environ["POSTSTEWARD_INSTALL_PREFIX_VALUE"],
- "bin_dir":os.environ["POSTSTEWARD_BIN_DIR_VALUE"],
- "previous_revision":previous.get("resolved_revision") if changed else previous.get("previous_revision"),
- "previous_runtime_tree_sha256":previous.get("runtime_tree_sha256") if changed else previous.get("previous_runtime_tree_sha256"),
- "origin":os.environ["POSTSTEWARD_ORIGIN_VALUE"],
- "installed_at":datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00","Z"),
-}
-tmp=path.with_name(path.name+".tmp")
-tmp.write_text(json.dumps(value,sort_keys=True,separators=(",",":"))+"\n",encoding="utf-8")
-tmp.chmod(0o600)
-tmp.replace(path)
-PY
-
+exec 9>&-
 "$SHIM" --version
 printf '%s\n' "Installed PostSteward runtime: $RESOLVED_SHA"
 printf '%s\n' "Command: $SHIM"

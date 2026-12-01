@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, closeSync, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import test, { after, before } from "node:test";
@@ -40,6 +40,15 @@ if not os.path.isabs(target) or not target.startswith(os.environ['FIXTURE_TMP_PR
     sys.exit('download staging file must be in the private temporary directory')
 with open(os.environ['FIXTURE_REQUESTS'], 'a') as log:
     log.write(url + '\\n')
+if os.environ.get('FIXTURE_REQUIRE_WRITER_LOCK') == '1' and '/archive/' in url:
+    import fcntl
+    with open(os.environ['FIXTURE_INSTALL_LOCK'], 'r+b') as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            pass
+        else:
+            sys.exit('installer lost the shared writer lock during archive transfer')
 if os.environ.get('FIXTURE_REQUIRE_BOUNDED_TRANSPORT') == '1' and (
     '--connect-timeout' not in args or '--max-time' not in args
 ):
@@ -167,6 +176,145 @@ test("exact revision reinstall retains local state and downloads the archive onl
   assert.equal(result.status, 0, result.stderr);
   assert.equal(readFileSync(state, "utf8"), '{"retained":true}\n');
   assert.equal(readFileSync(m.env.FIXTURE_REQUESTS, "utf8").trim().split("\n").length, 1);
+});
+
+test("installer shares the lifecycle writer lock and holds it across archive transport", (t) => {
+  const m = machine(t);
+  const lock = m.receipt + ".lock";
+  mkdirSync(join(m.root, "state/poststeward"), { recursive: true });
+  const held = spawnSync("python3", ["-c", [
+    "import fcntl, subprocess, sys",
+    "with open(sys.argv[1], 'a+b') as lock:",
+    "    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)",
+    "    result = subprocess.run(['bash', sys.argv[2], '--version', sys.argv[3], '--no-onboard'])",
+    "    raise SystemExit(result.returncode)",
+  ].join("\n"), lock, installer, revision], { env: m.env, encoding: "utf8", timeout: 30000 });
+  assert.equal(held.status, 2, held.stderr || held.stdout);
+  assert.match(held.stderr, /another installation lifecycle writer holds the lock/);
+  assert.equal(existsSync(m.receipt), false);
+  assert.equal(existsSync(join(m.prefix, "current")), false);
+  assert.equal(existsSync(m.env.FIXTURE_REQUESTS), false);
+  m.env.FIXTURE_REQUIRE_WRITER_LOCK = "1";
+  m.env.FIXTURE_INSTALL_LOCK = lock;
+  const installed = m.run("--version", revision);
+  assert.equal(installed.status, 0, installed.stderr || installed.stdout);
+  const released = spawnSync("python3", ["-c",
+    "import fcntl,sys; f= open(sys.argv[1], 'r+b'); fcntl.flock(f, fcntl.LOCK_EX|fcntl.LOCK_NB)",
+    lock], {env:m.env,encoding:"utf8",timeout:5000});
+  assert.equal(released.status, 0, released.stderr);
+});
+
+// Fault injection is confined to the real installer's transaction subprocess.
+// Kill it after a durable rename (rather than simulating an exception caught
+// by the transaction finally block), then exercise the normal installer retry.
+function injectTransactionTermination(m, surface) {
+  const realPython = execFileSync("which", ["python3"], { encoding: "utf8" }).trim();
+  const wrapper = join(m.root, "tools/python3");
+  writeFileSync(wrapper, [
+    "#!" + realPython,
+    "import os, pathlib, sys",
+    "if sys.argv[1:3] != ['-', 'commit']:",
+    "    os.execv(sys.executable, [sys.executable] + sys.argv[1:])",
+    "script = sys.stdin.read()",
+    "sys.argv = sys.argv[1:]",
+    "replace = os.replace",
+    "def terminate(source, destination):",
+    "    replace(source, destination)",
+    "    if pathlib.Path(destination).name == os.environ.get('FIXTURE_TERMINATE_SURFACE'):",
+    "        os._exit(91)",
+    "os.replace = terminate",
+    "exec(compile(script, '<installer transaction>', 'exec'), {'__name__':'__main__'})",
+  ].join("\n") + "\n");
+  chmodSync(wrapper, 0o755);
+  m.env.FIXTURE_TERMINATE_SURFACE = surface;
+  return () => { delete m.env.FIXTURE_TERMINATE_SURFACE; rmSync(wrapper); };
+}
+
+for (const surface of ["install.pending.json", "poststeward", "current", "install.json"]) {
+  test("installer transaction recovers termination after " + surface, (t) => {
+    const m = machine(t);
+    const first = m.run("--version", revision);
+    assert.equal(first.status, 0, first.stderr || first.stdout);
+    const oldReceipt = readFileSync(m.receipt, "utf8");
+    const sentinel = join(m.root, "state/poststeward/retained-state");
+    writeFileSync(sentinel, "unchanged");
+    // Same inert archive bytes under a distinct fixture revision: this tests
+    // metadata ordering, not remote Git provenance or a real customer upgrade.
+    const next = revision === "a".repeat(40) ? "b".repeat(40) : "a".repeat(40);
+    m.env.FIXTURE_REVISION = next;
+    const stopInjection = injectTransactionTermination(m, surface);
+    const interrupted = m.run("--version", next);
+    stopInjection();
+    assert.notEqual(interrupted.status, 0, interrupted.stdout);
+    const pending = join(m.root, "state/poststeward/install.pending.json");
+    assert.equal(existsSync(pending), true, interrupted.stderr);
+    const intent = JSON.parse(readFileSync(pending, "utf8"));
+    assert.equal(intent.old_receipt, oldReceipt);
+    assert.equal(intent.new.resolved_revision, next);
+    const command = join(m.bin, "poststeward");
+    const blocked = spawnSync(command, ["--version"], { env: m.env, encoding: "utf8" });
+    assert.equal(blocked.status, 2, blocked.stderr || blocked.stdout);
+    assert.match(blocked.stderr, /transaction is pending/);
+    const wrong = m.run("--version", revision);
+    assert.notEqual(wrong.status, 0);
+    assert.match(wrong.stderr, /same exact revision/);
+    const recovered = m.run("--version", next);
+    assert.equal(recovered.status, 0, recovered.stderr || recovered.stdout);
+    assert.equal(existsSync(pending), false);
+    const final = JSON.parse(readFileSync(m.receipt, "utf8"));
+    assert.equal(final.resolved_revision, next);
+    assert.equal(final.previous_revision, revision);
+    assert.equal(final.previous_runtime_tree_sha256, JSON.parse(oldReceipt).runtime_tree_sha256);
+    assert.equal(readFileSync(sentinel, "utf8"), "unchanged");
+    // Validate the generated shim against the independently implemented runtime
+    // formatter, not just against installer-generated bytes.
+    const verified = spawnSync("python3", ["-c",
+      "from ocpf_post.installed_lifecycle import installation; print(installation()[0]['resolved_revision'])"],
+      { env: { ...m.env, PYTHONPATH: resolve("runtime/src"), PYTHONDONTWRITEBYTECODE: "1" }, encoding: "utf8" });
+    assert.equal(verified.status, 0, verified.stderr);
+    assert.equal(verified.stdout.trim(), next);
+  });
+}
+
+test("legacy shim migration refuses absent explicit quiescence and preserves identity", (t) => {
+  const m = machine(t);
+  const installed = m.run("--version", revision);
+  assert.equal(installed.status, 0, installed.stderr);
+  const command = join(m.bin, "poststeward");
+  const oldReceipt = readFileSync(m.receipt, "utf8");
+  const legacy = [
+    "#!/bin/sh", "# managed-by: poststeward-installer", "set -eu",
+    "export POSTSTEWARD_ORIGIN=https://poststeward.example",
+    "export POSTSTEWARD_RUNTIME_ROOT=" + join(m.prefix, "current"),
+    "export POSTSTEWARD_RUNTIME_RELEASE_SHA=" + revision,
+    'exec /bin/sh ' + join(m.prefix, "current/poststeward") + ' "$@"',
+  ].join("\n") + "\n";
+  writeFileSync(command, legacy);
+  const denied = m.run("--version", revision);
+  assert.equal(denied.status, 2, denied.stderr);
+  assert.match(denied.stderr, /legacy-quiescent/);
+  assert.equal(readFileSync(command, "utf8"), legacy);
+  assert.equal(readFileSync(m.receipt, "utf8"), oldReceipt);
+  const next = revision === "a".repeat(40) ? "b".repeat(40) : "a".repeat(40);
+  m.env.FIXTURE_REVISION = next;
+  const descriptor = openSync(command, "r");
+  try {
+    const held = m.run("--version", next, "--legacy-quiescent");
+    assert.equal(held.status, 2, held.stderr || held.stdout);
+    assert.match(held.stderr, /descriptors remain open or quiescence cannot be verified/);
+    assert.equal(realpathSync(join(m.prefix, "current")), join(m.prefix, "releases", revision));
+    assert.equal(readFileSync(m.receipt, "utf8"), oldReceipt);
+    assert.equal(existsSync(join(m.bin, ".poststeward-legacy-quarantine")), true);
+    assert.equal(existsSync(join(m.root, "state/poststeward/install.pending.json")), true);
+  } finally { closeSync(descriptor); }
+  const migrated = m.run("--version", next, "--legacy-quiescent");
+  assert.equal(migrated.status, 0, migrated.stderr || migrated.stdout);
+  assert.match(readFileSync(command, "utf8"), new RegExp("releases/" + next));
+  assert.equal(JSON.parse(readFileSync(m.receipt, "utf8")).resolved_revision, next);
+  assert.equal(existsSync(join(m.bin, ".poststeward-legacy-quarantine")), false);
+  const blocked = spawnSync(command, ["rollback", "--apply"], { env: m.env, encoding: "utf8" });
+  assert.equal(blocked.status, 2, blocked.stderr || blocked.stdout);
+  assert.match(blocked.stderr, /predates recoverable lifecycle/);
 });
 
 test("installer refuses to replace an unrelated command", (t) => {

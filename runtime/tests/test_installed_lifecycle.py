@@ -3,10 +3,11 @@ import json
 import os
 from pathlib import Path
 import tempfile
+import subprocess
 import unittest
 from unittest.mock import patch
 
-from ocpf_post.installed_lifecycle import lifecycle, tree_digest
+from ocpf_post.installed_lifecycle import installation, legacy_shim_text, lifecycle, pending_path, pinned_shim_text, tree_digest
 
 
 class InstalledLifecycleTests(unittest.TestCase):
@@ -23,10 +24,13 @@ class InstalledLifecycleTests(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix="Owner's machine ") as temp:
             root=Path(temp);prefix=root/'data'/'poststeward';binary=root/'bin';revision='a'*40
             release=prefix/'releases'/revision;release.mkdir(parents=True);binary.mkdir();(release/'poststeward').write_text('runtime')
-            (prefix/'current').symlink_to(release);(binary/'poststeward').write_text('# managed-by: poststeward-installer\n')
+            (prefix/'current').symlink_to(release)
             receipt=root/'state'/'poststeward'/'install.json';receipt.parent.mkdir(parents=True)
-            receipt.write_text(json.dumps({'product':'poststeward','resolved_revision':revision,'release_path':str(release),
-                'install_prefix':str(prefix),'bin_dir':str(binary),'runtime_tree_sha256':tree_digest(release)}))
+            value={'product':'poststeward','resolved_revision':revision,'release_path':str(release),
+                'install_prefix':str(prefix),'bin_dir':str(binary),'runtime_tree_sha256':tree_digest(release),
+                'origin':'https://app.poststeward.com'}
+            receipt.write_text(json.dumps(value))
+            (binary/'poststeward').write_text(legacy_shim_text(value, prefix))
             data=root/'state'/'poststeward'/'runtime';data.mkdir();(data/'receipt.json').write_text('durable evidence')
             with patch.dict(os.environ,{'XDG_STATE_HOME':str(root/'state'),'XDG_CONFIG_HOME':str(root/'config')}),patch('ocpf_post.installed_lifecycle.require_inactive'):
                 review=lifecycle('uninstall',retain_data=True)
@@ -34,6 +38,282 @@ class InstalledLifecycleTests(unittest.TestCase):
                 self.assertTrue((binary/'poststeward').exists())
                 lifecycle('uninstall',retain_data=True,apply=True,expected_sha256=review['review_sha256'])
                 self.assertFalse((binary/'poststeward').exists());self.assertEqual((data/'receipt.json').read_text(),'durable evidence')
+
+    def test_legacy_shim_identity_must_match_current_and_receipt(self):
+        # Independently construct the historical shell format rather than using
+        # the validator's formatter as both expected and actual.
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            prefix, binary = root/'data', root/'bin'
+            revision = 'a'*40
+            release = prefix/'releases'/revision
+            release.mkdir(parents=True)
+            binary.mkdir()
+            (release/'poststeward').write_text('runtime')
+            (prefix/'current').symlink_to(release)
+            receipt = root/'state'/'poststeward'/'install.json'
+            receipt.parent.mkdir(parents=True)
+            value = {'product':'poststeward', 'resolved_revision':revision,
+                     'release_path':str(release), 'install_prefix':str(prefix),
+                     'bin_dir':str(binary), 'runtime_tree_sha256':tree_digest(release),
+                     'origin':'https://app.poststeward.com'}
+            receipt.write_text(json.dumps(value))
+            shim = binary/'poststeward'
+            historical = ('#!/bin/sh\n# managed-by: poststeward-installer\nset -eu\n'
+                          'export POSTSTEWARD_ORIGIN=https://app.poststeward.com\n'
+                          f'export POSTSTEWARD_RUNTIME_ROOT={prefix}/current\n'
+                          f'export POSTSTEWARD_RUNTIME_RELEASE_SHA={revision}\n'
+                          f'exec /bin/sh {prefix}/current/poststeward "$@"\n')
+            with patch.dict(os.environ, {'XDG_STATE_HOME':str(root/'state')}):
+                shim.write_text(historical)
+                self.assertEqual(installation()[0]['resolved_revision'], revision)
+                for changed in (historical.replace(revision, 'b'*40),
+                                historical.replace(str(prefix), str(root/'other')),
+                                historical.replace('https://app.poststeward.com', 'https://other.example'),
+                                '# managed-by: poststeward-installer\n'):
+                    with self.subTest(shim=changed):
+                        shim.write_text(changed)
+                        with self.assertRaisesRegex(ValueError, 'command identity'):
+                            installation()
+                shim.write_text(historical)
+                receipt.write_text(json.dumps({**value, 'release_path':str(root/'other')}))
+                with self.assertRaisesRegex(ValueError, 'Current release'):
+                    installation()
+
+    def test_pinned_shim_stale_descriptor_cannot_report_wrong_release(self):
+        with tempfile.TemporaryDirectory(prefix="Owner's machine ") as temp:
+            root = Path(temp)
+            prefix, binary = root/'data', root/'bin'
+            binary.mkdir()
+            shim = binary/'poststeward'
+            receipt = root/'state'/'poststeward'/'install.json'
+            receipt.parent.mkdir(parents=True)
+            current = prefix/'current'
+            values = []
+            for revision in ('a'*40, 'b'*40):
+                release = prefix/'releases'/revision
+                release.mkdir(parents=True)
+                # Inert runtime independently reports the code identity and supplied SHA.
+                (release/'poststeward').write_text(
+                    f"printf '%s:%s\\n' {revision} \"$POSTSTEWARD_RUNTIME_RELEASE_SHA\"\n")
+                values.append({'product':'poststeward', 'resolved_revision':revision,
+                               'release_path':str(release), 'install_prefix':str(prefix),
+                               'bin_dir':str(binary), 'runtime_tree_sha256':tree_digest(release),
+                               'origin':'https://app.poststeward.com'})
+            with patch.dict(os.environ, {'XDG_STATE_HOME':str(root/'state')}):
+                def promote(value):
+                    current.unlink(missing_ok=True)
+                    current.symlink_to(value['release_path'])
+                    receipt.write_text(json.dumps(value))
+                    replacement = binary/'replacement'
+                    replacement.write_text(pinned_shim_text(value, prefix))
+                    replacement.replace(shim)
+                promote(values[0])
+                with shim.open() as opened:
+                    promote(values[1])
+                    # Execute bytes from the pre-promotion descriptor after promotion.
+                    stale = subprocess.run(['/bin/sh'], input=opened.read(),
+                                           capture_output=True, text=True, check=True)
+                fresh = subprocess.run(['/bin/sh', str(shim)], capture_output=True,
+                                       text=True, check=True)
+                self.assertEqual(stale.stdout.strip(), 'a'*40+':'+'a'*40)
+                self.assertEqual(fresh.stdout.strip(), 'b'*40+':'+'b'*40)
+                self.assertEqual(installation()[0]['resolved_revision'], 'b'*40)
+                pending_path().write_text('{}')
+                blocked = subprocess.run(['/bin/sh', str(shim)], capture_output=True, text=True)
+                self.assertEqual(blocked.returncode, 2)
+                self.assertIn('transaction is pending', blocked.stderr)
+                with self.assertRaisesRegex(ValueError, 'transaction is pending'):
+                    installation()
+
+
+    def test_reviewed_rollback_recovers_each_interrupted_replace(self):
+        from ocpf_post import installed_lifecycle, local_store
+        for surface in ('poststeward', 'current', 'install.json'):
+            with self.subTest(surface=surface), tempfile.TemporaryDirectory() as temp:
+                root = Path(temp).resolve()
+                prefix, binary = root/'data', root/'bin'
+                binary.mkdir()
+                receipt = root/'state'/'poststeward'/'install.json'
+                receipt.parent.mkdir(parents=True)
+                old, previous = 'b'*40, 'a'*40
+                for revision in (old, previous):
+                    release = prefix/'releases'/revision
+                    release.mkdir(parents=True)
+                    (release/'poststeward').write_text('exit 0\n')
+                    (release/'POSTSTEWARD_RUNTIME_PROVENANCE.json').write_text(
+                        json.dumps({'source_revision': revision}))
+                current = prefix/'current'
+                current.symlink_to(prefix/'releases'/old)
+                value = {'product':'poststeward', 'resolved_revision':old,
+                         'release_path':str(prefix/'releases'/old), 'install_prefix':str(prefix),
+                         'bin_dir':str(binary), 'origin':'https://app.poststeward.com',
+                         'runtime_tree_sha256':tree_digest(prefix/'releases'/old),
+                         'previous_revision':previous,
+                         'previous_runtime_tree_sha256':tree_digest(prefix/'releases'/previous),
+                         'runtime_provenance':{'source_revision':old}}
+                receipt.write_text(json.dumps(value))
+                data = root/'state'/'poststeward'/'runtime'
+                data.mkdir()
+                evidence = data/'durable.json'
+                evidence.write_text('unchanged')
+                env = {'XDG_STATE_HOME':str(root/'state'), 'XDG_CONFIG_HOME':str(root/'config'),
+                       'POSTSTEWARD_RUNTIME_RELEASE_SHA':old}
+                with patch.dict(os.environ, env), patch.object(installed_lifecycle,'require_inactive'):
+                    shim = binary/'poststeward'
+                    shim.write_text(pinned_shim_text(value, prefix))
+                    review = lifecycle('rollback')
+                    expected = review['review_sha256']
+                    original_replace = os.replace
+                    def fail_replace(source, destination):
+                        if Path(destination).name == surface:
+                            raise OSError('injected atomic replacement failure')
+                        return original_replace(source, destination)
+                    with patch.object(installed_lifecycle.os,'replace',side_effect=fail_replace):
+                        with self.assertRaisesRegex(OSError,'injected atomic replacement'):
+                            lifecycle('rollback',apply=True,expected_sha256=expected)
+                    self.assertTrue(pending_path().is_file())
+                    journal = json.loads(pending_path().read_text())
+                    self.assertIn(expected, journal['recovery_command'])
+                    self.assertIn(str(prefix/'releases'/old/'poststeward'), journal['recovery_command'])
+                    original_journal = pending_path().read_bytes()
+                    journal['old_receipt'] += ' '
+                    pending_path().write_text(json.dumps(journal))
+                    with self.assertRaisesRegex(ValueError, 'original receipt differs'):
+                        lifecycle('rollback',apply=True,expected_sha256=expected)
+                    pending_path().write_bytes(original_journal)
+                    with patch.dict(os.environ, {'POSTSTEWARD_RUNTIME_STATE_DIR':str(root/'different-state')}):
+                        with self.assertRaisesRegex(ValueError, 'data paths differ'):
+                            lifecycle('rollback',apply=True,expected_sha256=expected)
+                    self.assertEqual(pending_path().read_bytes(), original_journal)
+                    blocked = subprocess.run(['/bin/sh',str(shim)],capture_output=True,text=True)
+                    self.assertEqual(blocked.returncode,2)
+                    with self.assertRaisesRegex(ValueError,'transaction is pending'):
+                        installation()
+                    with self.assertRaisesRegex(ValueError,'original exact reviewed approval'):
+                        lifecycle('rollback',apply=True,expected_sha256='wrong')
+                    # Writer contention is a denial, not a second transaction.
+                    with local_store.locked(receipt):
+                        with self.assertRaisesRegex(ValueError,'writer holds the lock'):
+                            lifecycle('rollback',apply=True,expected_sha256=expected)
+                    result = lifecycle('rollback',apply=True,expected_sha256=expected)
+                    self.assertTrue(result['recovered'])
+                    self.assertFalse(pending_path().exists())
+                    final, _, _ = installation()
+                    self.assertEqual(final['resolved_revision'], previous)
+                    self.assertEqual(final['previous_revision'], old)
+                    self.assertEqual(final['runtime_provenance'], {'source_revision':previous})
+                    self.assertEqual(evidence.read_text(),'unchanged')
+                    self.assertEqual(current.resolve(),prefix/'releases'/previous)
+                    self.assertEqual(shim.read_text(),pinned_shim_text(final,prefix))
+                    # A stale writer cannot mutate the current installation.
+                    with self.assertRaisesRegex(ValueError,'release is stale'):
+                        lifecycle('rollback',apply=True,expected_sha256=expected)
+                    with patch.dict(os.environ, {'POSTSTEWARD_RUNTIME_RELEASE_SHA':previous}):
+                        with self.assertRaisesRegex(ValueError,'review changed'):
+                            lifecycle('rollback',apply=True,expected_sha256=expected)
+                    legacy_block = subprocess.run(['/bin/sh',str(shim),'rollback','--apply'],capture_output=True,text=True)
+                    self.assertEqual(legacy_block.returncode,2)
+                    self.assertIn('predates recoverable lifecycle',legacy_block.stderr)
+
+    def test_cli_rollback_recovers_after_process_exit(self):
+        # Run the real launcher and corrected runtime from disposable release
+        # trees. Service inspection is inert; no customer or provider access.
+        import shlex
+        import shutil
+        from ocpf_post import installed_lifecycle
+        runtime = Path(installed_lifecycle.__file__).resolve().parents[2]
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp).resolve()
+            prefix, binary = root/'data', root/'bin'
+            binary.mkdir()
+            home, state, config = root/'home', root/'state', root/'config'
+            home.mkdir()
+            receipt = state/'poststeward'/'install.json'
+            receipt.parent.mkdir(parents=True)
+            old, previous = 'b'*40, 'a'*40
+            for revision in (old, previous):
+                release = prefix/'releases'/revision
+                shutil.copytree(runtime, release, ignore=shutil.ignore_patterns(
+                    '__pycache__', '.venv', 'venv', '.pytest_cache', '.git'))
+                (release/'POSTSTEWARD_RUNTIME_PROVENANCE.json').write_text(
+                    json.dumps({'source_revision': revision}))
+            old_path, previous_path = prefix/'releases'/old, prefix/'releases'/previous
+            current = prefix/'current'
+            current.symlink_to(old_path)
+            value = {'schema_version':1, 'product':'poststeward',
+                     'resolved_revision':old, 'release_path':str(old_path),
+                     'install_prefix':str(prefix), 'bin_dir':str(binary),
+                     'origin':'https://app.poststeward.com',
+                     'runtime_tree_sha256':tree_digest(old_path),
+                     'previous_revision':previous,
+                     'previous_runtime_tree_sha256':tree_digest(previous_path),
+                     'runtime_provenance':{'source_revision':old}}
+            env = {'PATH':str(binary)+os.pathsep+os.environ.get('PATH', os.defpath),
+                   'HOME':str(home), 'XDG_STATE_HOME':str(state),
+                   'XDG_CONFIG_HOME':str(config), 'XDG_DATA_HOME':str(root/'xdgdata'),
+                   'PYTHONDONTWRITEBYTECODE':'1', 'LANG':'C.UTF-8'}
+            receipt.write_text(json.dumps(value))
+            shim = binary/'poststeward'
+            with patch.dict(os.environ, env, clear=True):
+                shim.write_text(pinned_shim_text(value, prefix))
+            shim.chmod(0o700)
+            for name in ('systemctl', 'launchctl'):
+                fake = binary/name
+                fake.write_text(chr(10).join(['#!/bin/sh', 'exit 1', '']))
+                fake.chmod(0o700)
+            evidence = state/'poststeward'/'runtime'/'evidence.json'
+            evidence.parent.mkdir()
+            evidence.write_text('durable evidence')
+
+            def invoke(args, environment=env):
+                return subprocess.run(args, env=environment, capture_output=True,
+                                      text=True, timeout=30, check=False)
+
+            result = invoke(['/bin/sh', str(shim), 'rollback', '--json'])
+            self.assertEqual(result.returncode, 0, result.stdout+result.stderr)
+            review = json.loads(result.stdout)
+            fault = root/'fault'
+            fault.mkdir()
+            (fault/'sitecustomize.py').write_text(chr(10).join([
+                'import os',
+                'original=os.replace',
+                'def stop(source,destination,*args,**kwargs):',
+                '    if os.fspath(destination)==os.environ.get(' + repr('TEST_RECEIPT') + '): os._exit(71)',
+                '    return original(source,destination,*args,**kwargs)',
+                'os.replace=stop',
+                '',
+            ]))
+            result = invoke(['/bin/sh', str(shim), 'rollback', '--apply',
+                             '--expected-sha256', review['review_sha256'], '--json'],
+                            {**env, 'PYTHONPATH':str(fault), 'TEST_RECEIPT':str(receipt)})
+            self.assertEqual(result.returncode, 71, result.stdout+result.stderr)
+            journal = receipt.with_name('install.pending.json')
+            self.assertTrue(journal.is_file())
+            self.assertEqual(current.resolve(), previous_path)
+            self.assertEqual(json.loads(receipt.read_text())['resolved_revision'], old)
+            blocked = invoke(['/bin/sh', str(shim), '--version'])
+            self.assertEqual(blocked.returncode, 2, blocked.stderr)
+            command = shlex.split(json.loads(journal.read_text())['recovery_command'])
+            wrong = invoke(command+['--json'], {**env,
+                'POSTSTEWARD_RUNTIME_STATE_DIR':str(root/'different-state')})
+            self.assertNotEqual(wrong.returncode, 0, wrong.stdout)
+            self.assertIn('data paths differ', wrong.stdout+wrong.stderr)
+            self.assertTrue(journal.is_file())
+            result = invoke(command+['--json'])
+            self.assertEqual(result.returncode, 0, result.stdout+result.stderr)
+            recovered = json.loads(result.stdout)
+            self.assertTrue(recovered['recovered'])
+            self.assertFalse(recovered['publishing_authority'])
+            self.assertFalse(journal.exists())
+            final = json.loads(receipt.read_text())
+            self.assertEqual(final['resolved_revision'], previous)
+            self.assertEqual(final['previous_revision'], old)
+            self.assertEqual(final['runtime_tree_sha256'], tree_digest(previous_path))
+            self.assertEqual(current.resolve(), previous_path)
+            self.assertEqual(evidence.read_text(), 'durable evidence')
+            with patch.dict(os.environ, env, clear=True):
+                self.assertEqual(shim.read_text(), pinned_shim_text(final, prefix))
 
     def test_delete_data_refuses_symbolic_ancestor_even_with_product_named_path(self):
         from ocpf_post import installed_lifecycle

@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shlex
 import shutil
 import subprocess
 import tempfile
@@ -14,6 +15,7 @@ from typing import Any
 from ocpf_post import automation_authority, local_store
 from ocpf_post.product_runtime import resolved_paths
 
+LIFECYCLE_TRANSACTION_PROTOCOL = 1
 SHA = re.compile(r'^[a-f0-9]{40}$')
 SKIP = {'__pycache__', '.pytest_cache', '.ruff_cache', '.mypy_cache', '.git', '.venv',
         'venv', 'dist', 'build', 'htmlcov'}
@@ -39,12 +41,62 @@ def tree_digest(root: Path) -> str:
     return value.hexdigest()
 
 
+def legacy_shim_text(value: dict[str, Any], prefix: Path) -> str:
+    """Recognise the exact historical installer shim, not just its marker."""
+    origin = value.get('origin')
+    revision = value.get('resolved_revision')
+    if not isinstance(origin, str) or not origin.startswith('https://') or not SHA.fullmatch(str(revision)):
+        raise ValueError('Installer receipt origin or revision is invalid')
+    current = prefix / 'current'
+    return ("#!/bin/sh\n# managed-by: poststeward-installer\nset -eu\n"
+            + "export POSTSTEWARD_ORIGIN=" + shlex.quote(origin) + "\n"
+            + "export POSTSTEWARD_RUNTIME_ROOT=" + shlex.quote(str(current)) + "\n"
+            + "export POSTSTEWARD_RUNTIME_RELEASE_SHA=" + shlex.quote(revision) + "\n"
+            + "exec /bin/sh " + shlex.quote(str(current / 'poststeward')) + ' "$@"\n')
+
+
+def pending_path() -> Path:
+    return receipt_path().with_name('install.pending.json')
+
+
+def pinned_shim_text(value: dict[str, Any], prefix: Path) -> str:
+    """Bind code and claimed release to one immutable path, including stale readers."""
+    # Reuse the exact legacy identity validation; never interpolate untrusted shell text.
+    legacy_shim_text(value, prefix)
+    revision = value['resolved_revision']
+    target = prefix / 'releases' / revision
+    if value.get('release_path') != str(target):
+        raise ValueError('Installer receipt release path is invalid')
+    pending = shlex.quote(str(pending_path()))
+    source = target / 'src' / 'ocpf_post' / 'installed_lifecycle.py'
+    supports_transaction = (source.is_file() and not source.is_symlink()
+                            and 'LIFECYCLE_TRANSACTION_PROTOCOL = 1' in source.read_text().splitlines())
+    legacy_guard = ''
+    if not supports_transaction:
+        legacy_guard = ("case \"${1:-}\" in\n"
+                        + "  rollback|uninstall|update)\n"
+                        + "    printf '%s\\n' 'Retained runtime predates recoverable lifecycle; use the verified installer for software changes' >&2\n"
+                        + "    exit 2 ;;\nesac\n")
+    return ("#!/bin/sh\n# managed-by: poststeward-installer\nset -eu\n"
+            + "if [ -e " + pending + " ] || [ -L " + pending + " ]; then\n"
+            + "  printf '%s\\n' 'PostSteward installation transaction is pending; recover before running commands. Inspect install.pending.json: retry the exact install, or use the original reviewed rollback recovery_command.' >&2\n"
+            + "  exit 2\nfi\n"
+            + legacy_guard
+            + "export POSTSTEWARD_ORIGIN=" + shlex.quote(value['origin']) + "\n"
+            + "export POSTSTEWARD_RUNTIME_ROOT=" + shlex.quote(str(target)) + "\n"
+            + "export POSTSTEWARD_RUNTIME_RELEASE_SHA=" + shlex.quote(revision) + "\n"
+            + "exec /bin/sh " + shlex.quote(str(target / 'poststeward')) + ' "$@"\n')
+
+
 def installation() -> tuple[dict[str, Any], Path, Path]:
     path = receipt_path()
+    if pending_path().exists() or pending_path().is_symlink():
+        raise ValueError('PostSteward installation transaction is pending; recover before lifecycle changes')
     if not path.is_file() or path.is_symlink():
         raise ValueError('Installer receipt is missing or not a plain file')
     value = json.loads(path.read_text())
-    if value.get('product') != 'poststeward' or not SHA.fullmatch(str(value.get('resolved_revision', ''))):
+    if (not isinstance(value, dict) or value.get('product') != 'poststeward'
+            or not SHA.fullmatch(str(value.get('resolved_revision', '')))):
         raise ValueError('Installer receipt identity is invalid')
     prefix = Path(value.get('install_prefix') or Path(value['release_path']).parent.parent)
     binary = Path(value.get('bin_dir') or Path.home() / '.local' / 'bin')
@@ -52,13 +104,18 @@ def installation() -> tuple[dict[str, Any], Path, Path]:
     if not prefix.is_absolute() or prefix.is_symlink() or not current.is_symlink():
         raise ValueError('Installation is not a managed plain prefix/current symlink')
     expected = prefix / 'releases' / value['resolved_revision']
-    if current.resolve() != expected.resolve() or expected.is_symlink() or not expected.is_dir():
+    if (not binary.is_absolute() or value.get('release_path') != str(expected)
+            or (prefix / 'releases').is_symlink() or current.resolve() != expected.resolve()
+            or expected.is_symlink() or not expected.is_dir()):
         raise ValueError('Current release changed independently of its installer receipt')
     if tree_digest(expected) != value.get('runtime_tree_sha256'):
         raise ValueError('Current runtime does not match its recorded tree digest')
     shim = binary / 'poststeward'
-    if shim.is_symlink() or not shim.is_file() or '# managed-by: poststeward-installer' not in shim.read_text():
+    if shim.is_symlink() or not shim.is_file():
         raise ValueError('PostSteward command is not an installer-managed plain shim')
+    if shim.read_bytes() not in {legacy_shim_text(value, prefix).encode('utf-8'),
+                                 pinned_shim_text(value, prefix).encode('utf-8')}:
+        raise ValueError('PostSteward command identity differs from its installer receipt')
     return value, prefix, binary
 
 
@@ -75,12 +132,180 @@ def require_inactive() -> None:
         raise ValueError('PostSteward background jobs are still enabled or loaded; deactivate first')
 
 
+def _sync_directory(path: Path) -> None:
+    fd = os.open(path, os.O_RDONLY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def _stage_file(path: Path, data: bytes, mode: int) -> Path:
+    fd, name = tempfile.mkstemp(prefix='.' + path.name + '-', dir=path.parent)
+    staged = Path(name)
+    try:
+        with os.fdopen(fd, 'wb') as handle:
+            os.fchmod(handle.fileno(), mode)
+            handle.write(data)
+            handle.flush()
+            os.fsync(handle.fileno())
+        return staged
+    except BaseException:
+        staged.unlink(missing_ok=True)
+        raise
+
+
+def _receipt_bytes(value: dict[str, Any]) -> bytes:
+    return (json.dumps(value, sort_keys=True, separators=(',', ':'), allow_nan=False) + '\n').encode()
+
+
+def _rollback_value(value: dict[str, Any], target: Path) -> dict[str, Any]:
+    result = {**value, 'resolved_revision': value['previous_revision'],
+              'release_path': str(target), 'runtime_tree_sha256': value['previous_runtime_tree_sha256'],
+              'previous_revision': value['resolved_revision'],
+              'previous_runtime_tree_sha256': value['runtime_tree_sha256']}
+    # The retained release carries its own provenance, not the outgoing release's.
+    if 'runtime_provenance' in value:
+        provenance = target / 'POSTSTEWARD_RUNTIME_PROVENANCE.json'
+        if provenance.is_symlink() or not provenance.is_file():
+            raise ValueError('Retained runtime provenance is missing or invalid')
+        result['runtime_provenance'] = json.loads(provenance.read_text())
+        if not isinstance(result['runtime_provenance'], dict):
+            raise ValueError('Retained runtime provenance is invalid')
+    return result
+
+
+def _validate_rollback_intent(intent: dict[str, Any], expected_sha256: str | None) -> tuple[Path, Path, dict[str, Any]]:
+    """Check the reviewed transition and all actual surfaces before any recovery write."""
+    if not isinstance(intent, dict) or intent.get('schema_version') != 1 or intent.get('action') != 'rollback':
+        raise ValueError('Unrecognised pending installation transaction')
+    review = intent.get('review')
+    old = intent.get('old')
+    new = intent.get('new')
+    if not all(isinstance(x, dict) for x in (review, old, new)):
+        raise ValueError('Invalid pending installation transaction')
+    old_receipt = intent.get('old_receipt')
+    if (not isinstance(old_receipt, str) or json.loads(old_receipt) != old
+            or hashlib.sha256(old_receipt.encode()).hexdigest() != review.get('receipt_sha256')):
+        raise ValueError('Pending rollback original receipt differs from the reviewed identity')
+    review_hash = hashlib.sha256(json.dumps(review, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
+    if review_hash != expected_sha256 or review_hash != intent.get('review_sha256'):
+        raise ValueError('Pending rollback requires the original exact reviewed approval')
+    if review.get('action') != 'rollback':
+        raise ValueError('Pending rollback review is invalid')
+    # Recovery must use the same reviewed state and configuration roots.
+    # Otherwise the inactive check could inspect a different installation.
+    if review.get('data_paths') != [str(resolved_paths()[name]) for name in ('config', 'state', 'setup')]:
+        raise ValueError('Pending rollback data paths differ from the original review')
+    prefix, binary = Path(review['install_prefix']), Path(review['bin_dir'])
+    if (not prefix.is_absolute() or not binary.is_absolute()
+            or prefix.resolve() != prefix or binary.resolve() != binary
+            or (prefix / 'releases').is_symlink()):
+        raise ValueError('Pending rollback has unsafe installation paths')
+    for value in (old, new):
+        revision = value.get('resolved_revision')
+        if (value.get('product') != 'poststeward' or not SHA.fullmatch(str(revision))
+                or value.get('install_prefix', str(prefix)) != str(prefix)
+                or value.get('bin_dir', str(binary)) != str(binary)):
+            raise ValueError('Pending rollback release identity is invalid')
+        target = prefix / 'releases' / revision
+        if (value.get('release_path') != str(target) or target.is_symlink()
+                or not target.is_dir() or tree_digest(target) != value.get('runtime_tree_sha256')):
+            raise ValueError('Pending rollback release tree does not match its receipt')
+    if (review.get('current_revision') != old['resolved_revision']
+            or review.get('previous_revision') != new['resolved_revision']
+            or old.get('previous_revision') != new['resolved_revision']
+            or new != _rollback_value(old, Path(new['release_path']))):
+        raise ValueError('Pending rollback is not the reviewed exact retained release')
+    current, shim, receipt = prefix / 'current', binary / 'poststeward', receipt_path()
+    if (not current.is_symlink() or current.resolve() not in
+            {Path(old['release_path']), Path(new['release_path'])}
+            or shim.is_symlink() or not shim.is_file()
+            or receipt.is_symlink() or not receipt.is_file()):
+        raise ValueError('Pending rollback surfaces are not managed old/new identities')
+    # Only the exact previously recorded receipt or the exact prepared replacement is allowed.
+    receipt_data = receipt.read_bytes()
+    if not ((hashlib.sha256(receipt_data).hexdigest() == review.get('receipt_sha256')
+             and json.loads(receipt_data) == old) or receipt_data == _receipt_bytes(new)):
+        raise ValueError('Pending rollback receipt changed independently')
+    if shim.read_bytes() not in {pinned_shim_text(old, prefix).encode(), pinned_shim_text(new, prefix).encode()}:
+        raise ValueError('Pending rollback command changed independently')
+    return prefix, binary, new
+
+
+def _commit_rollback(intent: dict[str, Any], expected_sha256: str | None, *, recovering: bool = False) -> None:
+    """Called only with the installation writer lock held; journal survives partial replacement."""
+    prefix, binary, value = _validate_rollback_intent(intent, expected_sha256)
+    pending, receipt, shim, current = pending_path(), receipt_path(), binary/'poststeward', prefix/'current'
+    staged: list[Path] = []
+    try:
+        # Stage every artifact on its own destination filesystem before writing intent.
+        fd, name = tempfile.mkstemp(prefix='.current-', dir=prefix)
+        os.close(fd)
+        staged_current = Path(name)
+        staged.append(staged_current)
+        staged_current.unlink()
+        staged_current.symlink_to(value['release_path'])
+        staged_receipt = _stage_file(receipt, _receipt_bytes(value), 0o600)
+        staged.append(staged_receipt)
+        staged_shim = _stage_file(shim, pinned_shim_text(value, prefix).encode(), 0o755)
+        staged.append(staged_shim)
+        for directory in {prefix, receipt.parent, binary}:
+            _sync_directory(directory)
+        if not recovering:
+            if pending.exists() or pending.is_symlink():
+                raise ValueError('Another installation transaction is pending')
+            local_store.write(pending, intent)
+        # Any crash from here until journal removal must leave a recoverable intent.
+        for temporary, destination in ((staged_shim, shim), (staged_current, current), (staged_receipt, receipt)):
+            os.replace(temporary, destination)
+            _sync_directory(destination.parent)
+        pending.unlink()
+        _sync_directory(pending.parent)
+    finally:
+        for temporary in staged:
+            temporary.unlink(missing_ok=True)
+
+
+def _recover_rollback(expected_sha256: str | None) -> dict[str, Any]:
+    pending = pending_path()
+    if pending.is_symlink() or not pending.is_file():
+        raise ValueError('Pending installation transaction is not a plain file')
+    intent = json.loads(pending.read_text())
+    running = os.environ.get('POSTSTEWARD_RUNTIME_RELEASE_SHA')
+    if running and (not isinstance(intent, dict) or running != (intent.get('old') or {}).get('resolved_revision')):
+        raise ValueError('Recovery requires the original reviewed runtime release')
+    _commit_rollback(intent, expected_sha256, recovering=True)
+    return {'status': 'rolled_back', **intent['review'], 'review_sha256': expected_sha256,
+            'publishing_authority': False, 'recovered': True}
+
+
 def lifecycle(action: str, *, retain_data: bool = True, apply: bool = False,
               expected_sha256: str | None = None) -> dict[str, Any]:
     if action not in {'rollback', 'uninstall'}:
         raise ValueError('Unknown installed lifecycle action')
+    if not apply:
+        return _lifecycle(action, retain_data=retain_data, apply=False, expected_sha256=expected_sha256)
+    # Preview is not an admission: revalidate the reviewed mutation under a single writer lock.
+    try:
+        with local_store.locked(receipt_path()):
+            require_inactive()
+            if pending_path().exists() or pending_path().is_symlink():
+                if action != 'rollback':
+                    raise ValueError('Recover the pending installation transaction before uninstall')
+                return _recover_rollback(expected_sha256)
+            return _lifecycle(action, retain_data=retain_data, apply=True, expected_sha256=expected_sha256)
+    except BlockingIOError as exc:
+        raise ValueError('Another installation lifecycle writer holds the lock') from exc
+
+
+def _lifecycle(action: str, *, retain_data: bool, apply: bool,
+               expected_sha256: str | None) -> dict[str, Any]:
     require_inactive()
     value, prefix, binary = installation()
+    running = os.environ.get('POSTSTEWARD_RUNTIME_RELEASE_SHA')
+    if running and running != value['resolved_revision']:
+        raise ValueError('Running command release is stale; obtain a new lifecycle review')
     previous = value.get('previous_revision')
     target = prefix / 'releases' / str(previous)
     if action == 'rollback':
@@ -112,25 +337,20 @@ def lifecycle(action: str, *, retain_data: bool = True, apply: bool = False,
     if expected_sha256 != review_hash:
         raise ValueError('Installed lifecycle review changed')
     if action == 'rollback':
-        # Atomic release switch; shim only carries metadata and must be updated too.
+        # A legacy descriptor cannot observe the transaction marker. Do not mutate
+        # it through this path; the installer migration must establish quiescence.
         shim = binary / 'poststeward'
-        shim_text = re.sub(r'^export POSTSTEWARD_RUNTIME_RELEASE_SHA=.*$',
-                           'export POSTSTEWARD_RUNTIME_RELEASE_SHA='+previous, shim.read_text(), flags=re.MULTILINE)
-        fd, temporary = tempfile.mkstemp(prefix='.rollback-', dir=prefix)
-        os.close(fd)
-        Path(temporary).unlink()
-        os.symlink(target, temporary)
-        os.replace(temporary, prefix / 'current')
-        local_store.write(receipt_path(), {**value, 'resolved_revision': previous,
-            'release_path': str(target), 'runtime_tree_sha256': value['previous_runtime_tree_sha256'],
-            'previous_revision': value['resolved_revision'], 'previous_runtime_tree_sha256': value['runtime_tree_sha256']})
-        fd, temporary = tempfile.mkstemp(prefix='.poststeward-', dir=binary)
-        with os.fdopen(fd, 'w') as handle:
-            handle.write(shim_text)
-            handle.flush()
-            os.fsync(handle.fileno())
-        os.chmod(temporary, 0o755)
-        os.replace(temporary, shim)
+        if shim.read_bytes() != pinned_shim_text(value, prefix).encode():
+            raise ValueError('Legacy command shim requires a quiescent installer migration before rollback')
+        old_receipt = receipt_path().read_bytes().decode('utf-8')
+        recovery_command = shlex.join(['env', 'POSTSTEWARD_RUNTIME_RELEASE_SHA=' + value['resolved_revision'],
+                                      'POSTSTEWARD_ORIGIN=' + value['origin'], '/bin/sh',
+                                      str(Path(value['release_path']) / 'poststeward'), 'rollback',
+                                      '--apply', '--expected-sha256', review_hash])
+        intent = {'schema_version': 1, 'action': 'rollback', 'review': review,
+                  'review_sha256': review_hash, 'old': value, 'old_receipt': old_receipt,
+                  'new': _rollback_value(value, target), 'recovery_command': recovery_command}
+        _commit_rollback(intent, expected_sha256)
     else:
         (binary / 'poststeward').unlink()
         (prefix / 'current').unlink()
