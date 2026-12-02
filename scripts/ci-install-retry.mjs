@@ -2,7 +2,10 @@
 // No dependency bypass, no synthetic success, and no arbitrary command execution.
 // Terminal dependency/integrity errors fail on their first occurrence.
 import { spawn } from 'node:child_process';
-import { existsSync } from 'node:fs';
+import { existsSync, lstatSync, realpathSync, readFileSync } from 'node:fs';
+import { sep } from 'node:path';
+import { createHash } from 'node:crypto';
+import { inspectVerifiedNpmCache, npmInstallOfflineChoice, CacheIntegrityError } from './ci-install-cache.mjs';
 import { join, resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
@@ -47,14 +50,60 @@ export function resolveInstall(mode, env = process.env) {
 // content on the trusted Linux/x64 verifier, not an optional test assertion.
 // Re-run only the same bounded locked install; never claim a green receipt.
 export function inspectNativeArtifacts(mode, {
-  platform = process.platform, arch = process.arch, cwd = process.cwd(), exists = existsSync
+  platform = process.platform, arch = process.arch, cwd = process.cwd(),
+  exists = existsSync, lstat = lstatSync, realpath = realpathSync
 } = {}) {
   const required = mode === 'npm-root' && platform === 'linux' && arch === 'x64'
     ? ['node_modules/@cloudflare/workerd-linux-64/bin/workerd',
        'node_modules/@esbuild/linux-x64/bin/esbuild']
     : [];
-  const missing = required.filter(file => !exists(join(cwd, file)));
-  return { ok: missing.length === 0, missing };
+  const missing = [], invalid = [];
+  for (const file of required) {
+    const target = join(cwd, file);
+    if (!exists(target)) { missing.push(file); continue; }
+    try {
+      const st = lstat(target);
+      const root = realpath(cwd);
+      const resolved = realpath(target);
+      if (!st.isFile() || st.size < 16 || !(st.mode & 0o111) ||
+          !resolved.startsWith(root + sep)) invalid.push(file);
+    } catch { invalid.push(file); }
+  }
+  return { ok: missing.length === 0 && invalid.length === 0,
+    missing: [...missing, ...invalid], invalid };
+}
+
+// File presence is insufficient: the exact platform executables must run,
+// return zero, and identify the versions pinned by the same source lockfile.
+export async function verifyNativeExecutables(mode, {
+  cwd = process.cwd(), platform = process.platform, arch = process.arch,
+  run = spawnBoundedInstall, env = process.env
+} = {}) {
+  if (mode !== 'npm-root' || platform !== 'linux' || arch !== 'x64') return { ok: true, invalid: [] };
+  let locked;
+  try { locked = JSON.parse(readFileSync(join(cwd, 'package-lock.json'), 'utf8')); }
+  catch { return { ok: false, invalid: ['invalid_native_lockfile'] }; }
+  const workerd = locked.packages?.['node_modules/@cloudflare/workerd-linux-64']?.version;
+  const esbuild = locked.packages?.['node_modules/@esbuild/linux-x64']?.version;
+  const date = /^1\.(\d{4})(\d{2})(\d{2})\.\d+$/.exec(workerd || '');
+  if (!date || !/^\d+\.\d+\.\d+$/.test(esbuild || '')) {
+    return { ok: false, invalid: ['invalid_native_lock_versions'] };
+  }
+  const expected = [
+    { file: 'node_modules/@cloudflare/workerd-linux-64/bin/workerd',
+      output: 'workerd ' + date[1] + '-' + date[2] + '-' + date[3] },
+    { file: 'node_modules/@esbuild/linux-x64/bin/esbuild', output: esbuild }
+  ];
+  const invalid = [];
+  for (const check of expected) {
+    let result;
+    try { result = await run(join(cwd, check.file), ['--version'], { env, timeout: 8000 }); }
+    catch { invalid.push(check.file); continue; }
+    if (result.status !== 0 || String(result.stdout || '').trim() !== check.output) {
+      invalid.push(check.file);
+    }
+  }
+  return { ok: invalid.length === 0, invalid };
 }
 
 // Run in a separate POSIX process group so that a timed-out npm/pip install
@@ -104,29 +153,79 @@ export function spawnBoundedInstall(command, args, { env = process.env, timeout 
 
 export async function runInstall(mode, {
   env = process.env, run = spawnBoundedInstall, sleep = delay, stdout = process.stdout,
-  stderr = process.stderr, inspectNative = inspectNativeArtifacts
+  stderr = process.stderr, inspectNative = inspectNativeArtifacts,
+  verifyNative = verifyNativeExecutables, inspectCache = inspectVerifiedNpmCache
 } = {}) {
   const spec = resolveInstall(mode, env);
+  const npm = mode === 'npm-root' || mode === 'npm-browser';
+  let installEnv = env;
+  let strictOffline = false, usingOffline = false;
+  let beforeLock = null, lockPath = null;
+  const actualRunner = run === spawnBoundedInstall;
+  if (npm && (actualRunner || inspectCache !== inspectVerifiedNpmCache)) {
+    try {
+      lockPath = join(process.cwd(), mode === 'npm-root' ? 'package-lock.json' : 'tools/browser/package-lock.json');
+      beforeLock = createHash('sha256').update(readFileSync(lockPath)).digest('hex');
+      const proof = await inspectCache(mode, { env, cwd: process.cwd() });
+      const choice = npmInstallOfflineChoice(proof, env);
+      strictOffline = env.POSTSTEWARD_CI_OFFLINE_REQUIRED === '1' ||
+        /^(true|1)$/i.test(String(env.npm_config_offline || env.NPM_CONFIG_OFFLINE || 'false'));
+      usingOffline = choice.offline;
+      installEnv = { ...env, npm_config_offline: usingOffline ? 'true' : 'false' };
+      stdout.write('POSTSTEWARD_CI_CACHE_PREFLIGHT mode=' + mode +
+        ' archives=' + choice.verified + '/' + choice.required +
+        ' mode=' + (usingOffline ? 'verified_offline' : 'bounded_online_fallback') + '\n');
+    } catch (error) {
+      stderr.write('POSTSTEWARD_CI_INSTALL_FAILED mode=' + mode +
+        ' attempts=0 classification=cache_integrity_or_offline_policy detail=' +
+        (error instanceof CacheIntegrityError ? error.message : 'unreadable_cache_or_lock') + '\n');
+      return 1;
+    }
+  }
   for (let attempt = 1; attempt <= spec.attempts; attempt++) {
     const result = await run(spec.command, spec.args, {
-      encoding: 'utf8', timeout: spec.timeout, maxBuffer: 8 * 1024 * 1024, env
+      encoding: 'utf8', timeout: spec.timeout, maxBuffer: 8 * 1024 * 1024, env: installEnv
     });
     stdout.write(String(result.stdout || ''));
     stderr.write(String(result.stderr || ''));
     if (result.status === 0) {
+      if (beforeLock && createHash('sha256').update(readFileSync(lockPath)).digest('hex') !== beforeLock) {
+        stderr.write('POSTSTEWARD_CI_INSTALL_FAILED mode=' + mode +
+          ' classification=lockfile_modified\n');
+        return 1;
+      }
       const native = inspectNative(mode);
       if (native.ok) {
-        stdout.write('POSTSTEWARD_CI_INSTALL_OK mode=' + mode + ' attempts=' + attempt + '\n');
-        return 0;
+        const executable = actualRunner ? await verifyNative(mode, { env: installEnv }) : { ok: true, invalid: [] };
+        if (executable.ok) {
+          stdout.write('POSTSTEWARD_CI_INSTALL_OK mode=' + mode + ' attempts=' + attempt + '\n');
+          return 0;
+        }
+        native.ok = false;
+        native.missing = executable.invalid;
       }
-      stderr.write('POSTSTEWARD_CI_NATIVE_MISSING mode=' + mode + ' paths=' + native.missing.join(',') + '\n');
+      stderr.write('POSTSTEWARD_CI_NATIVE_INVALID mode=' + mode +
+        ' paths=' + native.missing.join(',') + '\n');
       if (attempt === spec.attempts) {
         stderr.write('POSTSTEWARD_CI_INSTALL_FAILED mode=' + mode + ' attempts=' + attempt +
-          ' classification=missing_native_artifact\n');
+          ' classification=missing_or_invalid_native_artifact\n');
         return 1;
       }
       stderr.write('POSTSTEWARD_CI_INSTALL_TRANSIENT mode=' + mode + ' attempt=' + attempt +
-        ' retrying same locked install after missing required native archive\n');
+        ' retrying same locked install after missing or invalid native artifact\n');
+      await sleep(1000 * attempt);
+      continue;
+    }
+    const cacheIndexMiss = npm && usingOffline && /(?:\bENOTCACHED\b|cache mode is 'only-if-cached')/i.test(
+      String(result.stdout || '') + String(result.stderr || '')
+    );
+    if (cacheIndexMiss && !strictOffline && attempt < spec.attempts) {
+      // The content store was verified, but npm's own URL index can still be
+      // incomplete. Recover online once; never claim the offline path passed.
+      usingOffline = false;
+      installEnv = { ...env, npm_config_offline: 'false' };
+      stderr.write('POSTSTEWARD_CI_CACHE_INDEX_MISS mode=' + mode +
+        ' retrying bounded locked online installation\n');
       await sleep(1000 * attempt);
       continue;
     }

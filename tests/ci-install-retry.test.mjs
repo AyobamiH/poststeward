@@ -169,7 +169,7 @@ test('npm success without required platform binary retries boundedly but never r
   assert.equal(installs, 2);
   assert.deepEqual(waits, [1000]);
   assert.doesNotMatch(io.get(), /POSTSTEWARD_CI_INSTALL_OK/);
-  assert.match(io.get(), /classification=missing_native_artifact/);
+  assert.match(io.get(), /classification=missing_or_invalid_native_artifact/);
 });
 
 test('a second complete locked install can recover missing optional binary without false early success', async () => {
