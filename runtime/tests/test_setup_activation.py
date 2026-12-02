@@ -373,6 +373,96 @@ class AutomationAuthorityTests(unittest.TestCase):
 
 
 class ActivationTests(ActivationFixture):
+
+    def test_managed_activation_admission_precedes_heartbeat_and_holds_through_apply(self):
+        from ocpf_post import installed_lifecycle, setup_activation
+        from ocpf_post.product_runtime import resolved_paths
+        target, _ = self.migration_target()
+        root = self.root.resolve()
+        prefix, binary = root/'managed', root/'bin'
+        binary.mkdir()
+        runtime = prefix/'releases'/REVISION
+        source = runtime/'src'/'ocpf_post'
+        source.mkdir(parents=True)
+        module = source/'setup_activation.py'
+        module.write_text('INSTALLATION_ACTIVATION_INTERLOCK_PROTOCOL = 1\n')
+        (source/'installed_lifecycle.py').write_text('LIFECYCLE_TRANSACTION_PROTOCOL = 1\n')
+        (runtime/'poststeward').write_text('exit 0\n')
+        (prefix/'current').symlink_to(runtime)
+        env = {'XDG_STATE_HOME': str(root/'managed-state'), 'XDG_CONFIG_HOME': str(root/'managed-config'),
+               'POSTSTEWARD_RUNTIME_STATE_DIR': str(root/'target-state'),
+               'POSTSTEWARD_RUNTIME_CONFIG_DIR': str(root/'target-config'),
+               'POSTSTEWARD_SETUP_STATE_DIR': str(target.workspace),
+               'POSTSTEWARD_RUNTIME_RELEASE_SHA': REVISION,
+               'POSTSTEWARD_REQUIRE_CLOUD_FENCE': '1'}
+        services = FakeServices()
+        manager = ActivationManager(store=target.store, workspace=target.workspace, service_controller=services)
+        with patch.dict(os.environ, env), patch.object(setup_activation, '__file__', str(module)):
+            receipt = installed_lifecycle.receipt_path()
+            receipt.parent.mkdir(parents=True)
+            paths = resolved_paths()
+            roots = {k: str(paths[k].resolve()) for k in ('state', 'config', 'setup')}
+            roots['xdg_config_home'] = str(Path(env['XDG_CONFIG_HOME']).resolve())
+            value = {'product': 'poststeward', 'resolved_revision': REVISION,
+                     'release_path': str(runtime), 'install_prefix': str(prefix), 'bin_dir': str(binary),
+                     'runtime_tree_sha256': installed_lifecycle.tree_digest(runtime),
+                     'origin': 'https://example.invalid', 'data_roots': roots, 'receipt_path': str(receipt)}
+            receipt.write_text(json.dumps(value))
+            shim = binary/'poststeward'
+            shim.write_text(installed_lifecycle.pinned_shim_text(value, prefix))
+            params = dict(runtime_root=runtime, state_root=paths['state'], config_root=paths['config'])
+            proof = {'workspace':'fixture', 'installation_id':'33333333-3333-4333-8333-333333333333',
+                     'authority_generation':7, 'transition': {'purpose':'migrate',
+                       'reviewSha256':manager.cloud_recovery_review()['recoveryReviewSha256']}}
+            def heartbeat():
+                with self.assertRaises(BlockingIOError):
+                    with installed_lifecycle.managed_writer_lock(receipt):
+                        self.fail('lifecycle admitted during activation preview')
+                return proof
+            with patch('ocpf_post.poststeward_cloud.activation_executor_proof', side_effect=heartbeat) as cloud:
+                with installed_lifecycle.managed_writer_lock(receipt):
+                    for action in (lambda: manager.preview(**params),
+                                   lambda: manager.apply(**params, expected_sha256='wrong')):
+                        with self.assertRaises(ActivationError) as blocked:
+                            action()
+                        self.assertEqual(blocked.exception.code, 'activation.installation.busy')
+                cloud.assert_not_called()
+                with self.assertRaises(ActivationError) as blocked:
+                    manager.preview(**{**params, 'state_root':receipt.parent})
+                self.assertEqual(blocked.exception.code, 'activation.installation.roots_overlap')
+                with self.assertRaises(ActivationError) as blocked:
+                    manager.preview(**{**params, 'state_root':root/'other-state'})
+                self.assertEqual(blocked.exception.code, 'activation.installation.roots_changed')
+                journal = installed_lifecycle.pending_path()
+                journal.write_text('{}')
+                with self.assertRaises(ActivationError) as blocked:
+                    manager.apply(**params, expected_sha256='wrong')
+                self.assertEqual(blocked.exception.code, 'activation.installation.invalid')
+                journal.unlink()
+                receipt.unlink()
+                with self.assertRaises(ActivationError) as blocked:
+                    manager.preview(**params)
+                self.assertEqual(blocked.exception.code, 'activation.installation.invalid')
+                receipt.write_text(json.dumps(value))
+                with patch.dict(os.environ, {'POSTSTEWARD_RUNTIME_RELEASE_SHA':'b'*40}):
+                    with self.assertRaises(ActivationError) as blocked:
+                        manager.preview(**params)
+                    self.assertEqual(blocked.exception.code, 'activation.installation.stale')
+                cloud.assert_not_called()
+                preview = manager.preview(**params)
+                arm = services.arm
+                def guarded_arm():
+                    with self.assertRaises(BlockingIOError):
+                        with installed_lifecycle.managed_writer_lock(receipt):
+                            self.fail('lifecycle admitted during activation cutover')
+                    return arm()
+                with patch.object(services, 'arm', side_effect=guarded_arm):
+                    result = manager.apply(**params, expected_sha256=preview['review_sha256'])
+                self.assertEqual(result['status'], 'active')
+                self.assertEqual(automation_authority.read(paths['state'])['status'], 'active')
+                with installed_lifecycle.managed_writer_lock(receipt):
+                    pass
+
     def test_activation_retains_reviewed_cloud_fence_separately_from_local_identity(self) -> None:
         from ocpf_post.poststeward_product import _compatibility
 
