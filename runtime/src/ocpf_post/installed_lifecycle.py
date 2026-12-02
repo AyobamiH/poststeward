@@ -1,6 +1,8 @@
 """Reviewed lifecycle of installer-managed archives, independent of Git worktrees."""
 from __future__ import annotations
 
+from contextlib import contextmanager
+import errno
 import hashlib
 import json
 import os
@@ -8,6 +10,7 @@ from pathlib import Path
 import re
 import shlex
 import shutil
+import stat
 import subprocess
 import tempfile
 from typing import Any
@@ -82,7 +85,16 @@ def _validate_data_roots(value: dict[str, Any]) -> None:
         raise ValueError('Installation data roots differ from the recorded installation')
 
 
-def pinned_shim_text(value: dict[str, Any], prefix: Path) -> str:
+def supports_activation_interlock(target: Path) -> bool:
+    source = target / 'src' / 'ocpf_post' / 'setup_activation.py'
+    lifecycle_source = target / 'src' / 'ocpf_post' / 'installed_lifecycle.py'
+    return (source.is_file() and not source.is_symlink()
+            and lifecycle_source.is_file() and not lifecycle_source.is_symlink()
+            and 'INSTALLATION_ACTIVATION_INTERLOCK_PROTOCOL = 1' in source.read_text().splitlines()
+            and 'LIFECYCLE_TRANSACTION_PROTOCOL = 1' in lifecycle_source.read_text().splitlines())
+
+
+def pinned_shim_text(value: dict[str, Any], prefix: Path, *, pre_interlock: bool = False) -> str:
     """Bind code and claimed release to one immutable path, including stale readers."""
     # Reuse the exact legacy identity validation; never interpolate untrusted shell text.
     legacy_shim_text(value, prefix)
@@ -100,6 +112,13 @@ def pinned_shim_text(value: dict[str, Any], prefix: Path) -> str:
                         + "  rollback|uninstall|update)\n"
                         + "    printf '%s\\n' 'Retained runtime predates recoverable lifecycle; use the verified installer for software changes' >&2\n"
                         + "    exit 2 ;;\nesac\n")
+    # Old archives cannot serialize managed activation. Keep diagnostics and
+    # risk-reducing deactivation available; deny activation-capable routes.
+    if not pre_interlock and not supports_activation_interlock(target):
+        legacy_guard += ("case \"${1:-}\" in\n"
+                         + "  --version|-h|--help|help|doctor|status|deactivate) ;;\n"
+                         + "  *) printf '%s\\n' 'Retained runtime predates activation interlock; use the verified installer before activation' >&2; exit 2 ;;\n"
+                         + "esac\n")
     root_exports = ''
     if 'data_roots' in value:
         roots = value['data_roots']
@@ -149,7 +168,8 @@ def installation() -> tuple[dict[str, Any], Path, Path]:
     if shim.is_symlink() or not shim.is_file():
         raise ValueError('PostSteward command is not an installer-managed plain shim')
     if shim.read_bytes() not in {legacy_shim_text(value, prefix).encode('utf-8'),
-                                 pinned_shim_text(value, prefix).encode('utf-8')}:
+                                 pinned_shim_text(value, prefix).encode('utf-8'),
+                                 pinned_shim_text(value, prefix, pre_interlock=True).encode('utf-8')}:
         raise ValueError('PostSteward command identity differs from its installer receipt')
     return value, prefix, binary
 
@@ -322,6 +342,48 @@ def _recover_rollback(expected_sha256: str | None) -> dict[str, Any]:
             'publishing_authority': False, 'recovered': True}
 
 
+
+@contextmanager
+def managed_writer_lock(path: Path):
+    """Own one verified receipt-sibling descriptor, never follow a lock symlink."""
+    import fcntl
+    local_store.ensure_private_dir(path.parent)
+    lock = Path(str(path) + '.lock')
+
+    def validate(opened=None):
+        try:
+            named = lock.lstat()
+        except FileNotFoundError as exc:
+            if opened is not None:
+                raise ValueError('Installation writer lock identity changed') from exc
+            raise
+        if not stat.S_ISREG(named.st_mode) or named.st_uid != os.getuid():
+            raise ValueError('Installation writer lock is not a plain owned file')
+        if opened is not None and (not stat.S_ISREG(opened.st_mode)
+                or opened.st_uid != os.getuid()
+                or (opened.st_dev, opened.st_ino) != (named.st_dev, named.st_ino)):
+            raise ValueError('Installation writer lock identity changed')
+
+    try:
+        validate()
+    except FileNotFoundError:
+        pass
+    try:
+        fd = os.open(lock, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+    except OSError as exc:
+        if exc.errno in (errno.ELOOP, errno.EISDIR):
+            raise ValueError('Installation writer lock is not a plain owned file') from exc
+        raise
+    try:
+        opened = os.fstat(fd)
+        validate(opened)
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        validate(opened)
+        yield
+    finally:
+        os.close(fd)
+
+
 def lifecycle(action: str, *, retain_data: bool = True, apply: bool = False,
               expected_sha256: str | None = None) -> dict[str, Any]:
     if action not in {'rollback', 'uninstall'}:
@@ -330,7 +392,7 @@ def lifecycle(action: str, *, retain_data: bool = True, apply: bool = False,
         return _lifecycle(action, retain_data=retain_data, apply=False, expected_sha256=expected_sha256)
     # Preview is not an admission: revalidate the reviewed mutation under a single writer lock.
     try:
-        with local_store.locked(receipt_path()):
+        with managed_writer_lock(receipt_path()):
             require_inactive()
             if pending_path().exists() or pending_path().is_symlink():
                 if action != 'rollback':
@@ -350,6 +412,11 @@ def _lifecycle(action: str, *, retain_data: bool, apply: bool,
     running = os.environ.get('POSTSTEWARD_RUNTIME_RELEASE_SHA')
     if running and running != value['resolved_revision']:
         raise ValueError('Running command release is stale; obtain a new lifecycle review')
+    if apply:
+        running_target = Path(value['release_path'])
+        activation_source = running_target / 'src' / 'ocpf_post' / 'setup_activation.py'
+        if (activation_source.exists() or activation_source.is_symlink()) and not supports_activation_interlock(running_target):
+            raise ValueError('Current runtime predates activation interlock; use the verified installer with --legacy-quiescent')
     previous = value.get('previous_revision')
     target = prefix / 'releases' / str(previous)
     if action == 'rollback':
@@ -370,6 +437,28 @@ def _lifecycle(action: str, *, retain_data: bool, apply: bool,
         for path in data_paths:
             if 'poststeward' not in path.parts or path.is_symlink() or path.absolute() != path.resolve():
                 raise ValueError('Custom data root cannot be safely deleted; retain data and remove it manually after review')
+        # A recursive deletion must not unlink the receipt-sibling lock while
+        # its writer still holds that inode. Keep coordination outside every
+        # data directory this operation can remove, including the client store.
+        coordination = receipt_path().parent.resolve()
+        for path in (*data_paths, client_dir):
+            root = path.resolve()
+            if root == coordination or root in coordination.parents:
+                raise ValueError('Data deletion overlaps installation coordination; retain data and remove it manually after review')
+    releases_to_delete = []
+    if action == 'uninstall':
+        # Even retain-data uninstall removes archives. Custom roots may be
+        # nested under a retained archive, including the held receipt lock.
+        # Validate every archive deletion before unlinking any metadata.
+        protected_roots = [receipt_path().parent.resolve(), client_dir.resolve(),
+                           *(path.resolve() for path in data_paths)]
+        for release in (prefix / 'releases').iterdir():
+            if (release.name in {value['resolved_revision'], previous}
+                    and release.is_dir() and not release.is_symlink()):
+                archive = release.resolve()
+                if any(archive == path or archive in path.parents for path in protected_roots):
+                    raise ValueError('Managed release deletion overlaps installation coordination or data; migrate roots before uninstall')
+                releases_to_delete.append(release)
     review = {'action': action, 'install_prefix': str(prefix), 'bin_dir': str(binary),
               'current_revision': value['resolved_revision'], 'previous_revision': previous,
               'retain_data': retain_data, 'data_paths': [str(x.resolve()) if action == 'rollback' else str(x) for x in data_paths],
@@ -404,9 +493,8 @@ def _lifecycle(action: str, *, retain_data: bool, apply: bool,
         (binary / 'poststeward').unlink()
         (prefix / 'current').unlink()
         # Delete only exact managed archive directories; unrelated prefix files stay.
-        for release in (prefix / 'releases').iterdir():
-            if release.name in {value['resolved_revision'], value.get('previous_revision')} and release.is_dir() and not release.is_symlink():
-                shutil.rmtree(release)
+        for release in releases_to_delete:
+            shutil.rmtree(release)
         receipt_path().unlink()
         if not retain_data:
             for path in data_paths:

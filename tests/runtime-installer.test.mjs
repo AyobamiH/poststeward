@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
-import { chmodSync, closeSync, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, closeSync, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, readlinkSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import test, { after, before } from "node:test";
@@ -268,6 +268,139 @@ test("installer shares the lifecycle writer lock and holds it across archive tra
     "import fcntl,sys; f= open(sys.argv[1], 'r+b'); fcntl.flock(f, fcntl.LOCK_EX|fcntl.LOCK_NB)",
     lock], {env:m.env,encoding:"utf8",timeout:5000});
   assert.equal(released.status, 0, released.stderr);
+});
+
+
+test("installer refuses descriptor substitution before open and after flock", (t) => {
+  const realPython = execFileSync("which", ["python3"], { encoding: "utf8" }).trim();
+  for (const race of ["open", "flock"]) {
+    const m = machine(t);
+    const lock = m.receipt + ".lock";
+    const target = join(m.root, "unintended-target");
+    const wrapper = join(m.root, "tools/python3");
+    writeFileSync(wrapper, [
+      "#!" + realPython,
+      "import fcntl, os, pathlib, sys",
+      "lock = os.environ['FIXTURE_INSTALL_LOCK']",
+      "if len(sys.argv) < 4 or sys.argv[1] != '-c' or sys.argv[3] != lock:",
+      "    os.execv(sys.executable, [sys.executable] + sys.argv[1:])",
+      "script = sys.argv[2]",
+      "sys.argv = ['-c'] + sys.argv[3:]",
+      "original_open, original_flock = os.open, fcntl.flock",
+      "def substitute(path, flags, *args, **kwargs):",
+      "    if os.fspath(path) == lock:",
+      "        os.symlink(os.environ['FIXTURE_UNINTENDED_TARGET'], lock)",
+      "    return original_open(path, flags, *args, **kwargs)",
+      "def replace(fd, operation):",
+      "    result = original_flock(fd, operation)",
+      "    os.rename(lock, lock + '.old')",
+      "    pathlib.Path(lock).write_text('replacement')",
+      "    return result",
+      "if os.environ['FIXTURE_LOCK_RACE'] == 'open':",
+      "    os.open = substitute",
+      "else:",
+      "    fcntl.flock = replace",
+      "exec(compile(script, '<installer lock launcher>', 'exec'), {'__name__':'__main__'})",
+    ].join("\n") + "\n");
+    chmodSync(wrapper, 0o755);
+    Object.assign(m.env, { FIXTURE_INSTALL_LOCK: lock, FIXTURE_UNINTENDED_TARGET: target, FIXTURE_LOCK_RACE: race });
+    const denied = m.run("--version", revision);
+    assert.equal(denied.status, 2, denied.stderr || denied.stdout);
+    assert.match(denied.stderr, /installation writer|lifecycle writer/);
+    assert.equal(existsSync(target), false);
+    assert.equal(existsSync(m.receipt), false);
+    assert.equal(existsSync(join(m.prefix, "current")), false);
+    assert.equal(existsSync(m.env.FIXTURE_REQUESTS), false);
+    if (race === "flock") assert.equal(readFileSync(lock, "utf8"), "replacement");
+    else assert.equal(readlinkSync(lock), target);
+    rmSync(wrapper);
+    rmSync(lock);
+    const installed = m.run("--version", revision);
+    assert.equal(installed.status, 0, installed.stderr || installed.stdout);
+  }
+});
+
+test("piped installer preserves the full locked continuation", (t) => {
+  const m = machine(t);
+  m.env.FIXTURE_REQUIRE_WRITER_LOCK = "1";
+  m.env.FIXTURE_INSTALL_LOCK = m.receipt + ".lock";
+  const result = spawnSync("bash", ["-s", "--", "--version", revision, "--no-onboard"],
+    { input: readFileSync(installer, "utf8"), env: m.env, encoding: "utf8", timeout: 30000 });
+  assert.equal(result.status, 0, result.stderr || result.stdout);
+  assert.equal(JSON.parse(readFileSync(m.receipt, "utf8")).resolved_revision, revision);
+  assert.match(result.stdout, /Onboarding skipped/);
+});
+
+
+test("legacy pinned runtime requires quiescence and cannot reopen activation after rollback", (t) => {
+  const m = machine(t);
+  // Model a retained archive whose activation code does not advertise the
+  // new interlock. This is an isolated archive fixture, not a production release.
+  const legacyRoot = join(m.root, "legacy-archive");
+  mkdirSync(legacyRoot);
+  execFileSync("tar", ["-xzf", archive, "-C", legacyRoot]);
+  const runtime = join(legacyRoot, "poststeward-" + revision, "runtime");
+  const capability = join(runtime, "src/ocpf_post/setup_activation.py");
+  const source = readFileSync(capability, "utf8");
+  assert.match(source, /INSTALLATION_ACTIVATION_INTERLOCK_PROTOCOL = 1/);
+  writeFileSync(capability, source.replace("INSTALLATION_ACTIVATION_INTERLOCK_PROTOCOL = 1", "# pre-interlock fixture"));
+  const legacyArchive = join(m.root, "legacy.tar.gz");
+  execFileSync("tar", ["-czf", legacyArchive, "-C", legacyRoot, "."]);
+  // tar must have exactly one top-level revision directory.
+  const legacy = revision === "a".repeat(40) ? "b".repeat(40) : "a".repeat(40);
+  m.env.FIXTURE_REVISION = legacy;
+  m.env.FIXTURE_ARCHIVE = legacyArchive;
+  const first = m.run("--version", legacy);
+  assert.equal(first.status, 0, first.stderr || first.stdout);
+  const command = join(m.bin, "poststeward");
+  const oldShim = readFileSync(command, "utf8");
+  assert.match(oldShim, /predates activation interlock/);
+  const receipt = readFileSync(m.receipt, "utf8");
+  const blockedActivation = spawnSync(command, ["activate", "--apply", "--expected-sha256", "a".repeat(64)], {env:m.env,encoding:"utf8"});
+  assert.equal(blockedActivation.status, 2, blockedActivation.stderr);
+  assert.match(blockedActivation.stderr, /predates activation interlock/);
+  const blockedSetup = spawnSync(command, ["setup", "activate"], {env:m.env,encoding:"utf8"});
+  assert.equal(blockedSetup.status, 2, blockedSetup.stderr);
+  assert.match(blockedSetup.stderr, /predates activation interlock/);
+  assert.equal(spawnSync(command, ["deactivate", "--help"], {env:m.env,encoding:"utf8"}).status, 0);
+  // A previously pinned but unrestricted old shim still requires reviewed quiescence.
+  const oldValue = JSON.parse(receipt);
+  const oldFormatter = spawnSync("python3", ["-c",
+    "import json,sys; from pathlib import Path; from ocpf_post.installed_lifecycle import pinned_shim_text; print(pinned_shim_text(json.loads(sys.argv[1]),Path(sys.argv[2]),pre_interlock=True),end='')",
+    JSON.stringify(oldValue),m.prefix], {env:{...m.env,PYTHONPATH:resolve("runtime/src"),PYTHONDONTWRITEBYTECODE:"1"},encoding:"utf8"});
+  assert.equal(oldFormatter.status,0,oldFormatter.stderr);
+  assert.notEqual(oldFormatter.stdout,oldShim);
+  writeFileSync(command,oldFormatter.stdout);
+  m.env.FIXTURE_REVISION = revision;
+  m.env.FIXTURE_ARCHIVE = archive;
+  const denied = m.run("--version",revision);
+  assert.equal(denied.status,2,denied.stderr);
+  assert.match(denied.stderr,/--legacy-quiescent/);
+  assert.equal(readFileSync(m.receipt,"utf8"),receipt);
+  const upgraded = m.run("--version",revision,"--legacy-quiescent");
+  assert.equal(upgraded.status,0,upgraded.stderr || upgraded.stdout);
+  assert.doesNotMatch(readFileSync(command,"utf8"),/predates activation interlock/);
+  // Exercise actual corrected product CLI rollback, with only local service
+  // inspection made inert. No activation or provider calls are made.
+  for (const tool of ["systemctl","launchctl"]) {
+    const path=join(m.root,"tools",tool);
+    writeFileSync(path,"#!/bin/sh\nexit 1\n",{mode:0o700});
+  }
+  const preview=spawnSync(command,["rollback","--json"],{env:m.env,encoding:"utf8",timeout:30000});
+  assert.equal(preview.status,0,preview.stderr || preview.stdout);
+  const rollback=spawnSync(command,["rollback","--apply","--expected-sha256",JSON.parse(preview.stdout).review_sha256,"--json"],{env:m.env,encoding:"utf8",timeout:30000});
+  assert.equal(rollback.status,0,rollback.stderr || rollback.stdout);
+  assert.equal(JSON.parse(readFileSync(m.receipt,"utf8")).resolved_revision,legacy);
+  assert.match(readFileSync(command,"utf8"),/predates activation interlock/);
+  for (const route of [["activate"],["setup","activate"],["browser"]]) {
+    const blocked=spawnSync(command,route,{env:m.env,encoding:"utf8"});
+    assert.equal(blocked.status,2,blocked.stderr);
+    assert.match(blocked.stderr,/predates activation interlock/);
+  }
+  const restored=m.run("--version",revision,"--legacy-quiescent");
+  assert.equal(restored.status,0,restored.stderr || restored.stdout);
+  assert.equal(JSON.parse(readFileSync(m.receipt,"utf8")).resolved_revision,revision);
+  assert.doesNotMatch(readFileSync(command,"utf8"),/predates activation interlock/);
 });
 
 // Fault injection is confined to the real installer's transaction subprocess.
@@ -699,4 +832,74 @@ test("wget-only fallback retries transient transport errors with private staging
   assert.equal(result.status, 0, result.stderr || result.stdout);
   assert.equal(readFileSync(m.env.FIXTURE_FAILURE_COUNTER, "utf8"), "2");
   assert.equal(existsSync(m.receipt), false);
+});
+
+test("installer refuses data inside managed archive storage", (t) => {
+  for (const layout of ["config-descendant", "state-equal", "setup-ancestor",
+    "client-descendant", "coordination-descendant", "command-descendant"]) {
+    const m = machine(t);
+    const storage = join(m.prefix, "releases");
+    const target = join(storage, revision);
+    if (layout === "config-descendant") {
+      m.env.POSTSTEWARD_RUNTIME_CONFIG_DIR = join(target, "customer-config");
+    } else if (layout === "state-equal") {
+      m.env.POSTSTEWARD_RUNTIME_STATE_DIR = storage;
+    } else if (layout === "setup-ancestor") {
+      m.env.POSTSTEWARD_SETUP_STATE_DIR = m.prefix;
+    } else if (layout === "client-descendant") {
+      m.env.XDG_CONFIG_HOME = join(target, "customer-config-home");
+      m.env.POSTSTEWARD_RUNTIME_CONFIG_DIR = join(m.root, "separate-config");
+    } else if (layout === "coordination-descendant") {
+      m.env.XDG_STATE_HOME = join(target, "customer-state-home");
+      m.env.POSTSTEWARD_RUNTIME_STATE_DIR = join(m.root, "separate-state");
+      m.env.POSTSTEWARD_SETUP_STATE_DIR = join(m.root, "separate-setup");
+    } else {
+      m.env.POSTSTEWARD_BIN_DIR = join(target, "customer-bin");
+    }
+    const result = m.run("--version", revision);
+    assert.equal(result.status, 2, layout + ": " + result.stdout + result.stderr);
+    assert.match(result.stderr, /Managed release storage overlaps/);
+    assert.equal(existsSync(m.prefix), false, layout);
+    assert.equal(existsSync(m.receipt), false, layout);
+    assert.equal(existsSync(m.env.FIXTURE_REQUESTS), false, layout);
+  }
+  const m = machine(t);
+  m.env.POSTSTEWARD_RUNTIME_CONFIG_DIR = join(m.root, "separate-config");
+  const accepted = m.run("--version", revision);
+  assert.equal(accepted.status, 0, accepted.stderr || accepted.stdout);
+  assert.equal(JSON.parse(readFileSync(m.receipt, "utf8")).data_roots.config,
+    m.env.POSTSTEWARD_RUNTIME_CONFIG_DIR);
+});
+
+test("installer refuses customer roots containing coordination files", (t) => {
+  for (const layout of ["state-parent", "config-ancestor", "setup-parent",
+    "client-parent", "state-pending", "config-lock"]) {
+    const m = machine(t);
+    const coord = join(m.root, "state/poststeward");
+    if (layout === "state-parent") {
+      m.env.POSTSTEWARD_RUNTIME_STATE_DIR = coord;
+    } else if (layout === "config-ancestor") {
+      m.env.POSTSTEWARD_RUNTIME_CONFIG_DIR = join(m.root, "state");
+    } else if (layout === "setup-parent") {
+      m.env.POSTSTEWARD_SETUP_STATE_DIR = coord;
+    } else if (layout === "client-parent") {
+      m.env.XDG_CONFIG_HOME = join(m.root, "state");
+    } else if (layout === "state-pending") {
+      m.env.POSTSTEWARD_RUNTIME_STATE_DIR = join(coord, "install.pending.json");
+    } else {
+      m.env.POSTSTEWARD_RUNTIME_CONFIG_DIR = m.receipt + ".lock";
+    }
+    const result = m.run("--version", revision);
+    assert.equal(result.status, 2, layout + ": " + result.stdout + result.stderr);
+    assert.match(result.stderr, /Customer data roots overlap installation coordination/);
+    assert.equal(existsSync(m.prefix), false, layout);
+    assert.equal(existsSync(m.receipt), false, layout);
+    assert.equal(existsSync(m.receipt + ".lock"), false, layout);
+    assert.equal(existsSync(m.env.FIXTURE_REQUESTS), false, layout);
+  }
+  const m = machine(t);
+  const accepted = m.run("--version", revision);
+  assert.equal(accepted.status, 0, accepted.stderr || accepted.stdout);
+  assert.equal(JSON.parse(readFileSync(m.receipt, "utf8")).data_roots.state,
+    join(m.root, "state/poststeward/runtime"));
 });

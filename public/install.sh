@@ -207,26 +207,6 @@ if ((DRY_RUN)); then
   exit 0
 fi
 
-umask 077
-mkdir -p "$RELEASES" "$BIN_DIR" "$(dirname "$RECEIPT")"
-
-# Hold the same receipt-sibling flock as the Python lifecycle writer for the
-# whole installation. The parent shell retains the inherited open description;
-# the Python child merely acquires its non-blocking lock. This also works
-# without the Linux-only flock command.
-LOCK="$RECEIPT.lock"
-[[ ! -L "$LOCK" ]] || fail "installation writer lock is not a plain file"
-exec 9<> "$LOCK"
-python3 - "$LOCK" <<'PY_LOCK' || fail "another installation lifecycle writer holds the lock or lock is invalid"
-import fcntl, os, stat, sys
-opened = os.fstat(9)
-named = os.stat(sys.argv[1], follow_symlinks=False)
-if (not stat.S_ISREG(opened.st_mode) or opened.st_uid != os.getuid()
-        or (opened.st_dev, opened.st_ino) != (named.st_dev, named.st_ino)):
-    raise SystemExit(2)
-fcntl.flock(9, fcntl.LOCK_EX | fcntl.LOCK_NB)
-PY_LOCK
-
 # The standalone installer cannot import lifecycle code from a legacy runtime.
 # Keep its journal and pinned shim format compatible with installed_lifecycle.py.
 installation_transaction() {
@@ -308,7 +288,15 @@ def validate(value):
           "existing embedded runtime does not match its recorded tree digest")
     return target
 
-def shim_bytes(value, legacy=False):
+def supports_activation_interlock(target):
+    source = target / "src" / "ocpf_post" / "setup_activation.py"
+    lifecycle_source = target / "src" / "ocpf_post" / "installed_lifecycle.py"
+    return (source.is_file() and not source.is_symlink()
+            and lifecycle_source.is_file() and not lifecycle_source.is_symlink()
+            and "INSTALLATION_ACTIVATION_INTERLOCK_PROTOCOL = 1" in source.read_text().splitlines()
+            and "LIFECYCLE_TRANSACTION_PROTOCOL = 1" in lifecycle_source.read_text().splitlines())
+
+def shim_bytes(value, legacy=False, pre_interlock=False):
     target = current if legacy else prefix / "releases" / value["resolved_revision"]
     text = "#!/bin/sh\n# managed-by: poststeward-installer\nset -eu\n"
     if not legacy:
@@ -323,6 +311,11 @@ def shim_bytes(value, legacy=False):
                      + "  rollback|uninstall|update)\n"
                      + "    printf '%s\\n' 'Retained runtime predates recoverable lifecycle; use the verified installer for software changes' >&2\n"
                      + "    exit 2 ;;\nesac\n")
+        if not pre_interlock and not supports_activation_interlock(target):
+            text += ("case \"${1:-}\" in\n"
+                         + "  --version|-h|--help|help|doctor|status|deactivate) ;;\n"
+                         + "  *) printf '%s\\n' 'Retained runtime predates activation interlock; use the verified installer before activation' >&2; exit 2 ;;\n"
+                         + "esac\n")
         if "data_roots" in value:
             text += "export XDG_STATE_HOME=" + shlex.quote(str(receipt.parent.parent)) + "\n"
             for name, env, _ in root_settings:
@@ -394,6 +387,30 @@ def replace(path, staged):
 
 check(all(p.is_absolute() and p.resolve() == p for p in (prefix, binary, receipt.parent))
       and not (prefix / "releases").is_symlink(), "Unsafe installation paths")
+# Runtime archives must remain immutable and independently removable. A
+# custom data directory inside an archive would be lost at uninstall; a
+# replacement root containing archive storage can invalidate the running code.
+# Reject before creating the lock or directories, and again under the lock
+# before transport and metadata promotion.
+archives = (prefix / "releases").resolve()
+client = (Path(data_roots["xdg_config_home"]) / "poststeward").resolve()
+for root in [client, *(Path(data_roots[name]) for name in ("config", "state", "setup"))]:
+    check(root != archives and root not in archives.parents and archives not in root.parents,
+          "Managed release storage overlaps customer data roots; migrate roots before installing")
+for root in (receipt.parent, binary):
+    check(root != archives and archives not in root.parents,
+          "Managed release storage overlaps installation coordination or command directory")
+# Restore may replace a configuration or state directory; uninstall may
+# remove a customer data directory. Neither may replace or delete the
+# coordination inode or turn a coordination file into a directory.
+# Ordinary runtime/setup children of the receipt directory remain valid.
+coordination = (receipt, receipt.with_name(receipt.name + ".lock"), pending)
+for root in [client, *(Path(data_roots[name]) for name in ("config", "state", "setup"))]:
+    check(all(root != path and root not in path.parents and path not in root.parents
+              for path in coordination),
+          "Customer data roots overlap installation coordination; migrate roots before installing")
+if mode == "paths":
+    raise SystemExit(0)
 if mode == "commit":
     check(json.loads(preflight_roots) == data_roots,
           "Installation data roots differ from preflight; retry after restoring the original environment")
@@ -420,7 +437,7 @@ if recovering:
           and (not expected_digest or new.get("runtime_tree_sha256") == expected_digest),
           "Pending install requires the same exact revision, origin and repository")
     targets = {new_target}
-    shims = {shim_bytes(new)}
+    shims = {shim_bytes(new), shim_bytes(new, pre_interlock=True)}
     receipts = {receipt_bytes(new)}
     if old is not None:
         targets.add(validate(old))
@@ -429,7 +446,7 @@ if recovering:
         check(new.get("previous_revision") == (old["resolved_revision"] if changed else old.get("previous_revision"))
               and new.get("previous_runtime_tree_sha256") == (old["runtime_tree_sha256"] if changed else old.get("previous_runtime_tree_sha256")),
               "Pending installation retained release provenance differs")
-        shims.add(shim_bytes(old, legacy))
+        shims.update({shim_bytes(old, legacy), shim_bytes(old, legacy, pre_interlock=True)})
         receipts.add(old_text.encode())
     check((not exists(current) and old is None) or (current.is_symlink() and current.resolve() in targets),
           "Pending installation current target changed independently")
@@ -449,13 +466,19 @@ else:
         check(current.is_symlink() and current.resolve() == target, "Current release differs from installation receipt")
         check(plain(shim), "refusing to overwrite unrelated command")
         legacy = shim.read_bytes() == shim_bytes(old, True)
-        check(legacy or shim.read_bytes() == shim_bytes(old), "refusing to overwrite unrelated command or mixed release identity")
+        check(legacy or shim.read_bytes() in {shim_bytes(old), shim_bytes(old, pre_interlock=True)},
+              "refusing to overwrite unrelated command or mixed release identity")
 unbound_old = old is not None and "data_roots" not in old
 if unbound_old:
     check(quiescent == "1" and adopt_roots == "1",
           "Legacy installation data roots are unrecorded; verify original config/state/setup roots and stop all commands/services, then use --legacy-quiescent --adopt-data-roots")
-if legacy:
-    check(quiescent == "1", "Legacy command migration requires --legacy-quiescent after all commands and services are stopped")
+# A pinned shim is not proof of the runtime's activation-interlock capability.
+# Require reviewed quiescence and fence the old inode for either legacy form.
+fence_old = old is not None and (legacy or not supports_activation_interlock(
+    prefix / "releases" / old["resolved_revision"]))
+old_shims = {shim_bytes(old, legacy), shim_bytes(old, legacy, pre_interlock=True)} if old is not None else set()
+if fence_old:
+    check(quiescent == "1", "Legacy command migration requires --legacy-quiescent after all commands and services are stopped (runtime activation interlock required)")
     check(shutil.which("lsof") is not None or (sys.platform == "linux" and Path("/proc/self/fd").is_dir()),
           "Legacy migration requires lsof or Linux procfs to verify old shim descriptors are closed")
     if recovering:
@@ -467,7 +490,7 @@ if legacy:
         identity = [info.st_dev, info.st_ino]
     if exists(quarantine):
         check(recovering and plain(quarantine)
-              and quarantine.read_bytes() == shim_bytes(old, True)
+              and quarantine.read_bytes() in old_shims
               and [quarantine.stat().st_dev, quarantine.stat().st_ino] == identity,
               "Legacy shim quarantine changed independently")
 else:
@@ -551,7 +574,7 @@ if not recovering:
     validate(new)
     check(isinstance(new["runtime_provenance"], dict), "Candidate provenance is invalid")
     intent = {"schema_version": 1, "action": "install", "old_receipt": old_text, "new": new, "legacy": legacy, "data_roots": data_roots}
-    if legacy:
+    if fence_old:
         intent["legacy_inode"] = identity
 else:
     check(new["runtime_tree_sha256"] == actual_digest, "Pending install candidate digest changed")
@@ -577,7 +600,7 @@ try:
         staged_pending = stage(pending, receipt_bytes(intent), 0o600)
         staged.append(staged_pending)
         replace(pending, staged_pending)
-    if legacy:
+    if fence_old:
         # Preserve the old inode while replacing its canonical name. New
         # invocations see the pending fence; descriptor inspection can still
         # find readers of the old inode through its quarantine hardlink.
@@ -585,7 +608,7 @@ try:
                     and current.is_symlink() and current.resolve() == release
                     and plain(receipt) and receipt.read_bytes() == receipt_bytes(new))
         if not exists(quarantine) and not complete:
-            check(plain(shim) and shim.read_bytes() == shim_bytes(old, True)
+            check(plain(shim) and shim.read_bytes() in old_shims
                   and [shim.stat().st_dev, shim.stat().st_ino] == identity,
                   "Legacy migration lost its original shim quarantine")
             os.link(shim, quarantine, follow_symlinks=False)
@@ -599,7 +622,7 @@ try:
     check_authority()
     for destination, temporary in ((current, staged_current), (receipt, staged_receipt)):
         replace(destination, temporary)
-    if legacy and exists(quarantine):
+    if fence_old and exists(quarantine):
         quarantine.unlink()
         sync_dir(binary)
     pending.unlink()
@@ -610,6 +633,12 @@ finally:
 PY_TRANSACTION
 }
 
+installation_transaction paths || fail "installation path validation failed"
+
+umask 077
+mkdir -p "$RELEASES" "$BIN_DIR" "$(dirname "$RECEIPT")"
+
+install_locked() {
 TRANSACTION_PREFLIGHT="$(installation_transaction preflight)" || fail "installation metadata validation failed"
 TRANSACTION_STATE="${TRANSACTION_PREFLIGHT%%$'\n'*}"
 TRANSACTION_ROOTS="${TRANSACTION_PREFLIGHT#*$'\n'}"
@@ -798,3 +827,53 @@ if [[ -r /dev/tty && -w /dev/tty ]]; then
 else
   printf '%s\n' "No interactive terminal detected. Run later: poststeward onboard"
 fi
+}
+
+# Acquire the same receipt-sibling lock as the managed Python lifecycle
+# writer without following a substituted symlink. The new Bash process
+# inherits only the acquired descriptor; closing FD 9 releases admission
+# before the installed command or onboarding is invoked.
+LOCK="$RECEIPT.lock"
+PAYLOAD="$(declare -p LOCK PREFIX BIN_DIR RECEIPT RESOLVED_SHA ORIGIN REPOSITORY VERSION LEGACY_QUIESCENT ADOPT_DATA_ROOTS EXPECTED_RUNTIME_TREE_SHA RELEASES RELEASE CURRENT SHIM ARCHIVE EXTRACTED CANDIDATE TMP NO_ONBOARD VERIFY
+declare -f fail fetch_file installation_transaction install_locked
+printf '\nset -euo pipefail\ninstall_locked\n')"
+python3 -c '
+import fcntl, os, stat, sys
+path, bash, payload = sys.argv[1:]
+
+def check(opened=None):
+    named = os.stat(path, follow_symlinks=False)
+    if not stat.S_ISREG(named.st_mode) or named.st_uid != os.getuid():
+        raise ValueError("installation writer lock is not a plain owned file")
+    if opened is not None and (not stat.S_ISREG(opened.st_mode)
+            or opened.st_uid != os.getuid()
+            or (opened.st_dev, opened.st_ino) != (named.st_dev, named.st_ino)):
+        raise ValueError("installation writer lock identity changed")
+
+try:
+    try:
+        check()
+    except FileNotFoundError:
+        pass
+    fd = os.open(path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+    try:
+        opened = os.fstat(fd)
+        check(opened)
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        check(opened)
+        if fd != 9:
+            os.dup2(fd, 9, inheritable=True)
+            os.close(fd)
+        else:
+            os.set_inheritable(9, True)
+    except BaseException:
+        os.close(fd)
+        raise
+    env = dict(os.environ)
+    env.pop("BASH_ENV", None)
+    env.pop("ENV", None)
+    os.execve(bash, [bash, "-c", payload, "poststeward-installer"], env)
+except (OSError, ValueError):
+    print("PostSteward install blocked: another installation lifecycle writer holds the lock or lock is invalid", file=sys.stderr)
+    raise SystemExit(2) from None
+' "$LOCK" "$BASH" "$PAYLOAD"

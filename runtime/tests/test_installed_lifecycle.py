@@ -7,10 +7,66 @@ import subprocess
 import unittest
 from unittest.mock import patch
 
-from ocpf_post.installed_lifecycle import installation, legacy_shim_text, lifecycle, pending_path, pinned_shim_text, tree_digest
+from ocpf_post.installed_lifecycle import installation, legacy_shim_text, lifecycle, managed_writer_lock, pending_path, pinned_shim_text, tree_digest
 
 
 class InstalledLifecycleTests(unittest.TestCase):
+
+    def test_managed_writer_lock_rejects_open_and_flock_identity_races(self):
+        import fcntl
+        from ocpf_post import local_store
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            receipt = root/'install.json'
+            lock = Path(str(receipt) + '.lock')
+            target = root/'unintended-target'
+            real_open, real_flock = os.open, fcntl.flock
+
+            def substitute_before_open(path, flags, *args, **kwargs):
+                if Path(path) == lock:
+                    lock.symlink_to(target)
+                return real_open(path, flags, *args, **kwargs)
+
+            with patch('ocpf_post.installed_lifecycle.os.open', side_effect=substitute_before_open):
+                with self.assertRaisesRegex(ValueError, 'plain owned file'):
+                    with managed_writer_lock(receipt):
+                        self.fail('substituted lock admitted')
+            self.assertFalse(target.exists())
+            self.assertTrue(lock.is_symlink())
+            lock.unlink()
+
+            def replace_after_flock(fd, operation):
+                result = real_flock(fd, operation)
+                lock.rename(root/'old-lock')
+                lock.write_text('replacement')
+                return result
+
+            with patch.object(fcntl, 'flock', side_effect=replace_after_flock):
+                with self.assertRaisesRegex(ValueError, 'identity changed'):
+                    with managed_writer_lock(receipt):
+                        self.fail('replaced lock admitted')
+            self.assertEqual(lock.read_text(), 'replacement')
+            with managed_writer_lock(receipt):
+                with self.assertRaises(BlockingIOError):
+                    with local_store.locked(receipt):
+                        self.fail('second writer admitted')
+            with local_store.locked(receipt):
+                with self.assertRaises(BlockingIOError):
+                    with managed_writer_lock(receipt):
+                        self.fail('second writer admitted')
+            with managed_writer_lock(receipt):
+                pass
+            lock.unlink()
+            os.mkfifo(lock)
+            with self.assertRaisesRegex(ValueError, 'plain owned file'):
+                with managed_writer_lock(receipt):
+                    self.fail('FIFO admitted')
+            lock.unlink()
+            lock.mkdir()
+            with self.assertRaisesRegex(ValueError, 'plain owned file'):
+                with managed_writer_lock(receipt):
+                    self.fail('directory admitted')
+
     def test_digest_matches_manifest_global_name_order(self):
         with tempfile.TemporaryDirectory() as temp:
             root=Path(temp);(root/'a').mkdir();(root/'a'/'z').write_text('one');(root/'a-b').write_text('two')
@@ -40,6 +96,15 @@ class InstalledLifecycleTests(unittest.TestCase):
                 review=lifecycle('uninstall',retain_data=True)
                 with self.assertRaises(ValueError):lifecycle('uninstall',retain_data=True,apply=True,expected_sha256='wrong')
                 self.assertTrue((binary/'poststeward').exists())
+                lock = Path(str(receipt) + '.lock')
+                lock.unlink()
+                missing = root/'unintended-target'
+                lock.symlink_to(missing)
+                with self.assertRaisesRegex(ValueError, 'plain owned file'):
+                    lifecycle('uninstall',retain_data=True,apply=True,expected_sha256=review['review_sha256'])
+                self.assertFalse(missing.exists())
+                self.assertTrue(receipt.is_file())
+                lock.unlink()
                 lifecycle('uninstall',retain_data=True,apply=True,expected_sha256=review['review_sha256'])
                 self.assertFalse((binary/'poststeward').exists());self.assertEqual((data/'receipt.json').read_text(),'durable evidence')
 
@@ -121,9 +186,9 @@ class InstalledLifecycleTests(unittest.TestCase):
                 with shim.open() as opened:
                     promote(values[1])
                     # Execute bytes from the pre-promotion descriptor after promotion.
-                    stale = subprocess.run(['/bin/sh'], input=opened.read(),
+                    stale = subprocess.run(['/bin/sh', '-s', '--', '--version'], input=opened.read(),
                                            capture_output=True, text=True, check=True)
-                fresh = subprocess.run(['/bin/sh', str(shim)], capture_output=True,
+                fresh = subprocess.run(['/bin/sh', str(shim), '--version'], capture_output=True,
                                        text=True, check=True)
                 self.assertEqual(stale.stdout.strip(), 'a'*40+':'+'a'*40)
                 self.assertEqual(fresh.stdout.strip(), 'b'*40+':'+'b'*40)
@@ -168,13 +233,13 @@ class InstalledLifecycleTests(unittest.TestCase):
                 with patch.dict(os.environ, {'POSTSTEWARD_RUNTIME_STATE_DIR':str(root/'wrong')}):
                     with self.assertRaisesRegex(ValueError, 'data roots differ'):
                         lifecycle('uninstall',apply=True,expected_sha256=review['review_sha256'])
-                    result = subprocess.run(['/bin/sh',str(shim)],capture_output=True,text=True,check=True)
+                    result = subprocess.run(['/bin/sh',str(shim),'--version'],capture_output=True,text=True,check=True)
                     self.assertEqual(result.stdout.splitlines(), [roots['config'],roots['state'],roots['setup'],str(root/'state'),roots['xdg_config_home']])
                 with patch.dict(os.environ, {'POSTSTEWARD_RUNTIME_CONFIG_DIR':roots['config'],
                                              'XDG_CONFIG_HOME':str(root/'wrong-client-home')}):
                     with self.assertRaisesRegex(ValueError, 'data roots differ'):
                         lifecycle('uninstall', apply=True, expected_sha256=review['review_sha256'])
-                    result = subprocess.run(['/bin/sh',str(shim)],capture_output=True,text=True,check=True)
+                    result = subprocess.run(['/bin/sh',str(shim),'--version'],capture_output=True,text=True,check=True)
                     self.assertEqual(result.stdout.splitlines()[-1],roots['xdg_config_home'])
                 self.assertTrue(receipt.is_file())
                 self.assertEqual((prefix/'current').resolve(), release)
@@ -419,6 +484,127 @@ class InstalledLifecycleTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError,'Custom data root'):
                     lifecycle('uninstall',retain_data=False)
                 self.assertTrue(path.exists())
+
+    def test_uninstall_preserves_lock_against_data_and_client_root_deletion(self):
+        from ocpf_post import local_store
+        from ocpf_post.product_runtime import resolved_paths
+        for variant in ('state-parent', 'config-parent', 'setup-parent', 'client-parent', 'separated'):
+            with self.subTest(variant=variant), tempfile.TemporaryDirectory() as temp:
+                root = Path(temp).resolve()
+                prefix, binary = root/'data', root/'bin'
+                binary.mkdir()
+                revision = 'a'*40
+                release = prefix/'releases'/revision
+                release.mkdir(parents=True)
+                (release/'poststeward').write_text('inert')
+                (prefix/'current').symlink_to(release)
+                receipt = root/'state'/'poststeward'/'install.json'
+                receipt.parent.mkdir(parents=True)
+                env = {'HOME': str(root), 'XDG_STATE_HOME': str(root/'state'),
+                       'XDG_CONFIG_HOME': str(root/'state' if variant == 'client-parent' else root/'config'),
+                       'POSTSTEWARD_RUNTIME_CONFIG_DIR': str(receipt.parent if variant == 'config-parent' else root/'config'/'poststeward'/'runtime'),
+                       'POSTSTEWARD_RUNTIME_STATE_DIR': str(receipt.parent if variant == 'state-parent' else receipt.parent/'runtime'),
+                       'POSTSTEWARD_SETUP_STATE_DIR': str(receipt.parent if variant == 'setup-parent' else receipt.parent/'setup')}
+                with patch.dict(os.environ, env, clear=True), patch('ocpf_post.installed_lifecycle.require_inactive'):
+                    roots = {name: str(resolved_paths()[name].resolve()) for name in ('config', 'state', 'setup')}
+                    roots['xdg_config_home'] = str(Path(env['XDG_CONFIG_HOME']).resolve())
+                    value = {'product': 'poststeward', 'resolved_revision': revision,
+                             'release_path': str(release), 'install_prefix': str(prefix), 'bin_dir': str(binary),
+                             'runtime_tree_sha256': tree_digest(release), 'origin': 'https://app.poststeward.com',
+                             'data_roots': roots, 'receipt_path': str(receipt)}
+                    receipt.write_text(json.dumps(value))
+                    shim = binary/'poststeward'
+                    shim.write_text(pinned_shim_text(value, prefix))
+                    for name in ('config', 'state', 'setup'):
+                        Path(roots[name]).mkdir(parents=True, exist_ok=True)
+                    with local_store.locked(receipt):
+                        pass
+                    lock = Path(str(receipt) + '.lock')
+                    inode = lock.stat().st_ino
+                    if variant == 'separated':
+                        review = lifecycle('uninstall', retain_data=False)
+                        result = lifecycle('uninstall', retain_data=False, apply=True, expected_sha256=review['review_sha256'])
+                        self.assertEqual(result['status'], 'uninstalled')
+                        self.assertFalse(receipt.exists())
+                    else:
+                        with self.assertRaisesRegex(ValueError, 'overlaps installation coordination'):
+                            lifecycle('uninstall', retain_data=False)
+                        with self.assertRaisesRegex(ValueError, 'overlaps installation coordination'):
+                            lifecycle('uninstall', retain_data=False, apply=True, expected_sha256='not-approved')
+                        self.assertEqual(json.loads(receipt.read_text()), value)
+                        self.assertTrue(shim.is_file())
+                        self.assertEqual((prefix/'current').resolve(), release)
+                        # The operator can still uninstall software while retaining
+                        # data, without destroying the lock or reviewing deletion.
+                        review = lifecycle('uninstall', retain_data=True)
+                        lifecycle('uninstall', retain_data=True, apply=True, expected_sha256=review['review_sha256'])
+                        self.assertFalse(receipt.exists())
+                    self.assertEqual(lock.stat().st_ino, inode)
+
+    def test_uninstall_archive_deletion_refuses_nested_coordination_and_data(self):
+        from ocpf_post import local_store
+        from ocpf_post.product_runtime import resolved_paths
+        for variant in ('receipt', 'config', 'state', 'setup', 'client', 'separated'):
+            with self.subTest(variant=variant), tempfile.TemporaryDirectory() as temp:
+                root = Path(temp).resolve()
+                prefix, binary = root/'data', root/'bin'
+                binary.mkdir()
+                current = prefix/'releases'/('a'*40)
+                previous = prefix/'releases'/('b'*40)
+                for release in (current, previous):
+                    release.mkdir(parents=True)
+                    (release/'poststeward').write_text('inert')
+                (prefix/'current').symlink_to(current)
+                state_home = previous/'state' if variant == 'receipt' else root/'state'
+                config_home = previous/'client' if variant == 'client' else root/'config'
+                receipt = state_home/'poststeward'/'install.json'
+                receipt.parent.mkdir(parents=True)
+                env = {'HOME': str(root), 'XDG_STATE_HOME': str(state_home),
+                       'XDG_CONFIG_HOME': str(config_home)}
+                for name in ('config', 'state', 'setup'):
+                    target = previous/'custom'/'poststeward'/name if variant == name else root/'preserved'/'poststeward'/name
+                    key = 'POSTSTEWARD_SETUP_STATE_DIR' if name == 'setup' else 'POSTSTEWARD_RUNTIME_'+name.upper()+'_DIR'
+                    env[key] = str(target)
+                with patch.dict(os.environ, env, clear=True), patch('ocpf_post.installed_lifecycle.require_inactive'):
+                    roots = {name: str(resolved_paths()[name].resolve()) for name in ('config', 'state', 'setup')}
+                    roots['xdg_config_home'] = str(config_home.resolve())
+                    value = {'product': 'poststeward', 'resolved_revision': 'a'*40,
+                             'previous_revision': 'b'*40, 'release_path': str(current),
+                             'install_prefix': str(prefix), 'bin_dir': str(binary),
+                             'runtime_tree_sha256': tree_digest(current), 'origin': 'https://app.poststeward.com',
+                             'data_roots': roots, 'receipt_path': str(receipt)}
+                    receipt.write_text(json.dumps(value))
+                    shim = binary/'poststeward'
+                    shim.write_text(pinned_shim_text(value, prefix))
+                    evidence = []
+                    for path in [Path(roots[name]) for name in ('config', 'state', 'setup')] + [config_home/'poststeward']:
+                        path.mkdir(parents=True, exist_ok=True)
+                        item = path/'durable-evidence.json'
+                        item.write_text('preserve')
+                        evidence.append(item)
+                    with local_store.locked(receipt):
+                        pass
+                    lock = Path(str(receipt) + '.lock')
+                    inode = lock.stat().st_ino
+                    if variant == 'separated':
+                        review = lifecycle('uninstall', retain_data=True)
+                        result = lifecycle('uninstall', retain_data=True, apply=True, expected_sha256=review['review_sha256'])
+                        self.assertEqual(result['status'], 'uninstalled')
+                        self.assertFalse(receipt.exists())
+                        self.assertFalse(previous.exists())
+                        self.assertFalse(current.exists())
+                    else:
+                        for retain_data in (True, False):
+                            with self.assertRaisesRegex(ValueError, 'Managed release deletion overlaps'):
+                                lifecycle('uninstall', retain_data=retain_data)
+                            with self.assertRaisesRegex(ValueError, 'Managed release deletion overlaps'):
+                                lifecycle('uninstall', retain_data=retain_data, apply=True, expected_sha256='not-approved')
+                        self.assertEqual(json.loads(receipt.read_text()), value)
+                        self.assertTrue(shim.is_file())
+                        self.assertTrue(previous.is_dir())
+                        self.assertEqual((prefix/'current').resolve(), current)
+                    self.assertEqual(lock.stat().st_ino, inode)
+                    self.assertTrue(all(item.read_text() == 'preserve' for item in evidence))
 
     def test_canonical_keyring_namespace_does_not_share_original_post_once(self):
         from ocpf_post.credential_keyring import _service

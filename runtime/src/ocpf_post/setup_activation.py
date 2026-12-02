@@ -13,7 +13,7 @@ have occurred.
 """
 from __future__ import annotations
 
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
 import errno
@@ -34,6 +34,7 @@ from ocpf_post.setup_store import SetupStore, SetupStoreError, resolve_plain_pat
 
 UTC = timezone.utc
 SCHEMA_VERSION = 1
+INSTALLATION_ACTIVATION_INTERLOCK_PROTOCOL = 1
 TIMERS = (
     "poststeward-run-due.timer",
     "poststeward-portfolio-refill.timer",
@@ -577,6 +578,81 @@ def _roots_overlap(left: Path, right: Path) -> bool:
     return left == right or left in right.parents or right in left.parents
 
 
+
+def _archive_runtime(path: Path) -> bool:
+    path = path.expanduser().resolve()
+    return path.parent.name == "releases" and bool(_SHA40_RE.fullmatch(path.name))
+
+
+@contextmanager
+def _installation_activation_lock(
+    workspace: Path, *, runtime_root: str | Path, state_root: str | Path,
+    config_root: str | Path,
+) -> Iterator[None]:
+    """Admit managed activation before the preview heartbeat through compensation.
+
+    An installed archive cannot become standalone because its receipt is missing.
+    Acquire the receipt lock before the workspace lock (activation apply only).
+    Deactivation remains a separate risk-reducing operation.
+    """
+    from ocpf_post.installed_lifecycle import installation, managed_writer_lock, pending_path, receipt_path
+    receipt = receipt_path()
+    pending = pending_path()
+    lock = receipt.with_name(receipt.name + ".lock")
+    running = Path(__file__).resolve().parents[2]
+    runtime = Path(runtime_root).expanduser().resolve()
+    managed = (receipt.exists() or receipt.is_symlink() or pending.exists()
+               or pending.is_symlink() or _archive_runtime(runtime)
+               or _archive_runtime(running)
+               or (bool(os.environ.get("POSTSTEWARD_RUNTIME_ROOT"))
+                   and _archive_runtime(Path(os.environ["POSTSTEWARD_RUNTIME_ROOT"]))))
+    if not managed:
+        yield
+        return
+
+    def check_roots():
+        try:
+            roots = {
+                "state": resolve_plain_path(state_root, symlink_code="activation.target.symlink", label="Activation state root"),
+                "config": resolve_plain_path(config_root, symlink_code="activation.target.symlink", label="Activation config root"),
+                "setup": resolve_plain_path(workspace, symlink_code="activation.workspace.symlink", label="Activation workspace"),
+            }
+        except SetupStoreError as exc:
+            raise ActivationError(exc.code, str(exc)) from exc
+        if not receipt.is_absolute() or receipt.parent.resolve() != receipt.parent:
+            _fail("activation.installation.invalid", "Installation coordination directory is not canonical")
+        for root in roots.values():
+            if any(_roots_overlap(root, item) for item in (receipt, lock, pending)):
+                _fail("activation.installation.roots_overlap", "Activation roots overlap installation coordination files")
+        return roots
+
+    check_roots()
+    with ExitStack() as stack:
+        try:
+            stack.enter_context(managed_writer_lock(receipt))
+        except BlockingIOError as exc:
+            raise ActivationError("activation.installation.busy", "Another installation lifecycle writer is active") from exc
+        except (OSError, ValueError) as exc:
+            raise ActivationError("activation.installation.invalid", "Installation writer lock is unavailable or invalid") from exc
+        roots = check_roots()
+        try:
+            value, prefix, _binary = installation()
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            raise ActivationError("activation.installation.invalid", "Managed installation is missing, inconsistent or pending; recover or update it before activation") from exc
+        recorded = value.get("data_roots")
+        if not isinstance(recorded, dict):
+            _fail("activation.installation.unbound", "Review and adopt installation data roots with the verified installer first")
+        if any(str(path) != recorded.get(name) for name, path in roots.items()):
+            _fail("activation.installation.roots_changed", "Activation roots differ from the recorded installation")
+        if any(_roots_overlap(path, prefix / "releases") for path in roots.values()):
+            _fail("activation.installation.roots_overlap", "Activation roots overlap managed release storage")
+        current = Path(value["release_path"])
+        if (runtime != current or running != current or
+                (os.environ.get("POSTSTEWARD_RUNTIME_RELEASE_SHA") not in (None, "", value["resolved_revision"]))):
+            _fail("activation.installation.stale", "Activation must execute from the current reviewed installed release")
+        yield
+
+
 @dataclass
 class RootSwap:
     target: Path
@@ -723,6 +799,18 @@ class ActivationManager:
                 "boundary": "Review this digest in the owner cloud executor transition after pairing a new target. This command never changes authority."}
 
     def preview(
+        self, *, runtime_root: str | Path, state_root: str | Path, config_root: str | Path,
+        session_id: str | None = None, recovery_resolution: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        with _installation_activation_lock(
+            self.workspace, runtime_root=runtime_root, state_root=state_root, config_root=config_root,
+        ):
+            return self._preview_locked(
+                runtime_root=runtime_root, state_root=state_root, config_root=config_root,
+                session_id=session_id, recovery_resolution=recovery_resolution,
+            )
+
+    def _preview_locked(
         self, *, runtime_root: str | Path, state_root: str | Path, config_root: str | Path,
         session_id: str | None = None, recovery_resolution: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
@@ -895,21 +983,24 @@ class ActivationManager:
         self, *, runtime_root: str | Path, state_root: str | Path, config_root: str | Path,
         expected_sha256: str, session_id: str | None = None, recovery_resolution: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
-        with _exclusive_activation_lock(self.workspace, action="activate"):
-            return self._apply_locked(
-                runtime_root=runtime_root,
-                state_root=state_root,
-                config_root=config_root,
-                expected_sha256=expected_sha256,
-                session_id=session_id,
-                recovery_resolution=recovery_resolution,
-            )
+        with _installation_activation_lock(
+            self.workspace, runtime_root=runtime_root, state_root=state_root, config_root=config_root,
+        ):
+            with _exclusive_activation_lock(self.workspace, action="activate"):
+                return self._apply_locked(
+                    runtime_root=runtime_root,
+                    state_root=state_root,
+                    config_root=config_root,
+                    expected_sha256=expected_sha256,
+                    session_id=session_id,
+                    recovery_resolution=recovery_resolution,
+                )
 
     def _apply_locked(
         self, *, runtime_root: str | Path, state_root: str | Path, config_root: str | Path,
         expected_sha256: str, session_id: str | None = None, recovery_resolution: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
-        review = self.preview(
+        review = self._preview_locked(
             runtime_root=runtime_root, state_root=state_root, config_root=config_root,
             session_id=session_id, recovery_resolution=recovery_resolution,
         )
