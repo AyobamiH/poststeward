@@ -378,6 +378,11 @@ class InstalledLifecycleTests(unittest.TestCase):
                    'POSTSTEWARD_RUNTIME_STATE_DIR':str(root/'custom state'),
                    'POSTSTEWARD_SETUP_STATE_DIR':str(root/'custom setup'),
                    'PYTHONDONTWRITEBYTECODE':'1', 'LANG':'C.UTF-8'}
+            # setup-python's shared-library CPython requires its loader path.
+            # Preserve only this toolchain setting, not the ambient provider
+            # credentials, application roots or other runtime environment.
+            if 'LD_LIBRARY_PATH' in os.environ:
+                env['LD_LIBRARY_PATH'] = os.environ['LD_LIBRARY_PATH']
             receipt.write_text(json.dumps(value))
             shim = binary/'poststeward'
             with patch.dict(os.environ, env, clear=True):
