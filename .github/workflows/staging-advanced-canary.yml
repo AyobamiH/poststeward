@@ -3,6 +3,10 @@ run-name: Advanced canary ${{ inputs.action }} — ${{ github.sha }}
 on:
   workflow_dispatch:
     inputs:
+      approved_sha:
+        description: Independently reviewed full main commit SHA
+        required: true
+        type: string
       action:
         description: Bounded staging rollout change
         required: true
@@ -37,6 +41,7 @@ jobs:
     # Do not duplicate that group here or the caller can block its callee.
     uses: ./.github/workflows/deploy.yml
     with:
+      approved_sha: ${{ inputs.approved_sha }}
       environment: staging
       run_pitr_diagnostic: false
       advanced_rollout_request: ${{ inputs.action }}

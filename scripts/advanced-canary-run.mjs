@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { pathToFileURL } from "node:url";
+import { recoveryPolicy, verifyServingPolicy } from "./release-admission.mjs";
 
 function demand(condition, message) {
   if (!condition) throw new Error(message);
@@ -35,17 +36,17 @@ async function cfJson(url, token, body) {
   }
   const value = await response.json().catch(() => ({}));
   demand(
-    response.ok && value?.success !== false,
+    response.ok && value?.success === true,
     `Cloudflare D1 canary boundary HTTP ${response.status}; operation=cloudflare_d1_canary_boundary; retryable=${[429, 502, 503, 504].includes(response.status)}.`,
   );
   return value;
 }
 
 function rows(value) {
-  const batches = Array.isArray(value?.result) ? value.result : [];
-  return batches.flatMap((batch) =>
-    Array.isArray(batch?.results) ? batch.results : [],
-  );
+  demand(value?.success === true && Array.isArray(value.result) && value.result.length === 1 &&
+    value.result[0]?.success === true && Array.isArray(value.result[0].results),
+    "Cloudflare D1 canary boundary result is incomplete.");
+  return value.result[0].results;
 }
 
 async function query(accountId, databaseId, token, sql, params = []) {
@@ -84,7 +85,29 @@ export function canaryBoundaryFromConfig(config, now = Date.now()) {
   };
 }
 
-export async function recordCanaryBoundary(env = process.env, sendQuery = query) {
+export async function recordStoppedBoundary(boundary, sendQuery, verifyStopped) {
+  demand(boundary.state === "stopped", "Only a verified stop may close canary runs.");
+  await verifyStopped();
+  const sql = "SELECT id,release,canary_bps,started_at FROM advanced_canary_runs WHERE stopped_at IS NULL ORDER BY started_at DESC";
+  const active = await sendQuery(sql);
+  demand(Array.isArray(active) && active.every(row => typeof row?.id === "string" && row.id.length > 0) &&
+    new Set(active.map(row => row.id)).size === active.length, "Active canary rows are incomplete.");
+  if (active.length) {
+    // Reconfirm immediately before the ledger mutation, never close on upload alone.
+    await verifyStopped();
+    await sendQuery("UPDATE advanced_canary_runs SET stopped_at=? WHERE stopped_at IS NULL", [boundary.at]);
+  }
+  const remaining = await sendQuery(sql);
+  demand(Array.isArray(remaining) && remaining.length === 0, "Stopped canary boundary was not independently confirmed.");
+  for (const row of active) {
+    const closed = await sendQuery("SELECT id,stopped_at FROM advanced_canary_runs WHERE id=?", [row.id]);
+    demand(Array.isArray(closed) && closed.length === 1 && closed[0].id === row.id &&
+      closed[0].stopped_at === boundary.at, "Stopped canary receipt differs from the attempted boundary.");
+  }
+  return { state: "stopped", release: boundary.release, closedRuns: active.length, observedAt: boundary.at };
+}
+
+export async function recordCanaryBoundary(env = process.env, sendQuery = query, send = fetch) {
   demand(env.DEPLOY_ENV === "staging", "Canary run boundaries are staging-only.");
   const accountId = env.CLOUDFLARE_ACCOUNT_ID || "";
   const databaseId = env.D1_ID || "";
@@ -92,31 +115,14 @@ export async function recordCanaryBoundary(env = process.env, sendQuery = query)
   demand(/^[a-f0-9]{32}$/.test(accountId), "CLOUDFLARE_ACCOUNT_ID is required.");
   demand(/^[a-f0-9-]{36}$/.test(databaseId), "D1_ID is required.");
   demand(token.length >= 20, "CLOUDFLARE_API_TOKEN is required.");
-  const boundary = canaryBoundaryFromConfig(
-    JSON.parse(readFileSync("wrangler.jsonc", "utf8")),
-  );
+  const config = JSON.parse(readFileSync("wrangler.jsonc", "utf8"));
+  const boundary = canaryBoundaryFromConfig(config);
 
   if (boundary.state === "stopped") {
-    const active = await sendQuery(
-      accountId,
-      databaseId,
-      token,
-      "SELECT id,release,canary_bps,started_at FROM advanced_canary_runs WHERE stopped_at IS NULL ORDER BY started_at DESC",
-    );
-    if (active.length)
-      await sendQuery(
-        accountId,
-        databaseId,
-        token,
-        "UPDATE advanced_canary_runs SET stopped_at=? WHERE stopped_at IS NULL",
-        [boundary.at],
-      );
-    return {
-      state: "stopped",
-      release: boundary.release,
-      closedRuns: active.length,
-      observedAt: boundary.at,
-    };
+    const expected = recoveryPolicy(config, env, "stopped");
+    return recordStoppedBoundary(boundary,
+      (sql, params = []) => sendQuery(accountId, databaseId, token, sql, params),
+      () => verifyServingPolicy(config.vars.PUBLIC_ORIGIN, expected, send));
   }
 
   const active = await sendQuery(

@@ -1,3 +1,5 @@
+import { matchesServingPolicy } from "./release-admission.mjs";
+
 export async function verifyReleaseControl(
   origin,
   release,
@@ -8,6 +10,7 @@ export async function verifyReleaseControl(
     bps: 0,
   },
   expectedSignup = "restricted",
+  expectedEnvironment,
 ) {
   const checks = [];
   const admissionGate = (gate) =>
@@ -52,6 +55,9 @@ export async function verifyReleaseControl(
       response.headers.get("cache-control")?.includes("no-store") &&
       value.schemaVersion === 2 &&
       value.release === release &&
+      (expectedEnvironment === undefined || matchesServingPolicy(value, {
+        environment: expectedEnvironment, release, ...expectedAdvanced, signup: expectedSignup,
+      })) &&
       value.policy?.healthy === true &&
       Array.isArray(value.policy?.violations) &&
       value.policy.violations.length === 0 &&

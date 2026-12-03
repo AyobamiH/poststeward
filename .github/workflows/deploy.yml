@@ -2,6 +2,10 @@ name: Deploy reviewed configuration
 on:
   workflow_dispatch:
     inputs:
+      approved_sha:
+        description: Independently reviewed full main commit SHA
+        type: string
+        required: true
       environment:
         description: Configured GitHub environment
         type: choice
@@ -27,6 +31,11 @@ on:
         description: Configured GitHub environment
         required: true
         type: string
+      approved_sha:
+        description: Exact manual approval forwarded by caller; reviewed push callers use merge provenance
+        required: false
+        type: string
+        default: ""
       run_pitr_diagnostic:
         description: Run staging-only prepare diagnostic without executing a restore
         required: false
@@ -92,6 +101,8 @@ jobs:
     if: github.ref == 'refs/heads/main' && github.repository == 'AyobamiH/poststeward' && (inputs.environment == 'staging' || (inputs.environment == 'production' && (github.event_name == 'workflow_dispatch' || inputs.production_deploy_request == true)))
     runs-on: poststeward-verification
     timeout-minutes: 30
+    env:
+      POSTSTEWARD_APPROVED_SHA: ${{ inputs.approved_sha }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
@@ -99,6 +110,8 @@ jobs:
       - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
         with:
           node-version: 24
+      - name: Admit exact reviewed revision before any privileged release job
+        run: node scripts/release-admission.mjs admit
       - name: Require merged-PR provenance for automatic staging deployment
         if: inputs.environment == 'staging' && github.event_name == 'push'
         env:
@@ -123,6 +136,7 @@ jobs:
       name: ${{ inputs.environment }}
       url: ${{ steps.config.outputs.origin }}
     env:
+      POSTSTEWARD_APPROVED_SHA: ${{ inputs.approved_sha }}
       DEPLOY_ENV: ${{ inputs.environment }}
       PRODUCTION_CREDENTIAL_MODE: ${{ vars.PRODUCTION_CREDENTIAL_MODE }}
       ENCRYPTION_ROOT_WRITE: ${{ vars.ENCRYPTION_ROOT_WRITE }}
@@ -158,6 +172,9 @@ jobs:
       - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
         with:
           node-version: 24
+      - name: Reconfirm exact revision in the release runner
+        id: admission
+        run: node scripts/release-admission.mjs admit
       # No secret is available to dependency lifecycle scripts or tests.
       - run: npm ci --ignore-scripts
       - name: Resolve bounded Advanced rollout request
@@ -197,7 +214,10 @@ jobs:
         env:
           OIDC_CLIENT_SECRET: ${{ secrets.OIDC_CLIENT_SECRET }}
       - name: Validate secrets and database; migrate and deploy
-        run: npm run deploy
+        id: deploy_attempt
+        run: |
+          node scripts/release-admission.mjs admit
+          npm run deploy
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           ENCRYPTION_KEY: ${{ secrets.ENCRYPTION_KEY }}
@@ -236,6 +256,7 @@ jobs:
       - name: Record verified Advanced canary boundary
         if: inputs.environment == 'staging'
         env:
+          POSTSTEWARD_CONFIGURED_ORIGIN: ${{ steps.config.outputs.origin }}
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
         run: node scripts/advanced-canary-run.mjs
       - name: Diagnose staging PITR prepare primitives without restoring
@@ -244,14 +265,24 @@ jobs:
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           ALLOWED_OWNER_EMAILS: ${{ secrets.ALLOWED_OWNER_EMAILS }}
+      - name: Reconcile attempted canary effect before any recovery mutation
+        id: recovery_readback
+        if: failure() && steps.admission.outcome == 'success' && steps.deploy_attempt.outputs.attempted == 'true' && (steps.deploy_attempt.outcome == 'success' || steps.deploy_attempt.outcome == 'failure') && inputs.environment == 'staging' && startsWith(inputs.advanced_rollout_request, 'start_')
+        env:
+          POSTSTEWARD_CONFIGURED_ORIGIN: ${{ steps.config.outputs.origin }}
+          POSTSTEWARD_ADVANCED_ROLLOUT_REQUEST: ${{ inputs.advanced_rollout_request }}
+        run: node scripts/release-admission.mjs active
       - name: Resolve fail-closed Advanced rollback after a failed canary start
-        if: failure() && inputs.environment == 'staging' && startsWith(inputs.advanced_rollout_request, 'start_')
+        id: recovery_stop
+        if: failure() && steps.recovery_readback.outcome == 'success'
         env:
           POSTSTEWARD_ADVANCED_ROLLOUT_REQUEST: stop
         run: node scripts/advanced-rollout-request.mjs
       - name: Redeploy same reviewed release with Advanced stopped
-        if: failure() && inputs.environment == 'staging' && startsWith(inputs.advanced_rollout_request, 'start_')
+        id: recovery_deploy
+        if: failure() && steps.admission.outcome == 'success' && steps.recovery_readback.outcome == 'success' && steps.recovery_stop.outcome == 'success'
         env:
+          POSTSTEWARD_CONFIGURED_ORIGIN: ${{ steps.config.outputs.origin }}
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           ENCRYPTION_KEY: ${{ secrets.ENCRYPTION_KEY }}
           ENCRYPTION_KEY_NEXT: ${{ secrets.ENCRYPTION_KEY_NEXT }}
@@ -269,6 +300,19 @@ jobs:
           OPERATIONAL_ALERT_WEBHOOK_URL: ${{ secrets.OPERATIONAL_ALERT_WEBHOOK_URL }}
           OPERATIONAL_ALERT_WEBHOOK_TOKEN: ${{ secrets.OPERATIONAL_ALERT_WEBHOOK_TOKEN }}
         run: |
+          node scripts/release-admission.mjs admit
           node scripts/configure-deploy.mjs
+          node scripts/release-admission.mjs stopped-config
           npm run deploy
-          node scripts/advanced-canary-run.mjs
+      - name: Independently verify serving staging stop before recording boundary
+        id: recovery_verified
+        if: failure() && steps.recovery_deploy.outcome == 'success'
+        env:
+          POSTSTEWARD_CONFIGURED_ORIGIN: ${{ steps.config.outputs.origin }}
+        run: node scripts/release-admission.mjs stopped
+      - name: Record verified recovered stop boundary
+        if: failure() && steps.recovery_verified.outcome == 'success'
+        env:
+          POSTSTEWARD_CONFIGURED_ORIGIN: ${{ steps.config.outputs.origin }}
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+        run: node scripts/advanced-canary-run.mjs
