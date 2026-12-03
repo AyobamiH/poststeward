@@ -16,6 +16,7 @@ const control = await verifyReleaseControl(
     bps: Number(c.vars.ADVANCED_CANARY_BPS || "0"),
   },
   c.vars.SIGNUP_MODE,
+  c.vars.DEPLOY_ENV,
 );
 console.log("POSTSTEWARD_RELEASE_CONTROL_REPORT " + JSON.stringify(control));
 if (process.env.GITHUB_STEP_SUMMARY)

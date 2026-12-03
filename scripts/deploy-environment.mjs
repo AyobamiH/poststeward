@@ -1,7 +1,8 @@
-import { readFileSync, mkdtempSync, writeFileSync, rmSync } from "node:fs";
+import { readFileSync, mkdtempSync, writeFileSync, rmSync, appendFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { spawnSync } from "node:child_process";
+import { spawnSync, execFileSync } from "node:child_process";
+import { assertReleaseAdmission } from "./release-admission.mjs";
 import { createHash } from "node:crypto";
 import { assertRetainedRoots } from "./root-cutover.mjs";
 import { assertNoImplicitRootCutover, assertCompleteRemoteMigrations } from "./deployment-effect-preflight.mjs";
@@ -119,6 +120,11 @@ try {
       "Cloudflare command failed; inspect the preceding operation status before retrying.",
     );
   }
+  // Repeat the independent approval/checkout check at the provider effect boundary.
+  assertReleaseAdmission(process.env, execFileSync("git", ["rev-parse", "HEAD"], { encoding: "utf8" }).trim());
+  // Only the actual provider invocation boundary may arm failure recovery.
+  demand(process.env.GITHUB_OUTPUT, "The admitted workflow step output is required.");
+  appendFileSync(process.env.GITHUB_OUTPUT, "attempted=true\n");
   // No implicit migration apply: the read-only ledger must match source above.
   wrangler(["deploy", "--secrets-file", file]);
 
