@@ -48,8 +48,9 @@ curl -fsSL https://poststeward.com/install.sh | bash -s -- --version <40-char-sh
 
 ## Supported native environments
 
-Native installer and guarded lifecycle checks passed on macOS 15/26 (Apple Silicon
-and Intel) and WSL 2/Ubuntu 24.04 x86_64. Bash and Python 3.10+ are required; use
+Earlier release installer and guarded lifecycle checks passed on macOS 15/26 (Apple
+Silicon and Intel) and WSL 2/Ubuntu 24.04 x86_64. Current-release native macOS
+lifecycle acceptance remains unverified. Bash and Python 3.10+ are required; use
 python.org or an existing Homebrew installation on macOS. No root installation or
 shell-profile change is automatic. WSL needs a reachable systemd user manager and
 Linux filesystem locations for private data. Follow Microsoft's WSL systemd guidance
@@ -224,12 +225,49 @@ poststeward deactivate \
 A cloud outage never prevents local risk reduction; it also never promotes hosted
 execution automatically.
 
-Change releases only while local publishing authority is inactive:
+Change releases only while local publishing authority is inactive. For an already
+bound, compatible installation, use the ordinary update path:
 
 ```bash
 poststeward update --channel stable --dry-run
 poststeward update --channel stable
 ```
+
+A dry run resolves and prints a plan; it does not acquire the lifecycle writer lock
+or validate migration eligibility, quiescence or the downloaded runtime.
+
+### Migrate an older installation
+
+If the installer reports that the original data roots are unrecorded, do not
+reinstall into new defaults or re-pair the machine. Establish the original
+installation prefix, command directory, Cloud origin, receipt location, XDG
+configuration/state homes and runtime configuration, state and setup roots.
+Restore the original environment, including any previously used overrides
+(`POSTSTEWARD_RUNTIME_CONFIG_DIR`, `POSTSTEWARD_RUNTIME_STATE_DIR`,
+`POSTSTEWARD_SETUP_STATE_DIR`, `XDG_CONFIG_HOME` and `XDG_STATE_HOME`).
+Do not guess historical custom roots or use another product's data.
+
+Deactivate publishing through the reviewed workflow if necessary. Stop all commands
+and services belonging to this installation and prevent their restart during
+migration. The installer additionally checks old command descriptors using lsof
+or Linux procfs; that check alone does not establish quiescence across users or
+namespaces.
+
+Only after reviewing these facts, use the verified installer with both
+`--legacy-quiescent` and `--adopt-data-roots`, and `--no-onboard` for an
+already paired machine. Preserve the original prefix, command directory and Cloud
+origin, retain verification, and review the intended release revision and runtime
+tree digest from the trusted distribution. A channel selection checks the channel
+manifest digest; supplying an exact SHA directly does not perform that manifest
+comparison. A separate dry run does not pin a later channel invocation. If the
+intended revision and digest cannot be established for the actual operation, stop
+rather than accepting a different release.
+
+After migration, verify the bound data roots and receipt, current release, pinned
+command and runtime tree against the reviewed installation. Check that the original
+configuration, pairing, retained release and durable evidence remain intact and
+publishing authority remains inactive. Do not re-pair or activate merely because
+the installer succeeded.
 
 ## Import approved AI copy into the local scheduler
 
@@ -268,9 +306,30 @@ poststeward rollback --json
 poststeward rollback --apply --expected-sha256 <review-sha256> --json
 ```
 
-Durable schedules/receipts are retained; reactivation requires a fresh review.
-An interrupted release/receipt/shim update is repaired by rerunning the same exact
-verified installer while inactive, before reviewing activation.
+Durable schedules and receipts are retained. Reactivation requires a fresh review
+and a runtime that supports the installation activation interlock and recoverable
+lifecycle protocols. An older retained release without these protocols can be
+limited to diagnostics and deactivation; a fresh review does not remove that
+fence. Use the verified installer to return to a compatible release before
+activating or making further software changes.
+
+If an installation transaction is pending, the managed command refuses to run.
+Inspect the existing `install.pending.json` privately alongside the installation
+receipt, preserving the recorded environment and inactive authority. Distinguish
+its recorded action:
+
+- For an interrupted install, retry the same exact reviewed revision, repository,
+  origin, prefix, command directory and data roots with the verified installer.
+  Keep the original migration confirmations where required and compare the original
+  reviewed tree digest; never retry a moving channel that now resolves to a
+  different release.
+- For an interrupted rollback, use the original recorded and reviewed
+  `recovery_command` from the pending intent, with its original review hash.
+  The installer intentionally refuses to recover a rollback. Do not regenerate
+  the approval, delete the journal or invoke a different runtime to bypass it.
+
+Verify the completed receipt, current target and command before any new lifecycle
+or activation review.
 
 Uninstall has an explicit local-data choice:
 
