@@ -49,7 +49,7 @@ class UnattendedCloudFenceTests(unittest.TestCase):
         os.environ[PIN_ENV] = json.dumps(self.pin)
         self.cloud = {
             "schemaVersion": 1, "workspace": self.fence["workspace"], "installationId": self.fence["installation_id"],
-            "executor": {"executorMode": "local", "executorStatus": "active", "authorityGeneration": 7,
+            "executor": {"workspace": self.fence["workspace"], "executorMode": "local", "executorStatus": "active", "authorityGeneration": 7,
                          "activeInstallationId": self.fence["installation_id"], "leaseExpiresAt": NOW + 60000},
             "accounts": [{"provider": "x", "active": True, "alias": "fixture", "version": 2,
                           "identity": {"id": "account-1", "username": "fixture"}}],
@@ -60,9 +60,12 @@ class UnattendedCloudFenceTests(unittest.TestCase):
         self.after_heartbeat = None
         self.after_account = None
         patches = [
-            patch("ocpf_post.poststeward_cloud.bindings", side_effect=lambda: copy.deepcopy(self.cloud)),
-            patch("ocpf_post.providers.poststeward_relay.bindings", side_effect=lambda: copy.deepcopy(self.cloud)),
-            patch("ocpf_post.poststeward_cloud.runtime_token", return_value="fixture-token"),
+            patch("ocpf_post.poststeward_cloud.bindings", side_effect=lambda **kwargs: copy.deepcopy(self.cloud)),
+            patch("ocpf_post.providers.poststeward_relay.bindings", side_effect=lambda **kwargs: copy.deepcopy(self.cloud)),
+            patch("ocpf_post.poststeward_cloud._read", return_value={
+                **self.fence, "origin": "https://poststeward.example",
+                "executor_mode": "local", "runtime_token": "fixture-token",
+            }),
             patch("ocpf_post.poststeward_cloud._request", side_effect=self.remote),
             patch("ocpf_post.poststeward_cloud.time.time", return_value=NOW / 1000),
         ]

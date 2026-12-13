@@ -4,6 +4,7 @@ import { pathToFileURL } from "node:url";
 const requests = Object.freeze({
   environment: null,
   enable_production: null,
+  public_free: null,
   start_100bps: 100,
   start_500bps: 500,
   start_1000bps: 1000,
@@ -27,6 +28,18 @@ export function resolveAdvancedRolloutRequest(request, env = process.env) {
     ADVANCED_CANARY_BPS: String(env.ADVANCED_CANARY_BPS || "0"),
     ADVANCED_CANARY_SEED: env.ADVANCED_CANARY_SEED || "",
   };
+  if (selected === "public_free") {
+    demand(env.DEPLOY_ENV === "production" && env.SIGNUP_MODE === "public" &&
+      env.GITHUB_RUN_ATTEMPT === "1" && env.GITHUB_TRIGGERING_ACTOR === env.GITHUB_ACTOR &&
+      env.GITHUB_EVENT_NAME === "push" && env.GITHUB_REF === "refs/heads/main" &&
+      env.GITHUB_REPOSITORY === "AyobamiH/poststeward" && env.GITHUB_ACTOR === "AyobamiH" &&
+      env.GITHUB_WORKFLOW_REF === "AyobamiH/poststeward/.github/workflows/deploy-production-request.yml@refs/heads/main" &&
+      /^[a-f0-9]{40}$/.test(env.GITHUB_SHA || "") &&
+      env.PUBLIC_WORKSPACE_LIMIT === "100" && env.PUBLIC_SIGNUPS_PER_HOUR === "10",
+      "Public Free requires the reviewed, bounded production request.");
+    return { request: selected, ADVANCED_ENABLED: "false", ADVANCED_ROLLOUT_MODE: "disabled",
+      ADVANCED_CANARY_BPS: "0", ADVANCED_CANARY_SEED: "" };
+  }
   if (selected === "environment") return { request: selected, ...current };
 
   if (selected === "enable_production") {

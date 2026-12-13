@@ -93,8 +93,11 @@ export async function collectEngagement(
           }
         }
         store.put(key, {
-          account: account.account, rootId, cursor: page.nextCursor ?? checkpoint.cursor,
-          lastSuccessAt: now, retryAt: page.retryAt, error: undefined,
+          account: account.account, rootId, cursor: page.nextCursor,
+          // A completed walk restarts at the newest replies after the polling interval.
+          lastSuccessAt: now,
+          retryAt: page.nextCursor ? page.retryAt : Math.max(page.retryAt ?? 0, now + 15 * 60000),
+          error: undefined,
         } satisfies EngagementCheckpoint);
       });
     }

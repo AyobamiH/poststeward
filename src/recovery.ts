@@ -12,6 +12,8 @@ export interface RecoveryPlanRow {
   target_bookmark: string;
   pre_restore_bookmark: string;
   undo_bookmark?: string;
+  restore_nonce?: string;
+  gate_nonce?: string;
   checkpoint_id?: string;
   target_mode?: RecoveryTargetMode;
   reason: string;
@@ -32,7 +34,8 @@ function publicPlan(plan?: RecoveryPlanRow | null) {
     actor: plan.actor,
     targetTime: plan.target_time,
     targetMode,
-    checkpointId: targetMode === "exact_checkpoint" ? plan.checkpoint_id || null : null,
+    checkpointId:
+      targetMode === "exact_checkpoint" ? plan.checkpoint_id || null : null,
     reason: plan.reason,
     digest: plan.digest,
     state: plan.state,
@@ -46,7 +49,7 @@ function publicPlan(plan?: RecoveryPlanRow | null) {
 export async function recoveryStatus(db: D1Database, workspace: string) {
   const plan = await db
     .prepare(
-      "SELECT * FROM workspace_recovery_plans WHERE workspace=? ORDER BY created_at DESC LIMIT 1",
+      "SELECT * FROM workspace_recovery_plans WHERE workspace=? ORDER BY created_at DESC,rowid DESC LIMIT 1",
     )
     .bind(workspace)
     .first<RecoveryPlanRow>();
@@ -66,6 +69,7 @@ export async function prepareRecoveryPlan(
     targetBookmark: string;
     preRestoreBookmark: string;
     reason: string;
+    gateNonce?: string;
     targetMode?: RecoveryTargetMode;
     checkpointId?: string;
   },
@@ -80,7 +84,8 @@ export async function prepareRecoveryPlan(
   );
   requireValue(
     targetMode !== "exact_checkpoint" ||
-      (typeof input.checkpointId === "string" && input.checkpointId.length >= 16),
+      (typeof input.checkpointId === "string" &&
+        input.checkpointId.length >= 16),
     "RECOVERY_CHECKPOINT_REQUIRED",
     "Exact recovery requires an immutable checkpoint identifier.",
     400,
@@ -117,7 +122,8 @@ export async function prepareRecoveryPlan(
     actor: input.actor,
     targetTime: input.targetTime,
     targetMode,
-    checkpointId: targetMode === "exact_checkpoint" ? input.checkpointId : undefined,
+    checkpointId:
+      targetMode === "exact_checkpoint" ? input.checkpointId : undefined,
     targetBookmark: input.targetBookmark,
     preRestoreBookmark: input.preRestoreBookmark,
     reason: input.reason.trim(),
@@ -125,15 +131,26 @@ export async function prepareRecoveryPlan(
     expiresAt: now + 10 * 60000,
   };
   const planDigest = await digest(immutable);
-  await db.batch([
+  const guard =
+    " AND NOT EXISTS(SELECT 1 FROM workspace_deletions WHERE workspace=?) AND NOT EXISTS(SELECT 1 FROM workspace_recovery_plans WHERE workspace=? AND state='armed') AND (? IS NULL OR EXISTS(SELECT 1 FROM workspace_controls WHERE workspace=? AND gate_nonce=? AND publishing_quarantined=1))";
+  const values = [
+    input.workspace,
+    input.workspace,
+    input.gateNonce ?? null,
+    input.workspace,
+    input.gateNonce ?? null,
+  ];
+  const acquired = await db.batch([
     db
       .prepare(
-        "UPDATE workspace_recovery_plans SET state='cancelled',updated_at=? WHERE workspace=? AND state='prepared'",
+        "UPDATE workspace_recovery_plans SET state='cancelled',updated_at=? WHERE workspace=? AND state='prepared'" +
+          guard,
       )
-      .bind(now, input.workspace),
+      .bind(now, input.workspace, ...values),
     db
       .prepare(
-        "INSERT INTO workspace_recovery_plans(id,workspace,actor,target_time,target_bookmark,pre_restore_bookmark,checkpoint_id,target_mode,reason,digest,state,created_at,expires_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?, 'prepared',?,?,?)",
+        "INSERT INTO workspace_recovery_plans(id,workspace,actor,target_time,target_bookmark,pre_restore_bookmark,checkpoint_id,target_mode,reason,digest,state,created_at,expires_at,updated_at) SELECT ?,?,?,?,?,?,?,?,?,?, 'prepared',?,?,? WHERE 1=1" +
+          guard,
       )
       .bind(
         id,
@@ -149,8 +166,15 @@ export async function prepareRecoveryPlan(
         now,
         immutable.expiresAt,
         now,
+        ...values,
       ),
   ]);
+  requireValue(
+    acquired[1].meta.changes === 1,
+    "RECOVERY_PLAN_CHANGED",
+    "Recovery no longer owns this exclusion.",
+    409,
+  );
   console.warn(
     JSON.stringify({
       event: "workspace_recovery_prepared",
@@ -158,7 +182,8 @@ export async function prepareRecoveryPlan(
       plan: id,
       targetTime: input.targetTime,
       targetMode,
-      checkpoint: targetMode === "exact_checkpoint" ? input.checkpointId : undefined,
+      checkpoint:
+        targetMode === "exact_checkpoint" ? input.checkpointId : undefined,
       at: now,
     }),
   );
@@ -170,7 +195,8 @@ export async function prepareRecoveryPlan(
       target_time: input.targetTime,
       target_bookmark: input.targetBookmark,
       pre_restore_bookmark: input.preRestoreBookmark,
-      checkpoint_id: targetMode === "exact_checkpoint" ? input.checkpointId : undefined,
+      checkpoint_id:
+        targetMode === "exact_checkpoint" ? input.checkpointId : undefined,
       target_mode: targetMode,
       reason: immutable.reason,
       digest: planDigest,
@@ -197,7 +223,9 @@ export async function requireRecoveryPlan(
   now = Date.now(),
 ) {
   const plan = await db
-    .prepare("SELECT * FROM workspace_recovery_plans WHERE id=? AND workspace=?")
+    .prepare(
+      "SELECT p.*,c.gate_nonce FROM workspace_recovery_plans p LEFT JOIN workspace_controls c ON c.workspace=p.workspace WHERE p.id=? AND p.workspace=? AND p.rowid=(SELECT rowid FROM workspace_recovery_plans WHERE workspace=p.workspace ORDER BY created_at DESC,rowid DESC LIMIT 1)",
+    )
     .bind(input.id, input.workspace)
     .first<RecoveryPlanRow>();
   requireValue(
@@ -233,13 +261,14 @@ export async function armRecoveryPlan(
   plan: RecoveryPlanRow,
   undoBookmark: string,
   now = Date.now(),
+  restoreNonce = crypto.randomUUID(),
 ) {
   requireBookmark(undoBookmark);
   const result = await db
     .prepare(
-      "UPDATE workspace_recovery_plans SET state='armed',undo_bookmark=?,updated_at=? WHERE id=? AND workspace=? AND digest=? AND state='prepared'",
+      "UPDATE workspace_recovery_plans SET state='armed',restore_nonce=?,undo_bookmark=?,updated_at=? WHERE id=? AND workspace=? AND digest=? AND state='prepared'",
     )
-    .bind(undoBookmark, now, plan.id, plan.workspace, plan.digest)
+    .bind(restoreNonce, undoBookmark, now, plan.id, plan.workspace, plan.digest)
     .run();
   requireValue(
     result.meta.changes === 1,
@@ -262,13 +291,14 @@ export async function rearmRecoveryPlanForUndo(
   plan: RecoveryPlanRow,
   redoBookmark: string,
   now = Date.now(),
+  restoreNonce = crypto.randomUUID(),
 ) {
   requireBookmark(redoBookmark);
   const result = await db
     .prepare(
-      "UPDATE workspace_recovery_plans SET state='armed',undo_bookmark=?,updated_at=? WHERE id=? AND workspace=? AND digest=? AND state='reconciled'",
+      "UPDATE workspace_recovery_plans SET state='armed',restore_nonce=?,undo_bookmark=?,updated_at=? WHERE id=? AND workspace=? AND digest=? AND state='reconciled'",
     )
-    .bind(redoBookmark, now, plan.id, plan.workspace, plan.digest)
+    .bind(restoreNonce, redoBookmark, now, plan.id, plan.workspace, plan.digest)
     .run();
   requireValue(
     result.meta.changes === 1,
@@ -293,9 +323,9 @@ export async function reconcileRecoveryPlan(
 ) {
   const result = await db
     .prepare(
-      "UPDATE workspace_recovery_plans SET state='reconciled',updated_at=? WHERE id=? AND workspace=? AND digest=? AND state='armed'",
+      "UPDATE workspace_recovery_plans SET state='reconciled',updated_at=? WHERE id=? AND workspace=? AND digest=? AND state='armed' AND restore_nonce=?",
     )
-    .bind(now, plan.id, plan.workspace, plan.digest)
+    .bind(now, plan.id, plan.workspace, plan.digest, plan.restore_nonce ?? null)
     .run();
   requireValue(
     result.meta.changes === 1,
@@ -362,4 +392,42 @@ export async function assertRecoveryCanResume(
     409,
   );
   return counts;
+}
+
+// Release only after the Durable Object has acknowledged local readiness.
+// Both the generation and the latest plan must still match at mutation time.
+export async function releaseRecoveryGate(
+  db: D1Database,
+  workspace: string,
+  nonce: string | undefined,
+  reason: string,
+  plan?: { id: string; digest: string; state: "cancelled" | "reconciled" },
+) {
+  const result = await db
+    .prepare(
+      `UPDATE workspace_controls SET publishing_quarantined=0,quarantined_at=NULL,gate_nonce=NULL,reason=?,updated_at=?
+  WHERE workspace=? AND gate_nonce=? AND publishing_quarantined=1
+  AND NOT EXISTS(SELECT 1 FROM workspace_deletions WHERE workspace=?3)
+  AND NOT EXISTS(SELECT 1 FROM workspace_recovery_plans WHERE workspace=?3 AND state IN ('prepared','armed'))
+  AND NOT EXISTS(SELECT 1 FROM external_effects WHERE workspace=?3 AND status='intent')
+  AND NOT EXISTS(SELECT 1 FROM external_containers WHERE workspace=?3 AND status='intent')
+  AND (?5 IS NULL OR EXISTS(SELECT 1 FROM workspace_recovery_plans WHERE workspace=?3 AND id=?5 AND digest=?6 AND state=?7
+    AND rowid=(SELECT rowid FROM workspace_recovery_plans WHERE workspace=?3 ORDER BY created_at DESC,rowid DESC LIMIT 1)))`,
+    )
+    .bind(
+      reason,
+      Date.now(),
+      workspace,
+      nonce ?? null,
+      plan?.id ?? null,
+      plan?.digest ?? null,
+      plan?.state ?? null,
+    )
+    .run();
+  requireValue(
+    result.meta.changes === 1,
+    "RECOVERY_PLAN_CHANGED",
+    "Recovery authority changed before acknowledgement. Keep publication paused.",
+    409,
+  );
 }

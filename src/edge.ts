@@ -10,6 +10,7 @@ import {
   assertWorkspaceNotDeleted,
   beginWorkspaceDeletion,
   completeWorkspaceDeletion,
+  reviewErasure,
   workspaceDeletion,
 } from "./lifecycle.ts";
 import {
@@ -20,6 +21,7 @@ import { githubSourceRoute, isGitHubSourcePath } from "./github-source-routes.ts
 import { ownerAuthority, demandFreshOwner } from "./owner-proof.ts";
 import {
   armRecoveryPlan,
+  releaseRecoveryGate,
   assertRecoveryCanResume,
   prepareRecoveryPlan,
   recoveryStatus,
@@ -39,6 +41,7 @@ import type { Actor, Env } from "./types.ts";
 
 const deletionInput = z.strictObject({
   delete: z.literal(true),
+  eraseUncertainReview: z.string().regex(/^[a-f0-9]{64}$/).optional(),
   confirmation: z.string().min(1).max(200),
 });
 const exactRecoveryPrepareInput = z.strictObject({
@@ -328,10 +331,12 @@ export class Workspace extends BaseWorkspace {
               409,
             );
             const storage = this.checkpointStorage(true);
+            const restoreNonce=crypto.randomUUID();
+            new SQLiteStore(this.lifecycleCtx.storage).put("recovery:before:"+restoreNonce,true);
             const undoBookmark = await storage.onNextSessionRestoreBookmark!(
               plan.target_bookmark,
             );
-            await armRecoveryPlan(this.lifecycleEnv.IDENTITY, plan, undoBookmark);
+            await armRecoveryPlan(this.lifecycleEnv.IDENTITY, plan, undoBookmark,Date.now(),restoreNonce);
             this.lifecycleCtx.abort("Workspace exact checkpoint recovery armed", {
               retryAlarm: false,
             });
@@ -487,6 +492,7 @@ async function lifecycleRoute(request: Request, env: Env) {
   }
 
   await assertRecoveryCanResume(env.IDENTITY, auth.actor.workspace);
+  await reviewErasure(env.IDENTITY,auth.actor.workspace,parsed.data.eraseUncertainReview);
 
   const stub = env.WORKSPACES.get(
     env.WORKSPACES.idFromName(auth.actor.workspace),
@@ -507,7 +513,7 @@ async function lifecycleRoute(request: Request, env: Env) {
     "Workspace deletion is fenced but local state was not fully erased. Retry the same deletion request; no other workspace action is permitted.",
     503,
   );
-  await completeWorkspaceDeletion(env.IDENTITY, auth.actor.workspace);
+  await completeWorkspaceDeletion(env.IDENTITY, auth.actor.workspace,Date.now(),parsed.data.eraseUncertainReview);
   return json(
     {
       deleted: true,
@@ -600,7 +606,7 @@ async function exactRecoveryRoute(request: Request, env: Env) {
     auth.actor.workspace,
     parsed.data.checkpoint,
   );
-  await setWorkspaceQuarantine(
+  const gate=await setWorkspaceQuarantine(
     env.IDENTITY,
     auth.actor.workspace,
     true,
@@ -618,6 +624,7 @@ async function exactRecoveryRoute(request: Request, env: Env) {
     const plan = await prepareRecoveryPlan(env.IDENTITY, {
       workspace: auth.actor.workspace,
       actor: auth.actor.id,
+      gateNonce:gate.nonce,
       targetTime: checkpoint.captured_at,
       targetBookmark: checkpoint.bookmark,
       preRestoreBookmark: current.currentBookmark,
@@ -634,10 +641,10 @@ async function exactRecoveryRoute(request: Request, env: Env) {
       await assertRecoveryCanResume(env.IDENTITY, auth.actor.workspace);
       const status = await recoveryStatus(env.IDENTITY, auth.actor.workspace);
       if (!status.plan || !["prepared", "armed"].includes(status.plan.state))
-        await setWorkspaceQuarantine(
+        await releaseRecoveryGate(
           env.IDENTITY,
           auth.actor.workspace,
-          false,
+          gate.nonce,
           "Exact recovery preparation failed before restore was armed.",
         );
     } catch {

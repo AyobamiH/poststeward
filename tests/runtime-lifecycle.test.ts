@@ -58,6 +58,20 @@ async function count(db: D1Database, table: string, workspace: string) {
   return Number(row?.n || 0);
 }
 
+async function reviewedDelete(f:Awaited<ReturnType<typeof fixture>>){
+  const send=(eraseUncertainReview?:string)=>f.mf.dispatchFetch("https://publish.example/api/lifecycle/delete",{
+   method:"POST",headers:f.headers,body:JSON.stringify({delete:true,confirmation:`DELETE ${f.workspace}`,eraseUncertainReview})});
+  const initial=await send();
+  assert.equal(initial.status,409,await initial.clone().text());
+  const {error}=await initial.json() as any;
+  assert.equal(error.code,"ERASURE_REVIEW_REQUIRED");
+  assert.equal(error.details.unresolved,2);
+  assert.equal(await count(f.db,"external_effects",f.workspace),1);
+  assert.equal(await count(f.db,"external_containers",f.workspace),1);
+  assert.equal((await send("c".repeat(64))).status,409);
+  return send(error.details.review);
+}
+
 test("workspace erasure requires fresh owner confirmation, clears recoverable state and leaves only the tombstone", async () => {
   const f = await fixture();
   try {
@@ -91,17 +105,7 @@ test("workspace erasure requires fresh owner confirmation, clears recoverable st
     );
     assert.equal(crossOrigin.status, 403);
 
-    const response = await f.mf.dispatchFetch(
-      "https://publish.example/api/lifecycle/delete",
-      {
-        method: "POST",
-        headers: f.headers,
-        body: JSON.stringify({
-          delete: true,
-          confirmation: `DELETE ${f.workspace}`,
-        }),
-      },
-    );
+    const response = await reviewedDelete(f);
     assert.equal(response.status, 200, await response.clone().text());
     const result: any = await response.json();
     assert.equal(result.deleted, true);
@@ -175,17 +179,7 @@ test("fresh public admission after completed deletion creates a new workspace an
       "INSERT OR IGNORE INTO workspace_admissions(workspace,created_at,admission_mode) VALUES (?,?,'restricted')",
     ).bind(f.workspace, admittedAt).run();
 
-    const response = await f.mf.dispatchFetch(
-      "https://publish.example/api/lifecycle/delete",
-      {
-        method: "POST",
-        headers: f.headers,
-        body: JSON.stringify({
-          delete: true,
-          confirmation: `DELETE ${f.workspace}`,
-        }),
-      },
-    );
+    const response = await reviewedDelete(f);
     assert.equal(response.status, 200, await response.clone().text());
     const tombstone = await f.db
       .prepare("SELECT state FROM workspace_deletions WHERE workspace=?")
@@ -294,10 +288,7 @@ test("agent authority and active recovery cannot erase a workspace", async () =>
 test("unavailable Stripe clearance retains billing mapping and pending deletion", async () => {
   const f = await fixture(true);
   try {
-    const response = await f.mf.dispatchFetch("https://publish.example/api/lifecycle/delete", {
-      method: "POST", headers: f.headers,
-      body: JSON.stringify({ delete: true, confirmation: `DELETE ${f.workspace}` }),
-    });
+    const response = await reviewedDelete(f);
     assert.equal(response.status, 503);
     assert.equal(await count(f.db, "stripe_customers", f.workspace), 1);
     assert.equal(await count(f.db, "sessions", f.workspace), 1);

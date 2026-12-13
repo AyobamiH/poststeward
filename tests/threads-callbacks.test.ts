@@ -88,10 +88,7 @@ test("Threads uninstall and delete callbacks revoke and scrub the exact connecte
   const { mf, db } = await runtime(
     async (request) => {
       const url = new URL(request.url);
-      if (
-        url.hostname === "graph.threads.net" &&
-        url.pathname === "/v1.0/me"
-      ) {
+      if (url.hostname === "graph.threads.net" && url.pathname === "/v1.0/me") {
         identityReads++;
         assert.match(
           request.headers.get("authorization") || "",
@@ -180,13 +177,14 @@ test("Threads uninstall and delete callbacks revoke and scrub the exact connecte
     await connect("threads-access-token-private-002");
     assert.equal(identityReads, 2);
 
+    const signedDeletion = await signedRequest("threads-user-123");
     const deletion = await mf.dispatchFetch(
       `${origin}/connections/oauth/threads/delete`,
       {
         method: "POST",
         headers: { "Content-Type": "application/x-www-form-urlencoded" },
         body: new URLSearchParams({
-          signed_request: await signedRequest("threads-user-123"),
+          signed_request: signedDeletion,
         }).toString(),
       },
     );
@@ -211,6 +209,36 @@ test("Threads uninstall and delete callbacks revoke and scrub the exact connecte
     assert.match(rows[0].identity.id, /^deleted:[a-f0-9]{24}$/);
     assert.equal(rows[0].identity.username, "deleted");
 
+    await connect("threads-access-token-private-003");
+    const repeat = await mf.dispatchFetch(
+      origin + "/connections/oauth/threads/delete",
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/x-www-form-urlencoded" },
+        body: new URLSearchParams({
+          signed_request: signedDeletion,
+        }).toString(),
+      },
+    );
+    assert.deepEqual(await repeat.json(), deleted);
+    assert.equal(
+      (
+        await db
+          .prepare("SELECT count(*) AS n FROM provider_deletion_requests")
+          .first<any>()
+      )?.n,
+      1,
+    );
+    assert.equal(
+      (
+        await db
+          .prepare(
+            "SELECT count(*) AS n FROM provider_identity_bindings WHERE provider='threads'",
+          )
+          .first<any>()
+      )?.n,
+      1,
+    );
     const status = await mf.dispatchFetch(deleted.url);
     assert.equal(status.status, 200, await status.clone().text());
     const statusValue: any = await status.json();
@@ -268,6 +296,69 @@ test("Threads callback rejects a forged signed request without touching provider
           .first<any>()
       )?.n,
       0,
+    );
+  } finally {
+    await mf.dispose();
+  }
+});
+
+test("D1 recovery counts every indexed and legacy workspace once across failure and both old limits", async () => {
+  const { revokeThreadsIdentity } = await import("../src/threads-callbacks.ts");
+  const { mf, db } = await runtime(async () => {
+    throw Error("no outbound");
+  });
+  try {
+    await db
+      .prepare(
+        "WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<501) INSERT INTO workspace_registry SELECT printf('ws%03d',i) FROM n",
+      )
+      .run();
+    await db
+      .prepare(
+        "INSERT INTO provider_identity_bindings(provider,identity_id,workspace,alias,created_at,updated_at) SELECT 'threads','sample',workspace,'alias',1,1 FROM workspace_registry ORDER BY workspace LIMIT 101",
+      )
+      .run();
+    const calls = new Map<string, number>();
+    let interrupted = false;
+    const env = {
+      IDENTITY: db,
+      WORKSPACES: {
+        idFromName: (s: string) => s,
+        get: (workspace: string) => ({
+          fetch: async () => {
+            calls.set(workspace, (calls.get(workspace) || 0) + 1);
+            if (workspace === "ws002" && !interrupted) {
+              interrupted = true;
+              return Response.json({}, { status: 503 });
+            }
+            return Response.json({ matched: 1, aliases: ["alias"] });
+          },
+        }),
+      },
+    } as unknown as import("../src/types.ts").Env;
+    const invoke = () =>
+      revokeThreadsIdentity(env, "sample", "delete", "a".repeat(64));
+    await assert.rejects(invoke(), { code: "THREADS_CALLBACK_REVOKE_FAILED" });
+    for (let i = 0; i < 3; i++) {
+      await assert.rejects(invoke(), { code: "THREADS_CALLBACK_PENDING" });
+      assert.equal(
+        await db
+          .prepare("SELECT count(*) FROM provider_deletion_requests")
+          .first("count(*)"),
+        0,
+      );
+    }
+    const final = await invoke();
+    assert.equal(final.matched, 501);
+    assert.equal(calls.size, 501);
+    assert.equal(calls.get("ws001"), 1);
+    assert.equal(calls.get("ws002"), 2);
+    assert.deepEqual(await invoke(), final);
+    assert.equal(
+      await db
+        .prepare("SELECT matched_accounts FROM provider_deletion_requests")
+        .first("matched_accounts"),
+      501,
     );
   } finally {
     await mf.dispose();

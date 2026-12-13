@@ -1,4 +1,5 @@
 import { digest, Fault, json, requireValue, uid } from "./common.ts";
+import { recordAdvancedSloEvent } from "./slo-telemetry.ts";
 import { credentialRoots, seal, unseal } from "./crypto.ts";
 import {
   booleanCapabilities,
@@ -358,9 +359,24 @@ function requireScopes(actual: string[], required: string[]) {
     403,
   );
 }
+async function assertOAuthRecoveryAllowsExchange(env: Env, workspace: string) {
+  const row = await env.IDENTITY.prepare(
+    "SELECT CASE WHEN EXISTS (SELECT 1 FROM workspace_deletions WHERE workspace=?1) OR EXISTS (SELECT 1 FROM workspace_controls WHERE workspace=?1 AND publishing_quarantined=1) OR EXISTS (SELECT 1 FROM workspace_recovery_plans WHERE workspace=? AND state IN ('prepared','armed')) THEN 1 ELSE 0 END AS blocked",
+  )
+    .bind(workspace, workspace)
+    .first<{ blocked: number }>();
+  requireValue(
+    row?.blocked === 0,
+    "RECOVERY_QUARANTINED",
+    "Provider OAuth is unavailable until workspace recovery is reconciled.",
+    409,
+  );
+}
+
 async function exchangeCode(
   env: Env,
   provider: OAuthProvider,
+  workspace: string,
   code: string,
   verifier?: string,
   now = Date.now(),
@@ -388,6 +404,7 @@ async function exchangeCode(
       code_verifier: verifier,
       client_id: c.clientId,
     });
+    await assertOAuthRecoveryAllowsExchange(env, workspace);
     const data = await providerJson(
       "https://api.x.com/2/oauth2/token",
       {
@@ -421,6 +438,7 @@ async function exchangeCode(
       grant_type: "authorization_code",
       redirect_uri: c.callback,
     }).toString();
+    await assertOAuthRecoveryAllowsExchange(env, workspace);
     const short = await providerJson(exchange.href, { method: "POST" }, http);
     const shortToken = demandToken(short.access_token);
     const long = new URL("https://graph.threads.net/access_token");
@@ -429,6 +447,7 @@ async function exchangeCode(
       client_secret: c.clientSecret,
       access_token: shortToken,
     }).toString();
+    await assertOAuthRecoveryAllowsExchange(env, workspace);
     const data = await providerJson(long.href, {}, http);
     const scopeValue = data.scope || short.scope;
     const actualScopes = scopeValue
@@ -453,6 +472,7 @@ async function exchangeCode(
     client_id: c.clientId,
     client_secret: c.clientSecret,
   });
+  await assertOAuthRecoveryAllowsExchange(env, workspace);
   const data = await providerJson(
     "https://www.linkedin.com/oauth/v2/accessToken",
     {
@@ -676,7 +696,12 @@ export class ProviderOAuthConnections {
   }
   async connect(
     actor: Actor,
-    input: { alias: string; token: OAuthTokenSet; actorUrn?: string },
+    input: {
+      alias: string;
+      token: OAuthTokenSet;
+      actorUrn?: string;
+      attempt?: string;
+    },
   ) {
     requireValue(
       actor.workspace === this.workspace() &&
@@ -687,6 +712,23 @@ export class ProviderOAuthConnections {
       "A signed-in workspace owner must complete provider OAuth.",
       403,
     );
+    const attemptKey = "oauth-attempt:" + input.alias;
+    const checkAttempt = () => {
+      const pending = this.store.get<{ hash: string; expires: number }>(
+        attemptKey,
+      );
+      requireValue(
+        input.attempt === undefined
+          ? !pending
+          : !!pending &&
+              pending.hash === input.attempt &&
+              pending.expires > this.now(),
+        "OAUTH_ATTEMPT_SUPERSEDED",
+        "Start a new connection. This authorisation attempt has expired or was replaced.",
+        409,
+      );
+    };
+    checkAttempt();
     const actorUrn =
       input.token.provider === "linkedin"
         ? linkedinActor(input.actorUrn)
@@ -752,6 +794,14 @@ export class ProviderOAuthConnections {
     };
     requireValue(
       this.commitCurrent(input.alias, expected, () => {
+        requireValue(
+          input.token.expiresAt > this.now() + 30000,
+          "OAUTH_TOKEN_INVALID",
+          "Provider token expires too soon.",
+          409,
+        );
+        checkAttempt();
+        this.store.delete(attemptKey);
         this.store.put("account:" + input.alias, account);
         this.store.put("oauth:" + input.alias, meta);
       }),
@@ -848,16 +898,40 @@ export class ProviderOAuthConnections {
       meta.nextRefreshAt = now + 60000;
       this.store.put("oauth:" + meta.alias, meta);
       const expected = this.snapshot(meta.alias);
+      // Capture the attempt at effect-time, before invoking the provider.
+      // Failure, identity drift and crashes never receive a success event.
+      const refreshReceipt = `${meta.provider}:${meta.alias}:${now}`;
+      let telemetryWorkspace: string | undefined;
+      try {
+        telemetryWorkspace = this.workspace();
+      } catch {
+        // Telemetry cannot affect a provider refresh.
+      }
+      if (telemetryWorkspace)
+        await recordAdvancedSloEvent(
+          this.env,
+          telemetryWorkspace,
+          "oauth_refresh_attempt",
+          {
+            dedupeKey: refreshReceipt,
+            evidenceOrigin: "oauth_attempt",
+            evidenceOutcome: "attempted",
+          },
+          now,
+        );
       try {
         const current = await this.accountCredential(account);
+        const refreshSecret = await this.metaSecret(meta);
+        if (this.snapshot(meta.alias) !== expected) continue;
         const fresh = await refreshToken(
           this.env,
           meta,
           current,
-          await this.metaSecret(meta),
+          refreshSecret,
           now,
           this.http,
         );
+        if (this.snapshot(meta.alias) !== expected) continue;
         const identity = await this.api.identity(
           meta.provider,
           {
@@ -909,10 +983,22 @@ export class ProviderOAuthConnections {
         account.verifiedAt = now;
         account.capabilities = updatedCapabilities;
         if (capabilityChanged) account.version++;
-        this.commitCurrent(meta.alias, expected, () => {
+        const committed = this.commitCurrent(meta.alias, expected, () => {
           this.store.put("account:" + account.alias, account);
           this.store.put("oauth:" + meta.alias, updatedMeta);
         });
+        if (committed && telemetryWorkspace)
+          await recordAdvancedSloEvent(
+            this.env,
+            telemetryWorkspace,
+            "oauth_refresh_success",
+            {
+              dedupeKey: refreshReceipt,
+              evidenceOrigin: "oauth_success",
+              evidenceOutcome: "succeeded",
+            },
+            now,
+          );
       } catch (error) {
         if (this.snapshot(meta.alias) !== expected) continue;
         meta.status = "refresh_failed";
@@ -941,6 +1027,7 @@ export class ProviderOAuthConnections {
         const c = config(this.env, "x");
         const credential = await this.accountCredential(account);
         if (
+          this.snapshot(alias) === expected &&
           configured(c) &&
           credential.accessToken &&
           credential.accessToken !== "disconnected"
@@ -985,6 +1072,7 @@ export async function startProviderOAuth(
   env: Env,
   auth: BrowserAuth,
   provider: OAuthProvider,
+  reserve: (alias: string, hash: string, expires: number) => Promise<void>,
 ) {
   requireValue(
     auth.browser && !auth.actor.grant && auth.actor.scopes.includes("admin"),
@@ -1030,6 +1118,7 @@ export async function startProviderOAuth(
   const state = `${uid()}.${randomSecret(24)}`;
   const verifier = provider === "x" ? randomSecret(48) : undefined;
   const stateHash = await digest(state);
+  const expires = Date.now() + 600000;
   const inserted = await env.IDENTITY.prepare(
     "INSERT INTO provider_oauth_states(state_hash,session_hash,workspace,actor,provider,alias,verifier,actor_urn,return_path,expires_at,created_at) SELECT ?,?,?,?,?,?,?,?,?,?,? WHERE (SELECT count(*) FROM provider_oauth_states) < 10000",
   )
@@ -1043,7 +1132,7 @@ export async function startProviderOAuth(
       verifier || null,
       actorUrn || null,
       destination,
-      Date.now() + 600000,
+      expires,
       Date.now(),
     )
     .run();
@@ -1053,6 +1142,7 @@ export async function startProviderOAuth(
     "Provider sign-in is temporarily at capacity.",
     503,
   );
+  await reserve(input.alias, stateHash, expires);
   const url = new URL(c.authorizationEndpoint);
   const params: Record<string, string> = {
     response_type: "code",
@@ -1097,6 +1187,7 @@ export async function completeProviderOAuth(
   alias: string;
   returnPath: OAuthReturnPath;
   actorUrn?: string;
+  attempt?: string;
   token?: OAuthTokenSet;
   response?: Response;
 }> {
@@ -1121,10 +1212,19 @@ export async function completeProviderOAuth(
     "Owner session expired during provider connection.",
     401,
   );
+  const stateHash = await digest(state);
+  const sessionHash = await digest(session);
   const row = await env.IDENTITY.prepare(
-    "DELETE FROM provider_oauth_states WHERE state_hash=? AND expires_at>? RETURNING *",
+    "DELETE FROM provider_oauth_states WHERE state_hash=? AND expires_at>? AND provider=? AND workspace=? AND actor=? AND session_hash=? AND NOT EXISTS (SELECT 1 FROM workspace_deletions d WHERE d.workspace=provider_oauth_states.workspace) AND NOT EXISTS (SELECT 1 FROM workspace_controls c WHERE c.workspace=provider_oauth_states.workspace AND c.publishing_quarantined=1) AND NOT EXISTS (SELECT 1 FROM workspace_recovery_plans p WHERE p.workspace=provider_oauth_states.workspace AND p.state IN ('prepared','armed')) RETURNING *",
   )
-    .bind(await digest(state), Date.now())
+    .bind(
+      stateHash,
+      Date.now(),
+      provider,
+      auth.actor.workspace,
+      auth.actor.id,
+      sessionHash,
+    )
     .first<OAuthStateRow>();
   requireValue(
     row,
@@ -1162,9 +1262,11 @@ export async function completeProviderOAuth(
     alias: row.alias,
     returnPath: destination,
     ...(actorUrn ? { actorUrn } : {}),
+    attempt: stateHash,
     token: await exchangeCode(
       env,
       provider,
+      auth.actor.workspace,
       code,
       row.verifier,
       Date.now(),

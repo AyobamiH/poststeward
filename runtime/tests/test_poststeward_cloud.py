@@ -30,8 +30,10 @@ class CloudExecutorProofTests(unittest.TestCase):
 
     def test_expired_pairing_can_start_fresh_owner_review_without_reusing_token(self) -> None:
         from ocpf_post.poststeward_cloud import onboard
-        started={"pairingId":"new-pair","pollToken":"test-poll-token","verificationUrl":"https://poststeward.example/app", "userCode":"TEST-CODE","expiresAt":9999999999999}
-        with patch("ocpf_post.poststeward_cloud.installation_identity",return_value={"runtime_token":"expired-token","installation_id":"installation","label":"test","platform":"test"}), patch("ocpf_post.poststeward_cloud.bindings",side_effect=CloudError("RUNTIME_PAIRING_EXPIRED","expired",3)), patch("ocpf_post.poststeward_cloud._request",return_value=(200,started)) as request:
+        started={"schemaVersion":1,"pairingId":"new-pair","pollToken":"test-poll-token","verificationUrl":"https://poststeward.example/app", "userCode":"TEST-CODE","expiresAt":9999999999999}
+        from ocpf_post import poststeward_cloud as cloud
+        cloud._write({**cloud.installation_identity(), "runtime_token": "expired-token", "token_expires_at": 1})
+        with patch.object(cloud, "_request", return_value=(201, started)) as request:
             self.assertEqual(onboard(no_open=True,wait=False),started)
             self.assertNotIn("token",request.call_args.kwargs)
 
@@ -42,9 +44,10 @@ class CloudExecutorProofTests(unittest.TestCase):
         ), patch(
             "ocpf_post.poststeward_cloud.bindings",
             return_value={
-                "workspace": "workspace-1",
+                "schemaVersion": 1, "workspace": "workspace-1",
                 "installationId": "11111111-1111-4111-8111-111111111111",
                 "executor": {
+                    "workspace": "workspace-1", "executorStatus": "active",
                     "executorMode": "local",
                     "activeInstallationId": "11111111-1111-4111-8111-111111111111",
                     "authorityGeneration": 7,
@@ -52,7 +55,7 @@ class CloudExecutorProofTests(unittest.TestCase):
             },
         ), patch(
             "ocpf_post.poststeward_cloud.heartbeat",
-            return_value={"authorityGeneration": 7, "leaseExpiresAt": 9999999999999},
+            return_value={"workspace": "workspace-1", "executorStatus": "active", "executorMode": "local", "activeInstallationId":"11111111-1111-4111-8111-111111111111", "authorityGeneration": 7, "leaseExpiresAt": 9999999999999},
         ):
             value = activation_executor_proof()
         self.assertEqual(value["workspace"], "workspace-1")
@@ -68,8 +71,9 @@ class CloudExecutorProofTests(unittest.TestCase):
         ), patch(
             "ocpf_post.poststeward_cloud.bindings",
             return_value={
-                "workspace": "workspace-1",
+                "schemaVersion": 1, "workspace": "workspace-1",
                 "executor": {
+                    "workspace": "workspace-1", "executorStatus": "active",
                     "executorMode": "hosted",
                     "activeInstallationId": None,
                     "authorityGeneration": 8,
@@ -87,8 +91,9 @@ class CloudExecutorProofTests(unittest.TestCase):
         ), patch(
             "ocpf_post.poststeward_cloud.bindings",
             return_value={
-                "workspace": "workspace-1",
+                "schemaVersion": 1, "workspace": "workspace-1",
                 "executor": {
+                    "workspace": "workspace-1", "executorStatus": "active",
                     "executorMode": "local",
                     "activeInstallationId": "22222222-2222-4222-8222-222222222222",
                     "authorityGeneration": 9,

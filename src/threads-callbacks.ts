@@ -8,13 +8,6 @@ type ThreadsSignedRequest = {
   expires?: number;
 };
 
-type ProviderBinding = {
-  provider: Provider;
-  identity_id: string;
-  workspace: string;
-  alias: string;
-};
-
 function decodeBase64Url(value: string) {
   requireValue(
     /^[A-Za-z0-9_-]+$/.test(value) && value.length <= 8192,
@@ -22,10 +15,10 @@ function decodeBase64Url(value: string) {
     "Threads signed request is invalid.",
     400,
   );
-  const padded = value.replace(/-/g, "+").replace(/_/g, "/").padEnd(
-    Math.ceil(value.length / 4) * 4,
-    "=",
-  );
+  const padded = value
+    .replace(/-/g, "+")
+    .replace(/_/g, "/")
+    .padEnd(Math.ceil(value.length / 4) * 4, "=");
   try {
     const binary = atob(padded);
     return Uint8Array.from(binary, (char) => char.charCodeAt(0));
@@ -165,7 +158,7 @@ export async function registerProviderIdentity(
       .bind(binding.workspace, binding.alias),
     db
       .prepare(
-        "INSERT INTO provider_identity_bindings(provider,identity_id,workspace,alias,created_at,updated_at) VALUES (?,?,?,?,?,?)",
+        "INSERT INTO provider_identity_bindings(provider,identity_id,workspace,alias,created_at,updated_at) SELECT ?,?,?,?,?,? WHERE NOT EXISTS(SELECT 1 FROM workspace_deletions WHERE workspace=?3)",
       )
       .bind(
         binding.provider,
@@ -192,33 +185,12 @@ export async function removeProviderIdentity(
     .run();
 }
 
-async function indexedBindings(
-  db: D1Database,
-  provider: Provider,
-  identityId: string,
-) {
-  const result = await db
-    .prepare(
-      "SELECT provider,identity_id,workspace,alias FROM provider_identity_bindings WHERE provider=? AND identity_id=? ORDER BY workspace,alias LIMIT 100",
-    )
-    .bind(provider, identityId)
-    .all<ProviderBinding>();
-  return result.results || [];
-}
-
-async function candidateWorkspaces(db: D1Database) {
-  const result = await db
-    .prepare("SELECT workspace FROM workspace_registry ORDER BY workspace LIMIT 500")
-    .all<{ workspace: string }>();
-  return result.results || [];
-}
-
 async function revokeInWorkspace(
   env: Env,
   workspace: string,
   identityId: string,
   action: "uninstall" | "delete",
-  alias?: string,
+  requestId: string,
 ) {
   const response = await env.WORKSPACES.get(
     env.WORKSPACES.idFromName(workspace),
@@ -227,7 +199,7 @@ async function revokeInWorkspace(
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({
       workspace,
-      input: { provider: "threads", identityId, action, alias },
+      input: { provider: "threads", identityId, action, requestId },
     }),
   });
   if (!response.ok) {
@@ -244,52 +216,124 @@ async function revokeInWorkspace(
   };
 }
 
+type Progress = {
+  confirmation_code: string;
+  cursor: string;
+  pending_workspace: string | null;
+  matched: number;
+  requested_at: number;
+  completed_at: number | null;
+};
+
 export async function revokeThreadsIdentity(
   env: Env,
   identityId: string,
   action: "uninstall" | "delete",
+  requestId: string,
 ) {
-  const indexed = await indexedBindings(env.IDENTITY, "threads", identityId);
-  const matches = new Map<string, Set<string>>();
-  for (const binding of indexed) {
-    const aliases = matches.get(binding.workspace) || new Set<string>();
-    aliases.add(binding.alias);
-    matches.set(binding.workspace, aliases);
-  }
-
-  let matched = 0;
-  if (matches.size) {
-    for (const [workspace, aliases] of matches)
-      for (const alias of aliases) {
-        const result = await revokeInWorkspace(
-          env,
-          workspace,
-          identityId,
-          action,
-          alias,
-        );
-        matched += result.matched;
-        if (result.matched)
-          await removeProviderIdentity(env.IDENTITY, "threads", workspace, alias);
+  const db = env.IDENTITY;
+  const read = async () => {
+    const row = await db
+      .prepare("SELECT * FROM threads_callback_progress WHERE request_id=?")
+      .bind(requestId)
+      .first<Progress>();
+    requireValue(
+      row,
+      "THREADS_CALLBACK_LOST",
+      "Callback checkpoint unavailable.",
+      503,
+    );
+    return row;
+  };
+  await db
+    .prepare(
+      "INSERT OR IGNORE INTO threads_callback_progress(request_id,confirmation_code,requested_at) VALUES(?,?,?)",
+    )
+    .bind(requestId, crypto.randomUUID().replace(/-/g, ""), Date.now())
+    .run();
+  let state = await read();
+  // Include legacy workspaces even when only some aliases are indexed. Claim
+  // the next workspace before mutating its index so losing an ACK is harmless.
+  for (let count = 0; state.completed_at === null && count < 128; count++) {
+    if (!state.pending_workspace) {
+      const claim = await db
+        .prepare(
+          `UPDATE threads_callback_progress SET pending_workspace=(
+ SELECT workspace FROM (
+ SELECT workspace FROM provider_identity_bindings WHERE provider='threads' AND identity_id=? AND workspace>?
+ UNION SELECT workspace FROM workspace_registry WHERE workspace>?
+ ) AS candidates WHERE NOT EXISTS (SELECT 1 FROM workspace_deletions d WHERE d.workspace=candidates.workspace)
+ ORDER BY workspace LIMIT 1)
+ WHERE request_id=? AND cursor=? AND pending_workspace IS NULL AND completed_at IS NULL RETURNING *`,
+        )
+        .bind(identityId, state.cursor, state.cursor, requestId, state.cursor)
+        .first<Progress>();
+      if (!claim) {
+        state = await read();
+        continue;
       }
-  } else {
-    // Backwards-compatible bounded fallback for connections created before
-    // the provider identity index existed. The callback is authenticated by
-    // Meta's app-secret HMAC before this scan is allowed.
-    for (const { workspace } of await candidateWorkspaces(env.IDENTITY)) {
-      const result = await revokeInWorkspace(
-        env,
-        workspace,
-        identityId,
-        action,
-      );
-      matched += result.matched;
-      for (const alias of result.aliases)
-        await removeProviderIdentity(env.IDENTITY, "threads", workspace, alias);
+      state = claim;
+      if (!state.pending_workspace) {
+        const now = Date.now();
+        const statements = [
+          db
+            .prepare(
+              "UPDATE threads_callback_progress SET completed_at=? WHERE request_id=? AND cursor=? AND pending_workspace IS NULL AND completed_at IS NULL",
+            )
+            .bind(now, requestId, state.cursor),
+        ];
+        if (action === "delete") {
+          const identityHash = await digest({
+            provider: "threads",
+            identity: identityId,
+          });
+          statements.push(
+            db
+              .prepare(
+                `INSERT INTO provider_deletion_requests(confirmation_code,provider,identity_hash,state,matched_accounts,requested_at,completed_at)
+ SELECT confirmation_code,'threads',?,'completed',matched,requested_at,completed_at FROM threads_callback_progress
+ WHERE request_id=? AND changes()=1 AND completed_at IS NOT NULL`,
+              )
+              .bind(identityHash, requestId),
+          );
+        }
+        await db.batch(statements);
+        state = await read();
+        continue;
+      }
     }
+    const workspace = state.pending_workspace!;
+    const result = await revokeInWorkspace(
+      env,
+      workspace,
+      identityId,
+      action,
+      requestId,
+    );
+    requireValue(
+      Array.isArray(result.aliases) &&
+        result.aliases.every((a) => typeof a === "string") &&
+        new Set(result.aliases).size === result.aliases.length &&
+        result.matched === result.aliases.length,
+      "THREADS_CALLBACK_RECEIPT_INVALID",
+      "Workspace revocation is unconfirmed.",
+      503,
+    );
+    state =
+      (await db
+        .prepare(
+          "UPDATE threads_callback_progress SET matched=matched+?,cursor=?,pending_workspace=NULL WHERE request_id=? AND cursor=? AND pending_workspace=? AND completed_at IS NULL RETURNING *",
+        )
+        .bind(result.matched, workspace, requestId, state.cursor, workspace)
+        .first<Progress>()) ?? (await read());
   }
-
-  return { matched };
+  requireValue(
+    state.completed_at !== null,
+    "THREADS_CALLBACK_PENDING",
+    "Retry this signed event to continue revocation.",
+    503,
+  );
+  return state;
 }
 
 export async function threadsUninstallCallback(request: Request, env: Env) {
@@ -298,7 +342,12 @@ export async function threadsUninstallCallback(request: Request, env: Env) {
     signed,
     env.THREADS_OAUTH_CLIENT_SECRET || "",
   );
-  const result = await revokeThreadsIdentity(env, payload.user_id, "uninstall");
+  const result = await revokeThreadsIdentity(
+    env,
+    payload.user_id,
+    "uninstall",
+    await digest(["uninstall", signed.split(".")[1]]),
+  );
   return json({ received: true, revoked: result.matched });
 }
 
@@ -308,24 +357,12 @@ export async function threadsDeleteCallback(request: Request, env: Env) {
     signed,
     env.THREADS_OAUTH_CLIENT_SECRET || "",
   );
-  const requestedAt = Date.now();
-  const result = await revokeThreadsIdentity(env, payload.user_id, "delete");
-  const confirmationCode = crypto.randomUUID().replace(/-/g, "");
-  const identityHash = await digest({
-    provider: "threads",
-    identity: payload.user_id,
-  });
-  await env.IDENTITY.prepare(
-    "INSERT INTO provider_deletion_requests(confirmation_code,provider,identity_hash,state,matched_accounts,requested_at,completed_at) VALUES (?,'threads',?,'completed',?,?,?)",
-  )
-    .bind(
-      confirmationCode,
-      identityHash,
-      result.matched,
-      requestedAt,
-      Date.now(),
-    )
-    .run();
+  const { confirmation_code: confirmationCode } = await revokeThreadsIdentity(
+    env,
+    payload.user_id,
+    "delete",
+    await digest(["delete", signed.split(".")[1]]),
+  );
   return json({
     url:
       env.PUBLIC_ORIGIN +

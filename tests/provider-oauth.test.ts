@@ -572,3 +572,43 @@ for (const insights of [false, true]) {
     },
   );
 }
+
+test("a delayed provider callback cannot replace a newer choice or revive a disconnected account", async () => {
+  const h = configuredHarness();
+  const oauth = new ProviderOAuthConnections(h.store, h.env, h.provider, h.now);
+  const reserve = (alias: string, hash: string) =>
+    h.store.put("oauth-attempt:" + alias, { hash, expires: h.now() + 600000 });
+  const connect = (alias: string, attempt: string) =>
+    oauth.connect(owner, {
+      alias,
+      attempt,
+      token: {
+        provider: "x",
+        accessToken: "access-token-private-001",
+        refreshToken: "refresh-token-private-001",
+        expiresAt: h.now() + 3600000,
+        scopes: xScopes,
+        obtainedAt: h.now(),
+      },
+    });
+  reserve("social", "old");
+  reserve("independent", "other");
+  reserve("social", "new");
+  await connect("social", "new");
+  await assert.rejects(connect("social", "old"), {
+    code: "OAUTH_ATTEMPT_SUPERSEDED",
+  });
+  assert.equal(h.store.get<Account>("account:social")!.version, 1);
+  reserve("social", "pending");
+  await h.engine.run(
+    "account_disconnect",
+    { alias: "social", idempotencyKey: "disable-social-20261212" },
+    owner,
+  );
+  await assert.rejects(connect("social", "pending"), {
+    code: "OAUTH_ATTEMPT_SUPERSEDED",
+  });
+  assert.equal(h.store.get<Account>("account:social")!.active, false);
+  await connect("independent", "other");
+  assert.equal(h.store.get<Account>("account:independent")!.active, true);
+});

@@ -1,19 +1,21 @@
-import { Fault, requireValue } from "./common.ts";
-import type { Credential, ProviderAPI, PublicationContext, Published } from "./providers.ts";
+import { Fault, requireValue, digest } from "./common.ts";
+import type {
+  Credential,
+  ProviderAPI,
+  PublicationContext,
+  Published,
+} from "./providers.ts";
 import type { Delivery, Identity, Provider } from "./types.ts";
 
 export type EffectStatus =
-  | "intent"
-  | "uncertain"
-  | "created"
-  | "verified"
-  | "unverified";
+  "intent" | "uncertain" | "created" | "verified" | "unverified";
 type ContainerEffectStatus = "intent" | "uncertain" | "created";
 
 interface EffectRow {
   workspace: string;
   fingerprint: string;
   delivery_id: string;
+  binding_digest?: string;
   provider: Provider;
   text_digest: string;
   status: EffectStatus;
@@ -28,11 +30,34 @@ interface ContainerEffectRow {
   workspace: string;
   fingerprint: string;
   delivery_id: string;
+  binding_digest?: string;
   status: ContainerEffectStatus;
   container_id?: string;
   reason?: string;
   created_at: number;
   updated_at: number;
+}
+
+export function deliveryBinding(d: Delivery) {
+  return digest({
+    delivery: d.id,
+    provider: d.provider,
+    account: d.account,
+    binding: d.binding,
+    identity: d.identity.id,
+    text: d.text,
+    textDigest: d.digest,
+    fingerprint: d.fingerprint,
+  });
+}
+
+function demandFrozenText(delivery: Delivery, context?: PublicationContext) {
+  requireValue(
+    !context || context.text === delivery.text,
+    "EXTERNAL_EFFECT_FENCE_MISMATCH",
+    "Provider content differs from the frozen publication.",
+    409,
+  );
 }
 
 function knownNoEffect(error: unknown) {
@@ -55,7 +80,11 @@ function event(name: string, fields: Record<string, unknown>) {
 export async function workspaceQuarantined(db: D1Database, workspace: string) {
   const row = await db
     .prepare(
-      "SELECT publishing_quarantined,reason,quarantined_at,updated_at FROM workspace_controls WHERE workspace=?",
+      `SELECT CASE WHEN c.publishing_quarantined=1 OR
+       EXISTS(SELECT 1 FROM workspace_recovery_plans WHERE workspace=?1 AND state IN ('prepared','armed')) OR
+       EXISTS(SELECT 1 FROM workspace_deletions WHERE workspace=?1)
+       THEN 1 ELSE 0 END AS publishing_quarantined,c.reason,c.quarantined_at,c.updated_at
+       FROM (SELECT ?1 AS workspace) w LEFT JOIN workspace_controls c ON c.workspace=w.workspace`,
     )
     .bind(workspace)
     .first<{
@@ -80,14 +109,17 @@ export async function setWorkspaceQuarantine(
   now = Date.now(),
 ) {
   requireValue(
-    typeof reason === "string" && reason.trim().length >= 3 && reason.length <= 240,
+    typeof reason === "string" &&
+      reason.trim().length >= 3 &&
+      reason.length <= 240,
     "RECOVERY_REASON_REQUIRED",
     "Supply a concise recovery reason.",
     400,
   );
+  const nonce = crypto.randomUUID();
   await db
     .prepare(
-      "INSERT INTO workspace_controls(workspace,publishing_quarantined,reason,quarantined_at,updated_at) VALUES (?,?,?,?,?) ON CONFLICT(workspace) DO UPDATE SET publishing_quarantined=excluded.publishing_quarantined,reason=excluded.reason,quarantined_at=excluded.quarantined_at,updated_at=excluded.updated_at",
+      "INSERT INTO workspace_controls(workspace,publishing_quarantined,reason,quarantined_at,updated_at,gate_nonce) VALUES (?,?,?,?,?,?) ON CONFLICT(workspace) DO UPDATE SET gate_nonce=excluded.gate_nonce,publishing_quarantined=excluded.publishing_quarantined,reason=excluded.reason,quarantined_at=excluded.quarantined_at,updated_at=excluded.updated_at",
     )
     .bind(
       workspace,
@@ -95,13 +127,19 @@ export async function setWorkspaceQuarantine(
       reason.trim(),
       quarantined ? now : null,
       now,
+      nonce,
     )
     .run();
-  event(quarantined ? "workspace_recovery_quarantined" : "workspace_recovery_resumed", {
-    workspace,
-    at: now,
-  });
-  return workspaceQuarantined(db, workspace);
+  event(
+    quarantined
+      ? "workspace_recovery_quarantined"
+      : "workspace_recovery_resumed",
+    {
+      workspace,
+      at: now,
+    },
+  );
+  return { ...(await workspaceQuarantined(db, workspace)), nonce };
 }
 
 export async function effectSummary(db: D1Database, workspace: string) {
@@ -131,7 +169,8 @@ export async function effectSummary(db: D1Database, workspace: string) {
     uncertain: 0,
     created: 0,
   };
-  for (const row of rows.results || []) counts[row.status] = Number(row.count || 0);
+  for (const row of rows.results || [])
+    counts[row.status] = Number(row.count || 0);
   for (const row of containers.results || [])
     containerCounts[row.status] = Number(row.count || 0);
   return {
@@ -200,18 +239,23 @@ export class EffectLedgerProviders implements ProviderAPI {
     credential: Credential,
     context?: PublicationContext,
   ): Promise<string> {
+    demandFrozenText(delivery, context);
     await this.assertNotQuarantined();
+    const binding = await deliveryBinding(delivery);
     const now = this.now();
     const inserted = await this.db
       .prepare(
-        "INSERT INTO external_containers(workspace,fingerprint,delivery_id,status,created_at,updated_at) SELECT ?,?,?,'intent',?,? WHERE COALESCE((SELECT publishing_quarantined FROM workspace_controls WHERE workspace=?),0)=0 ON CONFLICT(workspace,fingerprint) DO NOTHING",
+        "INSERT INTO external_containers(workspace,fingerprint,delivery_id,binding_digest,status,created_at,updated_at) SELECT ?,?,?,?,'intent',?,? WHERE COALESCE((SELECT publishing_quarantined FROM workspace_controls WHERE workspace=?),0)=0 AND NOT EXISTS (SELECT 1 FROM workspace_deletions WHERE workspace=?) AND NOT EXISTS (SELECT 1 FROM workspace_recovery_plans WHERE workspace=? AND state IN ('prepared','armed')) ON CONFLICT(workspace,fingerprint) DO NOTHING",
       )
       .bind(
         this.workspace,
         delivery.fingerprint,
         delivery.id,
+        binding,
         now,
         now,
+        this.workspace,
+        this.workspace,
         this.workspace,
       )
       .run();
@@ -225,7 +269,9 @@ export class EffectLedgerProviders implements ProviderAPI {
       );
       const prior = await this.existingContainer(delivery);
       requireValue(
-        prior,
+        prior &&
+          prior.binding_digest === binding &&
+          prior.delivery_id === delivery.id,
         "AMBIGUOUS_PROVIDER_WRITE",
         "Threads container fence exists but its evidence is unavailable. Do not recreate it.",
         502,
@@ -238,13 +284,30 @@ export class EffectLedgerProviders implements ProviderAPI {
       );
     }
     try {
-      const containerId = await this.inner.createContainer(delivery, credential, context);
-      await this.db
+      const containerId = await this.inner.createContainer(
+        delivery,
+        credential,
+        context,
+      );
+      const settled = await this.db
         .prepare(
-          "UPDATE external_containers SET status='created',container_id=?,reason=NULL,updated_at=? WHERE workspace=? AND fingerprint=?",
+          "UPDATE external_containers SET status='created',container_id=?,reason=NULL,updated_at=? WHERE workspace=? AND fingerprint=? AND delivery_id=? AND binding_digest=? AND container_id IS NULL AND status IN ('intent','uncertain')",
         )
-        .bind(containerId, this.now(), this.workspace, delivery.fingerprint)
+        .bind(
+          containerId,
+          this.now(),
+          this.workspace,
+          delivery.fingerprint,
+          delivery.id,
+          binding,
+        )
         .run();
+      requireValue(
+        settled.meta.changes === 1,
+        "AMBIGUOUS_PROVIDER_WRITE",
+        "The provider returned but its durable receipt could not be confirmed. Do not resend.",
+        502,
+      );
       return containerId;
     } catch (error) {
       if (knownNoEffect(error)) {
@@ -258,7 +321,7 @@ export class EffectLedgerProviders implements ProviderAPI {
         const reason = safeReason(error);
         await this.db
           .prepare(
-            "UPDATE external_containers SET status='uncertain',reason=?,updated_at=? WHERE workspace=? AND fingerprint=?",
+            "UPDATE external_containers SET status='uncertain',reason=?,updated_at=? WHERE workspace=? AND fingerprint=? AND status='intent'",
           )
           .bind(reason, this.now(), this.workspace, delivery.fingerprint)
           .run();
@@ -277,11 +340,27 @@ export class EffectLedgerProviders implements ProviderAPI {
     credential: Credential,
     context?: PublicationContext,
   ): Promise<Published> {
+    demandFrozenText(delivery, context);
     await this.assertNotQuarantined();
+    const binding = await deliveryBinding(delivery);
+    if (delivery.provider === "threads") {
+      const container = await this.existingContainer(delivery);
+      requireValue(
+        container &&
+          container.status === "created" &&
+          !!delivery.containerId &&
+          container.container_id === delivery.containerId &&
+          container.delivery_id === delivery.id &&
+          container.binding_digest === binding,
+        "EXTERNAL_CONTAINER_MISMATCH",
+        "Threads publication requires this delivery's exact completed container.",
+        409,
+      );
+    }
     const now = this.now();
     const inserted = await this.db
       .prepare(
-        "INSERT INTO external_effects(workspace,fingerprint,delivery_id,provider,text_digest,status,claim_id,created_at,updated_at) SELECT ?,?,?,?,?,'intent',?,?,? WHERE COALESCE((SELECT publishing_quarantined FROM workspace_controls WHERE workspace=?),0)=0 ON CONFLICT(workspace,fingerprint) DO NOTHING",
+        "INSERT INTO external_effects(workspace,fingerprint,delivery_id,provider,text_digest,binding_digest,status,claim_id,created_at,updated_at,published_at) SELECT ?,?,?,?,?,?,'intent',?,?,?,NULL WHERE COALESCE((SELECT publishing_quarantined FROM workspace_controls WHERE workspace=?),0)=0 AND NOT EXISTS (SELECT 1 FROM workspace_deletions WHERE workspace=?) AND NOT EXISTS (SELECT 1 FROM workspace_recovery_plans WHERE workspace=? AND state IN ('prepared','armed')) ON CONFLICT(workspace,fingerprint) DO NOTHING",
       )
       .bind(
         this.workspace,
@@ -289,9 +368,12 @@ export class EffectLedgerProviders implements ProviderAPI {
         delivery.id,
         delivery.provider,
         delivery.digest,
+        binding,
         delivery.claimId || null,
         now,
         now,
+        this.workspace,
+        this.workspace,
         this.workspace,
       )
       .run();
@@ -306,6 +388,8 @@ export class EffectLedgerProviders implements ProviderAPI {
       const prior = await this.existing(delivery);
       requireValue(
         prior &&
+          prior.delivery_id === delivery.id &&
+          prior.binding_digest === binding &&
           prior.provider === delivery.provider &&
           prior.text_digest === delivery.digest,
         "EXTERNAL_EFFECT_FENCE_MISMATCH",
@@ -325,18 +409,30 @@ export class EffectLedgerProviders implements ProviderAPI {
     }
     try {
       const published = await this.inner.publish(delivery, credential, context);
-      await this.db
+      // This timestamp is persisted only after a provider-accepted write,
+      // never at the earlier intent fence or after a later verification.
+      const publishedAt = this.now();
+      const settled = await this.db
         .prepare(
-          "UPDATE external_effects SET status='created',post_id=?,url=?,reason=NULL,updated_at=? WHERE workspace=? AND fingerprint=?",
+          "UPDATE external_effects SET status='created',post_id=?,url=?,reason=NULL,published_at=?,updated_at=? WHERE workspace=? AND fingerprint=? AND delivery_id=? AND binding_digest=? AND post_id IS NULL AND status IN ('intent','uncertain')",
         )
         .bind(
           published.id,
           published.url || null,
-          this.now(),
+          publishedAt,
+          publishedAt,
           this.workspace,
           delivery.fingerprint,
+          delivery.id,
+          binding,
         )
         .run();
+      requireValue(
+        settled.meta.changes === 1,
+        "AMBIGUOUS_PROVIDER_WRITE",
+        "The provider returned but its durable receipt could not be confirmed. Do not resend.",
+        502,
+      );
       return published;
     } catch (error) {
       if (knownNoEffect(error)) {
@@ -350,7 +446,7 @@ export class EffectLedgerProviders implements ProviderAPI {
         const reason = safeReason(error);
         await this.db
           .prepare(
-            "UPDATE external_effects SET status='uncertain',reason=?,updated_at=? WHERE workspace=? AND fingerprint=?",
+            "UPDATE external_effects SET status='uncertain',reason=?,updated_at=? WHERE workspace=? AND fingerprint=? AND status='intent'",
           )
           .bind(reason, this.now(), this.workspace, delivery.fingerprint)
           .run();
@@ -366,23 +462,48 @@ export class EffectLedgerProviders implements ProviderAPI {
   }
 
   async verify(delivery: Delivery, credential: Credential) {
-    const result = await this.inner.verify(delivery, credential);
     const prior = await this.existing(delivery);
-    if (prior?.post_id && prior.post_id === delivery.postId) {
-      await this.db
-        .prepare(
-          "UPDATE external_effects SET status=?,url=COALESCE(?,url),reason=?,updated_at=? WHERE workspace=? AND fingerprint=?",
-        )
-        .bind(
-          result.verified ? "verified" : "unverified",
-          result.url || null,
-          result.verified ? null : "READBACK_NOT_MATCHED",
-          this.now(),
-          this.workspace,
-          delivery.fingerprint,
-        )
-        .run();
-    }
+    const binding = await deliveryBinding(delivery);
+    if (prior)
+      requireValue(
+        prior.post_id &&
+          prior.post_id === delivery.postId &&
+          prior.provider === delivery.provider &&
+          prior.delivery_id === delivery.id &&
+          prior.text_digest === delivery.digest &&
+          prior.binding_digest === binding,
+        "EXTERNAL_EFFECT_FENCE_MISMATCH",
+        "Readback does not match the immutable provider effect.",
+        409,
+      );
+    const result = await this.inner.verify(delivery, credential);
+    if (!prior) return result; // Independent read-only lookup has no linked ledger entry.
+    const at = this.now();
+    const changed = await this.db
+      .prepare(
+        "UPDATE external_effects SET status=?,url=COALESCE(?,url),reason=?,updated_at=?,first_verified_at=COALESCE(first_verified_at,?) WHERE workspace=? AND fingerprint=? AND delivery_id=? AND post_id=? AND provider=? AND text_digest=? AND binding_digest=?",
+      )
+      .bind(
+        result.verified ? "verified" : "unverified",
+        result.url || null,
+        result.verified ? null : "READBACK_NOT_MATCHED",
+        at,
+        result.verified ? at : null,
+        this.workspace,
+        delivery.fingerprint,
+        delivery.id,
+        delivery.postId!,
+        delivery.provider,
+        delivery.digest,
+        binding,
+      )
+      .run();
+    requireValue(
+      changed.meta.changes === 1,
+      "EXTERNAL_EFFECT_FENCE_MISMATCH",
+      "Effect changed during readback.",
+      409,
+    );
     return result;
   }
 }

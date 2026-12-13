@@ -737,3 +737,62 @@ test("provider OAuth return destination is state-bound, fixed and cannot become 
     await mf.dispose();
   }
 });
+
+test("Workers D1 preserves owner choice when an earlier OAuth exchange completes after reconnect or disconnect", {timeout:30000},async()=>{
+  const exchanges = new Map<string,{entered:()=>void, wait:Promise<void>}>();
+  const {mf,db}=await runtime(async request=>{
+    const path=new URL(request.url).pathname;
+    if (path==="/2/oauth2/token") {
+      const code=new URLSearchParams(await request.text()).get("code")!;
+      const suspension=exchanges.get(code);
+      if(suspension){suspension.entered();await suspension.wait;}
+      return RuntimeResponse.json({access_token:"fixture-private-"+code,refresh_token:"fixture-refresh-"+code,expires_in:3600,scope:"tweet.read tweet.write users.read offline.access"});
+    }
+    if(path==="/2/users/me") {
+      const id=request.headers.get("authorization")!.split("fixture-private-")[1];
+      return RuntimeResponse.json({data:{id,username:"user_"+id}});
+    }
+    if(path==="/2/oauth2/revoke") return RuntimeResponse.json({});
+    throw Error("unexpected provider call");
+  },{OIDC_ISSUER:"https://accounts.google.com",X_OAUTH_CLIENT_ID:"x-client",X_OAUTH_CLIENT_SECRET:"x-client-secret"},100);
+  const releases:Array<()=>void>=[];
+  try{
+    const owner=await seedOwner(db);
+    const post=(path:string,input:unknown)=>mf.dispatchFetch(origin+path,{method:"POST",headers:ownerHeaders(owner),body:JSON.stringify(input)});
+    const connect=async(code:string,alias="primary")=>{
+      const start=await post("/api/connections/oauth/x/start",{alias});
+      assert.equal(start.status,200,await start.clone().text());
+      const state=new URL((await start.json() as any).authorizationUrl).searchParams.get("state")!;
+      return mf.dispatchFetch(origin+"/connections/oauth/x/callback?code="+code+"&state="+encodeURIComponent(state),{redirect:"manual",headers:{Cookie:"__Host-session="+owner.session+"; __Host-provider-oauth="+state}});
+    };
+    for(const action of ["replace","disconnect"]){
+      const code="late"+action;
+      let resume!:()=>void;
+      let entered!:()=>void;
+      const wait=new Promise<void>(r=>{resume=r});
+      const started=new Promise<void>(r=>{entered=r});
+      releases.push(resume);
+      exchanges.set(code,{entered,wait});
+      const delayed=connect(code);
+      await Promise.race([started,delayed.then(async r=>{throw Error("exchange returned early "+r.status);})]);
+      if(action==="replace"){
+        const current=await connect("current");
+        assert.equal(current.status,302,await current.clone().text());
+        assert.equal((await connect("secondary","other")).status,302);
+      }else{
+        const off=await post("/api/operations/account_disconnect",{alias:"primary",idempotencyKey:"explicit-disable-primary"});
+        assert.equal(off.status,200,await off.clone().text());
+      }
+      resume();
+      const stale=await delayed;
+      assert.equal(stale.status,409,await stale.clone().text());
+      const rows=await (await post("/api/operations/accounts_list",{})).json() as any[];
+      const account=rows.find(a=>a.alias==="primary");
+      assert.equal(account.active,action==="replace");
+      assert.equal(account.identity.id,"current");
+      assert.equal(rows.find(a=>a.alias==="other").active,true);
+      const index=await db.prepare("SELECT identity_id FROM provider_identity_bindings WHERE workspace=? AND alias='primary'").bind(owner.workspace).first("identity_id");
+      assert.equal(index,action==="replace"?"current":null);
+    }
+  }finally{for(const release of releases)release();await mf.dispose();}
+});

@@ -6,6 +6,7 @@ import {
   observeAdvancedSlo,
   parseD1Rows,
   percentile95,
+  verifyCorrelations,
 } from "../scripts/advanced-slo-observe.mjs";
 import { evaluateSloObservation } from "../scripts/slo-evaluate.mjs";
 
@@ -378,6 +379,8 @@ test("webhook observations are scoped to the same completed workspace", async ()
     ...milestoneTypes.map(event_type => ({
       workspace: "eligible-workspace", event_type, count: 1
     })),
+    { workspace:"eligible-workspace",event_type:"schedule_observation",count:1 },
+    { workspace:"eligible-workspace",event_type:"provider_reconciliation",count:1 },
     { workspace: "other-workspace", event_type: "webhook_reconciliation", count: 100 }
   ];
   let webhookQueried = false;
@@ -385,6 +388,10 @@ test("webhook observations are scoped to the same completed workspace", async ()
     if (sql.includes("FROM advanced_canary_runs")) return [run];
     if (sql.includes("GROUP BY workspace,event_type")) return grouped;
     if (sql.includes("count(DISTINCT workspace)")) return [{ count: 2 }];
+    if (sql.includes("duration_ms,reference_hash")) return [
+      ...Array.from({length:20},(_,i)=>({workspace:"eligible-workspace",event_type:"advanced_operation",reference_hash:i.toString(16).padStart(64,"0"),observed_at:100})),
+      ...[...milestoneTypes,"schedule_observation","provider_reconciliation"].map(event_type=>({workspace:"eligible-workspace",event_type,reference_hash:"a".repeat(64),observed_at:100,duration_ms:0}))
+    ];
     if (sql.includes("FROM stripe_events")) {
       webhookQueried = true;
       assert.ok(sql.includes("workspace IN (?)"));
@@ -431,7 +438,9 @@ test("real SQLite provenance joins exclude another run and untrusted receipts", 
     let sequence = 0;
     const event = (workspace, type, ownerRun, origin, outcome, duration=null, reference=null) => {
       sequence += 1;
-      insert.run(workspace, type, now - 2000, duration, release, 100,
+      const latency = type==="schedule_observation" ? 100 :
+        ["provider_reconciliation","verified_readback"].includes(type) ? 200 : 0;
+      insert.run(workspace, type, now - 2000 + latency, duration, release, 100,
         ownerRun, origin, outcome,
         reference === null ? sequence.toString(16).padStart(64, "0") : reference);
     };
@@ -454,7 +463,7 @@ test("real SQLite provenance joins exclude another run and untrusted receipts", 
     ];
     for (const [type, origin, outcome] of milestones)
       event("real-workspace", type, runId, origin, outcome,
-        ["schedule_observation", "provider_reconciliation"].includes(type) ? 100 : null);
+        ["schedule_observation", "provider_reconciliation"].includes(type) ? 100 : null, "c".repeat(64));
     db.prepare("INSERT INTO stripe_events VALUES (?,?,?)").run("real-workspace", now - 500, now - 400);
     db.prepare("INSERT INTO stripe_events VALUES (?,?,?)").run("another-workspace", now - 500, now - 300);
     const env = {
@@ -485,4 +494,13 @@ test("real SQLite provenance joins exclude another run and untrusted receipts", 
   } finally {
     db.close();
   }
+});
+
+test("same aggregate totals cannot hide unrelated or out-of-order OAuth receipts",()=>{
+  const attempt={workspace:"ws",reference_hash:"a".repeat(64),observed_at:2,event_type:"oauth_refresh_attempt"};
+  const success={...attempt,observed_at:3,event_type:"oauth_refresh_success"};
+  const counts={oauth_refresh_attempt:1,oauth_refresh_success:1};
+  verifyCorrelations([attempt,success],counts);
+  for (const change of [{reference_hash:"b".repeat(64)},{workspace:"other"},{observed_at:1}])
+    assert.throws(()=>verifyCorrelations([attempt,{...success,...change}],counts),/Unmatched/);
 });

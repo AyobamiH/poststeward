@@ -181,7 +181,7 @@ def require_inactive() -> None:
         raise ValueError('Publishing authority marker is not a plain file; deactivate/review first')
     marker = automation_authority.read(root)
     if marker.get('status') == 'active':
-        raise ValueError('Deactivate with the reviewed cloud-first workflow before lifecycle changes')
+        raise ValueError('Deactivate with the reviewed local deactivation workflow before lifecycle changes')
     from ocpf_post.host_platform import service_controller
     try:
         services = service_controller().inspect()

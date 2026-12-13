@@ -460,7 +460,7 @@ class InstalledLifecycleTests(unittest.TestCase):
             marker.chmod(0o600)
             denied = invoke(command+['--json'], ambient)
             self.assertNotEqual(denied.returncode, 0, denied.stdout)
-            self.assertIn('Deactivate with the reviewed cloud-first workflow', denied.stdout+denied.stderr)
+            self.assertIn('Deactivate with the reviewed local deactivation workflow', denied.stdout+denied.stderr)
             self.assertEqual(journal.read_bytes(), original_journal)
             self.assertEqual(json.loads(marker.read_text()), authority)
             marker.unlink()

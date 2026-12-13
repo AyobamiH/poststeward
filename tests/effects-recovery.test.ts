@@ -432,3 +432,67 @@ test("quarantine and external-effect intent acquisition are atomic in D1", async
     await mf.dispose();
   }
 });
+
+test("D1 ties Threads creation to the frozen destination and retains the first verified time",async()=>{
+  const {mf,db}=await runtime();
+  try {
+    let writes=0;
+    const ledger=new EffectLedgerProviders(provider({publish:async()=>({id:"p"+(++writes)})}),db,"workspace-a");
+    const post={...delivery(),provider:"threads" as const};
+    post.containerId=await ledger.createContainer(post,credential);
+    for(const change of [{containerId:"foreign"},{binding:2},{account:"other"},{text:"substituted"}]){
+      await assert.rejects(ledger.publish({...post,...change},credential),{code:"EXTERNAL_CONTAINER_MISMATCH"});
+    }
+    assert.equal(writes,0);
+    post.postId=(await ledger.publish(post,credential)).id;
+    for(const change of [{text:"wrong"},{digest:"wrong"},{postId:"foreign"},{provider:"x" as const},{id:"wrong"},{binding:3}]){
+      await assert.rejects(ledger.verify({...post,...change},credential),{code:"EXTERNAL_EFFECT_FENCE_MISMATCH"});
+    }
+    assert.equal((await effectSummary(db,"workspace-a")).verified,0);
+    await ledger.verify(post,credential);
+    const first=async()=>db.prepare("SELECT first_verified_at FROM external_effects").first("first_verified_at");
+    const at=await first();
+    assert.equal(typeof at,"number");
+    await ledger.verify(post,credential);
+    assert.equal(await first(),at);
+    assert.equal(writes,1);
+  }finally{await mf.dispose();}
+});
+
+test("D1 cannot release a newer quarantine on a delayed cancellation or failed preparation",async()=>{
+  const {releaseRecoveryGate}=await import("../src/recovery.ts");
+  const {mf,db}=await runtime();
+  try{
+    const a=await setWorkspaceQuarantine(db,"ws",true,"first");
+    const b=await setWorkspaceQuarantine(db,"ws",true,"second");
+    await assert.rejects(releaseRecoveryGate(db,"ws",a.nonce,"stale"),{code:"RECOVERY_PLAN_CHANGED"});
+    assert.equal((await recoveryStatus(db,"ws")).control.quarantined,true);
+    await releaseRecoveryGate(db,"ws",b.nonce,"current");
+    assert.equal((await recoveryStatus(db,"ws")).control.quarantined,false);
+    await db.prepare("INSERT INTO workspace_deletions VALUES('ws','completed',1,1,1)").run();
+    let calls=0;
+    const ledger=new EffectLedgerProviders(provider({publish:async()=>({id:String(++calls)})}),db,"ws");
+    await assert.rejects(ledger.publish(delivery(),credential),{code:"RECOVERY_QUARANTINED"});
+    assert.equal(calls,0);
+  }finally{await mf.dispose();}
+});
+
+test("each frozen part has a distinct D1 fence and exact readback across a replay",async()=>{
+  const {effectPart}=await import("../src/engine.ts");
+  const {mf,db}=await runtime();
+  try{
+    let writes=0;
+    const ledger=new EffectLedgerProviders(provider({publish:async()=>({id:"p"+(++writes)})}),db,"workspace-a");
+    const d=delivery();
+    const publication={type:"thread" as const,text:"one two",digest:"digest",publicationDigest:"publication",
+      parts:["one","two"].map((text,index)=>({text,index,digest:"part-"+index}))};
+    for(let pass=0;pass<2;pass++) for(const index of [0,1]){
+      const part=await effectPart(d,publication,index);
+      part.postId=(await ledger.publish(part,credential,{text:part.text})).id;
+      assert.equal(part.postId,"p"+(index+1));
+      assert.equal((await ledger.verify(part,credential)).verified,true);
+    }
+    assert.equal(writes,2);
+    assert.equal((await effectSummary(db,"workspace-a")).verified,2);
+  }finally{await mf.dispose();}
+});
