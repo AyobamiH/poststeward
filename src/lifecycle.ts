@@ -169,6 +169,8 @@ export async function completeWorkspaceDeletion(
     ].map((table) =>
       db.prepare(`DELETE FROM ${table} WHERE workspace=?`).bind(workspace),
     ),
+    db.prepare("DELETE FROM provider_reservations WHERE allocation IN (SELECT allocation FROM provider_allocations WHERE workspace=?)").bind(workspace),
+    db.prepare("DELETE FROM provider_allocations WHERE workspace=?").bind(workspace),
     db.prepare("DELETE FROM stripe_events WHERE workspace=?").bind(workspace),
     db
       .prepare("DELETE FROM stripe_customers WHERE workspace=?")

@@ -1,3 +1,4 @@
+import { fundingGuard } from "./provider-funding.ts";
 import { requireCommandEffect } from "./runtime-bridge.ts";
 import { requireValue } from "./common.ts";
 import { credentialRoots, unseal } from "./crypto.ts";
@@ -174,7 +175,14 @@ export async function handleRuntimeRelay(
 
   const account = activeAccount(store, input);
   const secret = await credential(store, env, workspace, account);
-  const base = new SocialProviders(fetch, env.LINKEDIN_VERSION);
+  const base = new SocialProviders(
+    fetch,
+    env.LINKEDIN_VERSION,
+    fundingGuard(env.IDENTITY, workspace, {
+      kind: "runtime",
+      installation: auth.installationId,
+    }),
+  );
   const providers = new EffectLedgerProviders(base, env.IDENTITY, workspace);
 
   if (input.action === "account") {
@@ -201,6 +209,7 @@ export async function handleRuntimeRelay(
     };
   }
 
+  let commandActor: Actor | undefined;
   if (["container_create", "publish"].includes(input.action)) {
     requireValue(
       env.PUBLISHING_PAUSED !== "true" && store.get<boolean>("paused") !== true,
@@ -214,7 +223,7 @@ export async function handleRuntimeRelay(
       "Current executor generation is required for a provider write.",
     );
     if (input.bridgeCommandId)
-      await requireCommandEffect(
+      commandActor = await requireCommandEffect(
         env,
         auth,
         input.bridgeCommandId,
@@ -242,6 +251,7 @@ export async function handleRuntimeRelay(
   }
 
   const delivery = await deliveryFrom(workspace, auth, account, input);
+  if (commandActor) delivery.actor = commandActor;
 
   if (input.action === "container_create") {
     return {

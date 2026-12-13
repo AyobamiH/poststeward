@@ -1638,6 +1638,7 @@ export class Engine {
           d.provider,
           credential,
           providerActorForIdentity(d.provider, d.identity),
+          d.actor,
         );
       demandClaim();
       requireValue(

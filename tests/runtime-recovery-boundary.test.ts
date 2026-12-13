@@ -1,3 +1,4 @@
+import { fund } from "./funding-fixture.ts";
 import assert from "node:assert/strict";
 import test from "node:test";
 import { Response as RuntimeResponse } from "miniflare";
@@ -23,6 +24,7 @@ async function seedAgent(db: D1Database, token = "recovery-agent") {
       Date.now() + 3600000,
     )
     .run();
+  await fund(db, workspace, [["grant",await digest(token)]]);
   return { subject, workspace, token };
 }
 function call(

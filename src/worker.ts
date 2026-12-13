@@ -29,6 +29,7 @@ import { credentialRoots, unseal } from "./crypto.ts";
 import type { Credential } from "./providers.ts";
 import { readGitHubSource, readPreparationEvidence } from "./github-sources.ts";
 import { byName } from "./operations/catalog.ts";
+import { fundingGuard } from "./provider-funding.ts";
 import { SocialProviders } from "./providers.ts";
 import {
   completeProviderOAuth,
@@ -278,7 +279,7 @@ export class Workspace extends DurableObject<Env> {
     );
     return storage;
   }
-  private services(workspace: string) {
+  private services(workspace: string, actor?: Actor) {
     const known = this.store.get<string>("workspace");
     requireValue(
       !known || known === workspace,
@@ -288,7 +289,15 @@ export class Workspace extends DurableObject<Env> {
     );
     if (!known) this.store.put("workspace", workspace);
     const billing = new Billing(this.store, this.env, workspace);
-    const baseProviders = new SocialProviders(fetch, this.env.LINKEDIN_VERSION);
+    const baseProviders = new SocialProviders(
+      fetch,
+      this.env.LINKEDIN_VERSION,
+      fundingGuard(
+        this.env.IDENTITY,
+        workspace,
+        actor ? { kind: "interactive", actor } : { kind: "background" },
+      ),
+    );
     const providers = new EffectLedgerProviders(
       baseProviders,
       this.env.IDENTITY,
@@ -795,7 +804,10 @@ export class Workspace extends DurableObject<Env> {
         this.env.IDENTITY,
         data.workspace,
       );
-      const { engine, billing, pilot, oauth } = this.services(data.workspace);
+      const { engine, billing, pilot, oauth } = this.services(
+        data.workspace,
+        data.actor,
+      );
       let result: unknown;
       if (path.startsWith("/pilot/")) {
         const action = path.slice("/pilot/".length);

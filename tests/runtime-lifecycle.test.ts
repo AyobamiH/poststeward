@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { fund } from "./funding-fixture.ts";
 import { digest } from "../src/common.ts";
 import { resolveOwnerPrincipal } from "../src/auth.ts";
 import { runtime } from "./runtime-fixture.ts";
@@ -11,6 +12,7 @@ async function fixture(billingCustomer = false) {
     ALLOWED_OWNER_EMAILS: "owner@example.com",
   });
   const workspace = "00000000-0000-4000-8000-0000000000de";
+  await fund(db, workspace, [["owner"]]);
   const actor = "owner-subject-hash";
   const token = "owner-session-for-delete";
   const tokenHash = await digest(token);
@@ -116,6 +118,7 @@ test("workspace erasure requires fresh owner confirmation, clears recoverable st
       "principals",
       "sessions",
       "grants",
+      "provider_allocations",
       "stripe_customers",
       "stripe_events",
       "external_effects",

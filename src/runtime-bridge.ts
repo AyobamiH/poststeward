@@ -332,4 +332,5 @@ export async function requireCommandEffect(
     "Scheduled agent authority or destination no longer matches.",
     403,
   );
+  return commandActor(row);
 }

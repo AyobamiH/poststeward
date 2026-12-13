@@ -1,6 +1,10 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { SocialProviders, validateText } from "../src/providers.ts";
+// These transport unit tests use inert HTTP and an explicit fixture authorisation.
+function fixtureProvider(http: typeof fetch, version?: string) {
+  return new SocialProviders(http, version, async () => {});
+}
 import type { Delivery } from "../src/types.ts";
 const delivery = {
   provider: "x",
@@ -16,14 +20,14 @@ test("provider network errors and 5xx are ambiguous after the write boundary", a
     },
     async () => new Response("{}", { status: 503 }),
   ]) {
-    const p = new SocialProviders(http as typeof fetch);
+    const p = fixtureProvider(http as typeof fetch);
     await assert.rejects(p.publish(delivery, credential), {
       code: "AMBIGUOUS_PROVIDER_WRITE",
     });
   }
 });
 test("a successful response without a creation ID cannot be called failed or retried", async () => {
-  const p = new SocialProviders((async () =>
+  const p = fixtureProvider((async () =>
     Response.json({ data: {} })) as typeof fetch);
   await assert.rejects(p.publish(delivery, credential), {
     code: "AMBIGUOUS_PROVIDER_WRITE",
@@ -31,7 +35,7 @@ test("a successful response without a creation ID cannot be called failed or ret
 });
 test("X multipart context creates a reply without changing the frozen part text", async () => {
   let body: any;
-  const p = new SocialProviders((async (_url, init) => {
+  const p = fixtureProvider((async (_url, init) => {
     body = JSON.parse(String(init?.body));
     return Response.json({ data: { id: "101" } });
   }) as typeof fetch);
@@ -46,7 +50,7 @@ test("X multipart context creates a reply without changing the frozen part text"
 });
 test("Threads multipart context binds the next container to the prior post", async () => {
   let body: URLSearchParams | undefined;
-  const p = new SocialProviders((async (_url, init) => {
+  const p = fixtureProvider((async (_url, init) => {
     body = init?.body as URLSearchParams;
     return Response.json({ id: "container-2" });
   }) as typeof fetch);
@@ -67,7 +71,7 @@ test("Threads multipart context binds the next container to the prior post", asy
 test("LinkedIn organization identity verifies exact page author access without OpenID", async () => {
   const actor = "urn:li:organization:146607525";
   const seen: string[] = [];
-  const p = new SocialProviders((async (url, init) => {
+  const p = fixtureProvider((async (url, init) => {
     seen.push(String(url));
     const parsed = new URL(String(url));
     assert.equal(
@@ -92,7 +96,7 @@ test("LinkedIn organization identity verifies exact page author access without O
 
 test("LinkedIn organization identity keeps denied page access distinct from member identity", async () => {
   const actor = "urn:li:organization:146607525";
-  const p = new SocialProviders(
+  const p = fixtureProvider(
     (async () => new Response("{}", { status: 403 })) as typeof fetch,
   );
   await assert.rejects(p.identity("linkedin", credential, actor), {
@@ -102,7 +106,7 @@ test("LinkedIn organization identity keeps denied page access distinct from memb
 
 test("LinkedIn organization identity rejects contradictory page-author evidence", async () => {
   const actor = "urn:li:organization:146607525";
-  const p = new SocialProviders((async () =>
+  const p = fixtureProvider((async () =>
     Response.json({
       paging: { start: 0, count: 1, links: [] },
       elements: [{ author: "urn:li:organization:999" }],
@@ -113,7 +117,7 @@ test("LinkedIn organization identity rejects contradictory page-author evidence"
 });
 
 test("LinkedIn member identity still uses the separate OpenID userinfo path", async () => {
-  const p = new SocialProviders((async (url) => {
+  const p = fixtureProvider((async (url) => {
     assert.equal(String(url), "https://api.linkedin.com/v2/userinfo");
     return Response.json({ sub: "member-123", name: "Owner" });
   }) as typeof fetch);
@@ -127,7 +131,7 @@ test("LinkedIn preserves the creation URN and independently reads back exact aut
   let payload: any;
   let writes = 0;
   let reads = 0;
-  const p = new SocialProviders((async (url, init) => {
+  const p = fixtureProvider((async (url, init) => {
     if (init?.method === "POST") {
       writes++;
       payload = JSON.parse(init.body as string);
@@ -203,13 +207,13 @@ test("LinkedIn readback rejects wrong author, text, lifecycle or post ID", async
     },
   ];
   for (const sample of samples) {
-    const p = new SocialProviders((async () =>
+    const p = fixtureProvider((async () =>
       Response.json(sample)) as typeof fetch);
     assert.equal((await p.verify(base, credential)).verified, false);
   }
 });
 test("LinkedIn readback permission denial is not converted into a verified receipt", async () => {
-  const p = new SocialProviders(
+  const p = fixtureProvider(
     (async () => new Response("{}", { status: 403 })) as typeof fetch,
   );
   const d = {
@@ -221,7 +225,7 @@ test("LinkedIn readback permission denial is not converted into a verified recei
   await assert.rejects(p.verify(d, credential), { code: "PROVIDER_HTTP_403" });
 });
 test("Threads readiness 404 remains transient before any publish request", async () => {
-  const p = new SocialProviders(
+  const p = fixtureProvider(
     (async () => new Response("{}", { status: 404 })) as typeof fetch,
   );
   assert.equal(await p.containerStatus("container", credential), "NOT_VISIBLE");
@@ -235,7 +239,7 @@ test("X weighted length accepts URL handling and rejects oversized emoji payload
   });
 });
 test("metrics failure is unavailable rather than a zero snapshot", async () => {
-  const p = new SocialProviders(
+  const p = fixtureProvider(
     (async () => new Response("{}", { status: 403 })) as typeof fetch,
   );
   const metrics: any = await p.metrics(delivery, credential);
@@ -252,7 +256,7 @@ for (const scenario of [
 ] as const) {
   test(`${scenario.provider} ${scenario.id} verifies exact provider ID, author and text`, async () => {
     const target = { ...delivery, provider: scenario.provider, identity: { id: scenario.id, username: "test" }, postId: scenario.postId } as Delivery;
-    const p = new SocialProviders((async () => Response.json(scenario.response)) as typeof fetch);
+    const p = fixtureProvider((async () => Response.json(scenario.response)) as typeof fetch);
     assert.equal((await p.verify(target, credential)).verified, true);
     const altered = { ...target, text: "Different text" };
     assert.equal((await p.verify(altered, credential)).verified, false);
@@ -261,12 +265,12 @@ for (const scenario of [
   });
   test(`${scenario.provider} ${scenario.id} denied readback does not imply failed publication`, async () => {
     const target = { ...delivery, provider: scenario.provider, identity: { id: scenario.id, username: "test" }, postId: scenario.postId } as Delivery;
-    const p = new SocialProviders((async () => new Response("{}", { status: 403 })) as typeof fetch);
+    const p = fixtureProvider((async () => new Response("{}", { status: 403 })) as typeof fetch);
     await assert.rejects(p.verify(target, credential), { code: "PROVIDER_HTTP_403" });
   });
   test(`${scenario.provider} ${scenario.id} uncertain POST response cannot be retried as known failure`, async () => {
     const target = { ...delivery, provider: scenario.provider, identity: { id: scenario.id, username: "test" }, postId: undefined } as Delivery;
-    const p = new SocialProviders((async () => new Response("{}", { status: 503 })) as typeof fetch);
+    const p = fixtureProvider((async () => new Response("{}", { status: 503 })) as typeof fetch);
     await assert.rejects(p.publish(target, credential), { code: "AMBIGUOUS_PROVIDER_WRITE" });
   });
 }

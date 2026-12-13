@@ -1,3 +1,4 @@
+import { fund } from "./funding-fixture.ts";
 import assert from "node:assert/strict";
 import test from "node:test";
 import { digest } from "../src/common.ts";
@@ -118,6 +119,7 @@ test("real Workers/D1 X OAuth binds state to the owner session, verifies PKCE an
     100,
   );
   try {
+    await fund(db, "owner-workspace", [["owner"]]);
     const owner = await seedOwner(db);
     const start = await mf.dispatchFetch(
       `${origin}/api/connections/oauth/x/start`,
@@ -758,6 +760,7 @@ test("Workers D1 preserves owner choice when an earlier OAuth exchange completes
   const releases:Array<()=>void>=[];
   try{
     const owner=await seedOwner(db);
+    await fund(db, owner.workspace, [["owner"]]);
     const post=(path:string,input:unknown)=>mf.dispatchFetch(origin+path,{method:"POST",headers:ownerHeaders(owner),body:JSON.stringify(input)});
     const connect=async(code:string,alias="primary")=>{
       const start=await post("/api/connections/oauth/x/start",{alias});

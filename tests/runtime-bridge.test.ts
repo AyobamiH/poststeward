@@ -369,7 +369,7 @@ test("future scheduled effects retain original grant and exact schedule identity
       )
       .bind(JSON.stringify({ scheduleId }), command.commandId)
       .run();
-    await requireCommandEffect(
+    const commandActor = await requireCommandEffect(
       env,
       auth,
       command.commandId,
@@ -377,6 +377,7 @@ test("future scheduled effects retain original grant and exact schedule identity
       "threads",
       2,
     );
+    assert.equal(commandActor.grant, await digest(grant));
     await assert.rejects(
       requireCommandEffect(
         env,

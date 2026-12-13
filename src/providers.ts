@@ -1,6 +1,7 @@
 import twitterText from "twitter-text";
 import { Fault, requireValue } from "./common.ts";
-import type { Delivery, Identity, Provider } from "./types.ts";
+import type { fundingGuard } from "./provider-funding.ts";
+import type { Actor, Delivery, Identity, Provider } from "./types.ts";
 export interface Credential {
   accessToken: string;
   expiresAt?: number;
@@ -19,6 +20,7 @@ export interface ProviderAPI {
     provider: Provider,
     credential: Credential,
     actorUrn?: string,
+    initiator?: Actor,
   ): Promise<Identity>;
   createContainer(
     delivery: Delivery,
@@ -142,13 +144,25 @@ export class SocialProviders implements ProviderAPI {
   constructor(
     private http: typeof fetch = fetch,
     private linkedinVersion = "202608",
+    private reserve?: ReturnType<typeof fundingGuard>,
   ) {}
   private async request(
     url: string,
     token: string,
     init: RequestInit = {},
     write = false,
+    initiator?: Actor,
   ): Promise<{ data: any; response: Response }> {
+    // Refusals here are known pre-dispatch failures, outside the ambiguous I/O catch.
+    if (new URL(url).hostname === "api.x.com") {
+      requireValue(
+        this.reserve,
+        "PROVIDER_FUNDING_REQUIRED",
+        "X funding is unconfigured.",
+        402,
+      );
+      await this.reserve(url, init.method || "GET", initiator);
+    }
     const signal = AbortSignal.timeout(15000);
     let response: Response;
     try {
@@ -207,6 +221,7 @@ export class SocialProviders implements ProviderAPI {
     provider: Provider,
     c: Credential,
     actorUrn?: string,
+    initiator?: Actor,
   ): Promise<Identity> {
     requireValue(
       !c.expiresAt || c.expiresAt > Date.now() + 30000,
@@ -224,6 +239,9 @@ export class SocialProviders implements ProviderAPI {
       const { data } = await this.request(
         "https://api.x.com/2/users/me",
         c.accessToken,
+        {},
+        false,
+        initiator,
       );
       requireValue(
         validId(data.data?.id) && validId(data.data?.username),
@@ -379,6 +397,7 @@ export class SocialProviders implements ProviderAPI {
           }),
         },
         true,
+        d.actor,
       );
       requireValue(
         validId(data.data?.id),
@@ -459,6 +478,9 @@ export class SocialProviders implements ProviderAPI {
       const { data } = await this.request(
         `https://api.x.com/2/tweets/${encodeURIComponent(d.postId)}?tweet.fields=author_id`,
         c.accessToken,
+        {},
+        false,
+        d.actor,
       );
       return {
         verified:
@@ -516,6 +538,9 @@ export class SocialProviders implements ProviderAPI {
         const { data } = await this.request(
           `https://api.x.com/2/tweets/${encodeURIComponent(d.postId)}?tweet.fields=public_metrics`,
           c.accessToken,
+          {},
+          false,
+          d.actor,
         );
         return data.data?.public_metrics
           ? {
