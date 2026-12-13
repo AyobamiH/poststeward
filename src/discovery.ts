@@ -9,6 +9,7 @@ export function help(
     | "RELEASE_SHA"
     | "WORKSPACE_REQUEST_LIMIT"
     | "STRIPE_SANDBOX_ENABLED"
+    | "STRIPE_SANDBOX_GBP"
     | "DEPLOY_ENV"
     | "ADVANCED_PRICE_AMOUNT_PENCE"
     | "STRIPE_PRICE_ID"

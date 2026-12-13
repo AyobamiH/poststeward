@@ -181,7 +181,7 @@ export async function renderSpending(root, api, action, navigate) {
           (amount / 100).toFixed(2) +
           " for US$" +
           (capacity / 1e6).toFixed(3) +
-          " of X usage. Ends after 30 days or at the end of this subscription period, whichever comes first. Stopping a permission does not request a refund.",
+          " of X usage. Any applicable tax is included. Stripe saves the billing address to your billing profile. Ends after 30 days or at the end of this subscription period, whichever comes first. Stopping a permission does not request a refund.",
       ),
       operation,
       executor,

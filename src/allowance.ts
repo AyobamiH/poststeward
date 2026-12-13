@@ -186,6 +186,10 @@ export async function checkoutAllowance(
   const session = await stripe.checkout.sessions.create(
     {
       mode: "payment",
+      automatic_tax: { enabled: true },
+      adaptive_pricing: { enabled: false },
+      billing_address_collection: "required",
+      customer_update: { address: "auto" },
       customer: o.customer,
       client_reference_id: "usage-" + o.id,
       metadata,
@@ -293,7 +297,9 @@ export async function reconcileAllowance(
   }
   const item = s.line_items?.data[0];
   requireValue(
-    s.amount_total === order.amount_cents &&
+    s.automatic_tax?.enabled === true &&
+      s.automatic_tax.status === "complete" &&
+      s.amount_total === order.amount_cents &&
       s.currency === "usd" &&
       s.line_items?.has_more === false &&
       s.line_items.data.length === 1 &&

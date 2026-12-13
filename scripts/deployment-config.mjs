@@ -188,6 +188,7 @@ export function buildConfiguration(base, env) {
     SIGNUP_MODE: env.SIGNUP_MODE === "public" ? "public" : "restricted",
     PUBLIC_WORKSPACE_LIMIT: String(env.PUBLIC_WORKSPACE_LIMIT || "100"),
     PUBLIC_SIGNUPS_PER_HOUR: String(env.PUBLIC_SIGNUPS_PER_HOUR || "10"),
+    STRIPE_SANDBOX_GBP: env.STRIPE_SANDBOX_GBP || "false",
     STRIPE_SANDBOX_ENABLED: env.STRIPE_SANDBOX_ENABLED || "false",
     STRIPE_PRICE_ID:
       env.STRIPE_SANDBOX_ENABLED === "true"
@@ -349,6 +350,18 @@ export function validateConfiguration(c) {
       "Advanced requires a bounded staging canary of at most ten percent or reviewed global production on a custom origin.",
     );
   const price = c.vars.ADVANCED_PRICE_AMOUNT_PENCE || "";
+  demand(["true","false"].includes(c.vars.STRIPE_SANDBOX_GBP || "false") &&
+    (c.vars.STRIPE_SANDBOX_GBP !== "true" ||
+      (environment === "staging" && c.vars.STRIPE_SANDBOX_ENABLED === "true" &&
+        c.vars.SIGNUP_MODE === "restricted" && c.vars.ADVANCED_ENABLED === "false")),
+    "GBP sandbox requires restricted test-only staging with automation off.");
+  if(c.vars.STRIPE_SANDBOX_GBP==="true" || c.vars.PROFESSIONAL_PRICE_ID || c.vars.PROFESSIONAL_PRICE_AMOUNT_PENCE) {
+    demand((environment==="production" || c.vars.STRIPE_SANDBOX_GBP==="true") &&
+      /^[1-9][0-9]{0,6}$/.test(price) && /^[1-9][0-9]{0,6}$/.test(c.vars.PROFESSIONAL_PRICE_AMOUNT_PENCE || "") &&
+      /^price_[A-Za-z0-9_]+$/.test(c.vars.PROFESSIONAL_PRICE_ID || "") && c.vars.PROFESSIONAL_PRICE_ID!==c.vars.STRIPE_PRICE_ID &&
+      /^price_[A-Za-z0-9_]+$/.test(c.vars.STRIPE_PRICE_ID || ""),
+      "Two distinct GBP Price identifiers and exact amounts are required.");
+  }
   if (environment === "production") demand(
     (!price && !c.vars.STRIPE_PRICE_ID) || (/^[1-9][0-9]{0,6}$/.test(price) && /^price_[A-Za-z0-9_]+$/.test(c.vars.STRIPE_PRICE_ID || "")),
     "GBP amount in pence and Stripe Price must be configured together; no default launch price.",
@@ -476,6 +489,21 @@ export function deploymentSecrets(env) {
   return values;
 }
 
+async function verifyProfessionalPrice(env, send, key, live) {
+  const id=env.PROFESSIONAL_PRICE_ID;
+  demand(/^price_[a-zA-Z0-9_]+$/.test(id||"") && id!==(live?env.STRIPE_PRICE_ID:env.STRIPE_SANDBOX_PRICE_ID) &&
+    /^[1-9][0-9]{0,6}$/.test(env.PROFESSIONAL_PRICE_AMOUNT_PENCE||""),
+    "Professional requires a separate GBP Price.");
+  const response=await send("https://api.stripe.com/v1/prices/"+encodeURIComponent(id),{
+    headers:{Authorization:"Bearer "+key},redirect:"error",signal:AbortSignal.timeout(15000)
+  });
+  const price=response.ok && await response.json();
+  demand(price && price.id===id && price.active===true && price.livemode===live &&
+    price.currency==="gbp" && price.unit_amount===Number(env.PROFESSIONAL_PRICE_AMOUNT_PENCE) &&
+    price.tax_behavior==="inclusive" && price.recurring?.interval==="month" && price.recurring.interval_count===1,
+    "Professional must match the configured mode and inclusive GBP monthly price.");
+}
+
 export async function verifyProductionPrice(env, send = fetch) {
   if (env.DEPLOY_ENV !== "production" || !env.STRIPE_PRICE_ID) return { enabled: false, reason: "GBP price not configured" };
   const secrets = deploymentSecrets(env);
@@ -488,6 +516,7 @@ export async function verifyProductionPrice(env, send = fetch) {
     price.currency === "gbp" && price.unit_amount === Number(env.ADVANCED_PRICE_AMOUNT_PENCE) &&
     price.tax_behavior === "inclusive" && price.recurring?.interval === "month" && price.recurring.interval_count === 1,
     "Live Stripe Price must match the exact configured GBP monthly tax-inclusive total.");
+  if(env.PROFESSIONAL_PRICE_ID) await verifyProfessionalPrice(env,send,secrets.STRIPE_SECRET_KEY,true);
   return { enabled: true, priceVerified: true, livemode: true, currency: "gbp", amount: price.unit_amount };
 }
 
@@ -516,11 +545,15 @@ export async function verifySandboxPrice(env, send = fetch) {
       price.id === env.STRIPE_SANDBOX_PRICE_ID &&
       price.livemode === false &&
       price.active === true &&
-      price.currency === "usd" &&
-      price.unit_amount === 500 &&
+      (env.STRIPE_SANDBOX_GBP==="true"
+        ? price.currency==="gbp" && price.tax_behavior==="inclusive" &&
+          /^[1-9][0-9]{0,6}$/.test(env.ADVANCED_PRICE_AMOUNT_PENCE||"") &&
+          price.unit_amount===Number(env.ADVANCED_PRICE_AMOUNT_PENCE)
+        : price.currency === "usd" && price.unit_amount === 500) &&
       price.recurring?.interval === "month" &&
       price.recurring.interval_count === 1,
-    "Stripe sandbox Price must be active, test-mode, USD 5 per month.",
+    env.STRIPE_SANDBOX_GBP==="true" ? "Expected active test-mode inclusive GBP monthly price." : "Stripe sandbox Price must be active, test-mode, USD 5 per month.",
   );
+  if(env.STRIPE_SANDBOX_GBP==="true")await verifyProfessionalPrice(env,send,secrets.STRIPE_SECRET_KEY,false);
   return { enabled: true, priceVerified: true, livemode: false };
 }

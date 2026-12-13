@@ -58,6 +58,8 @@ const intent = {
 };
 const invoice = {
   id: "in_period1",
+  total: 1200,
+  automatic_tax: { enabled: true, status: "complete" },
   customer: charge.customer,
   amount_paid: 1200,
   currency: "gbp",
@@ -70,6 +72,7 @@ const invoice = {
 };
 const sub = {
   id: "sub_test",
+  automatic_tax: { enabled: true },
   status: "active",
   latest_invoice: invoice,
   items: { data: [item] },
@@ -180,6 +183,9 @@ test("subscription reconciliation grants Professional only from paid evidence an
       sessions: {
         retrieve: async () => ({
           id: "cs_test",
+          currency: "gbp",
+          amount_total: 1200,
+          automatic_tax: { enabled: true, status: "complete" },
           mode: "subscription",
           status: "complete",
           payment_status: "paid",
@@ -207,6 +213,16 @@ test("subscription reconciliation grants Professional only from paid evidence an
     quote: "approved",
     status: "pending",
   });
+  client.subscriptions.retrieve = async () => ({
+    ...sub,
+    latest_invoice: {
+      ...invoice,
+      automatic_tax: { enabled: true, status: "failed" },
+    },
+  });
+  await assert.rejects(billing.reconcile(), { code: "TAX_UNVERIFIED" });
+  await assert.rejects(meter(env(db), w, "requests"), denied);
+  client.subscriptions.retrieve = async () => sub;
   await billing.reconcile();
   assert.equal(store.get<any>("entitlement").plan, "professional");
   await meter(env(db), w, "model");
@@ -244,6 +260,7 @@ test("a one-off paid usage order funds exactly one scoped allowance, never from 
     customer: charge.customer,
     currency: "usd",
     amount_total: 500,
+    automatic_tax: { enabled: true, status: "requires_location_inputs" },
     line_items: {
       data: [{ price: { id: "price_x" }, quantity: 1 }],
       has_more: false,
@@ -278,6 +295,8 @@ test("a one-off paid usage order funds exactly one scoped allowance, never from 
     checkout: {
       sessions: {
         create: async (_: any, opts: any) => {
+          assert.deepEqual(_.automatic_tax, { enabled: true });
+          assert.equal(_.billing_address_collection, "required");
           assert.equal(opts.idempotencyKey, "poststeward-usage-" + id);
           return {
             id: session.id,
@@ -306,6 +325,8 @@ test("a one-off paid usage order funds exactly one scoped allowance, never from 
   await assert.rejects(send(), { code: "PROVIDER_FUNDING_REQUIRED" });
   session.status = "complete";
   session.payment_status = "paid";
+  await assert.rejects(reconcile(), { code: "ALLOWANCE_PAYMENT_PENDING" });
+  session.automatic_tax.status = "complete";
   session.payment_intent.amount_received = 499;
   await assert.rejects(reconcile(), { code: "ALLOWANCE_PAYMENT_PENDING" });
   session.payment_intent.amount_received = 500;
@@ -436,4 +457,50 @@ test("preview, plan destination counts, reconnection, source cadence and pause",
   assert.throws(() => allow(240), { code: "AUTOMATION_LIMIT" });
   s.put("profile:first", { id: "first", enabled: false });
   allow(240);
+});
+
+test("commercial checkout pins both GBP totals, inclusive automatic tax and billing location for new and returning customers", async () => {
+  for (const plan of ["professional", "autonomous"]) {
+    const store = new MemoryStore(),
+      known = plan === "autonomous";
+    if (known) store.put("billing:customer", "cus_current");
+    const expected = known ? 2900 : 1200,
+      priceId = known ? "price_auto" : "price_pro";
+    const calls: any[] = [];
+    const stripe: any = {
+      prices: {
+        retrieve: async (id: string) => ({
+          ...item.price,
+          id,
+          active: true,
+          livemode: false,
+          unit_amount: expected,
+        }),
+      },
+      checkout: {
+        sessions: {
+          create: async (params: any) => {
+            calls.push(params);
+            return {
+              id: "cs_checkout",
+              livemode: false,
+              url: "https://checkout.stripe.com/c/pay/fixture",
+            };
+          },
+        },
+      },
+    };
+    const billing = new Billing(store, env({} as D1Database), w, stripe);
+    const quote = await billing.quote({ mode: "subscription", plan }, owner);
+    assert.equal(quote.amount, expected);
+    assert.equal(quote.automaticTax, true);
+    await billing.checkout({ quote: quote.id }, owner);
+    await billing.checkout({ quote: quote.id }, owner);
+    assert.equal(calls.length, 1);
+    assert.deepEqual(calls[0].automatic_tax, { enabled: true });
+    assert.equal(calls[0].billing_address_collection, "required");
+    assert.equal(calls[0].line_items[0].price, priceId);
+    assert.equal(calls[0].customer_update?.address, known ? "auto" : undefined);
+    assert.equal(calls[0].adaptive_pricing.enabled, false);
+  }
 });

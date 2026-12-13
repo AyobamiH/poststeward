@@ -65,9 +65,22 @@ Use the owner spending view to lower caps, including to zero. Caps persist acros
 
 Service reconciliation requires the exact monthly GBP amount, tax-inclusive Stripe price, workspace, subscription and paid charge. X usage requires a separate USD one-time price. Signed webhook processing and the existing reconciliation alarm refresh the payment evidence. Duplicate checkout starts for an unresolved permission are blocked for an hour. Revocation blocks new reservations. A payment reversal received before settlement blocks later funding. Evidence older than two hours fails closed. No retry may automatically return funds from an uncertain provider attempt.
 
+## Tax-inclusive checkout
+
+New commercial GBP quotes pin automatic tax and require a billing address. Checkout uses the same currency and total as the reviewed quote. A returning buyer updates the billing address held by Stripe. Failed or incomplete automatic tax evidence cannot issue new capacity. Check the original subscription, invoice and charge after a reversal. Keep existing legacy payment sessions separate. Enabling tax for new purchases does not change previously created Stripe objects.
+
+On 13 December 2026 two unpaid test checkouts used the existing staging product with inline, inclusive GBP pricing. Stripe returned £12 and £29 per month with automatic tax enabled. An independent sandbox calculation used a synthetic UK address and the same product. Before adding a test registration, Stripe returned `not_collecting`. With the temporary UK registration, it returned `standard_rated` at 20%.
+
+| Scenario | Total | VAT in the test | Net before fees |
+| --- | ---: | ---: | ---: |
+| Professional | £12.00 | £2.00 | £10.00 |
+| Autonomous | £29.00 | £4.83 | £24.17 |
+
+The temporary sandbox registration was expired and its status read back. No customer paid. These observations establish checkout configuration and a separate calculation. They do not establish customer-specific tax treatment, settlement, filing, live checkout, the final classification of a future product or a full hosted integration. Verify them again on the approved merchant, catalogue and deployed version. See [Stripe Tax testing](https://docs.stripe.com/tax/testing).
+
 ## Deployment and verification
 
-Production enforces the controls independently of the optional test flag. The generated deployment configuration enables them in staging. Keep sign-up restricted and paid rollout stopped. Set no live prices during validation. The existing USD 5 staging instrument does not prove a GBP subscription. Configure isolated GBP test products and the one-off instrument separately before end-to-end testing. The test catalogue must be compatible with the staging price and portal guards before enabling checkout.
+Production enforces the controls independently of the optional test flag. The generated deployment configuration enables them in staging. Keep sign-up restricted and paid rollout stopped. Set no live prices during validation. The existing USD 5 staging instrument does not prove a GBP subscription. For a separate GBP staging run, require restricted admission with automation off, STRIPE_SANDBOX_ENABLED and STRIPE_SANDBOX_GBP set to true, test credentials and two distinct test Price IDs. The existing sandbox Price variable then selects Autonomous. The preflight checks both configured amounts, mode, billing interval and inclusive pricing. The default sandbox still expects the USD 5 fixture. Never place test IDs in production.
 
 The manually dispatched workflow reads PROFESSIONAL_PRICE_ID and PROFESSIONAL_PRICE_AMOUNT_PENCE alongside the existing Advanced variables for Autonomous. X_ALLOWANCE_PRICE_ID, X_ALLOWANCE_CENTS and X_ALLOWANCE_MICROS specify a fixed offer. Leave all three unset pending provider and margin validation. Allocation capacity uses micro-USD. A gross payment ceiling alone cannot cover fees, tax, currency movement or refunds.
 

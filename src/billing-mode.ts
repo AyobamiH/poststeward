@@ -18,8 +18,8 @@ export function sandboxBillingEnabled(env: Env) {
 }
 
 /** Public GBP launch price has no default; historical staging sandbox remains USD 5. */
-export function billingPrice(env: Pick<Env, "STRIPE_SANDBOX_ENABLED" | "DEPLOY_ENV" | "ADVANCED_PRICE_AMOUNT_PENCE" | "STRIPE_PRICE_ID">) {
-  const sandbox = env.DEPLOY_ENV === "staging" && env.STRIPE_SANDBOX_ENABLED === "true";
+export function billingPrice(env: Pick<Env, "STRIPE_SANDBOX_ENABLED" | "STRIPE_SANDBOX_GBP" | "DEPLOY_ENV" | "ADVANCED_PRICE_AMOUNT_PENCE" | "STRIPE_PRICE_ID">) {
+  const sandbox = env.DEPLOY_ENV === "staging" && env.STRIPE_SANDBOX_ENABLED === "true" && env.STRIPE_SANDBOX_GBP !== "true";
   const raw = env.ADVANCED_PRICE_AMOUNT_PENCE || "";
   const amount = sandbox ? 500 : /^[1-9][0-9]{0,6}$/.test(raw) ? Number(raw) : null;
   return { amount, currency: sandbox ? "usd" : "gbp", interval: "month", configured: amount !== null && Boolean(env.STRIPE_PRICE_ID) };

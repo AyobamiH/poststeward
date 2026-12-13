@@ -22,6 +22,8 @@ export interface Quote {
   autoRenew: boolean;
   // Persisted with new quotes so interrupted Checkout retries keep identical parameters.
   integrationIdentifier?: string;
+  // Persist the tax contract so a checkout retry never silently changes its parameters.
+  automaticTax?: true;
 }
 type Attempt = {
   quote: string;
@@ -274,7 +276,7 @@ export class Billing implements BillingPort {
       portalAvailable: Boolean(this.stripe && stripeCredentialAllowed(this.env) && this.store.get("billing:customer")),
       entitlement: this.store.get<Entitlement>("entitlement") || null,
       attempt: this.store.get<Attempt>("billing:attempt") || null,
-      professionalAvailable: Boolean(enforced(this.env)&&!sandboxBillingEnabled(this.env)&&this.env.PROFESSIONAL_PRICE_ID&&this.env.PROFESSIONAL_PRICE_AMOUNT_PENCE),
+      professionalAvailable: Boolean(enforced(this.env)&&billingPrice(this.env).currency==="gbp"&&this.env.PROFESSIONAL_PRICE_ID&&this.env.PROFESSIONAL_PRICE_AMOUNT_PENCE),
       price: billingPrice(this.env),
       methods: {
         checkout: { available: this.available() && !this.recoveryRequired() },
@@ -327,6 +329,8 @@ export class Billing implements BillingPort {
       end: addMonth(now),
       expires: now + 600000,
       autoRenew: input.mode === "subscription",
+      ...(input.mode === "subscription" && enforced(this.env) && price.currency === "gbp"
+        ? { automaticTax: true as const } : {}),
       ...(input.mode === "subscription"
         ? {
             integrationIdentifier:
@@ -340,7 +344,9 @@ export class Billing implements BillingPort {
     this.store.put("quote:" + quote.id, quote);
     return {
       ...quote,
-      tax: `Total ${quote.currency.toUpperCase()} ${(quote.amount / 100).toFixed(2)}; no additional PostSteward checkout tax or fees.`,
+      tax: quote.automaticTax
+        ? "Stripe calculates applicable tax within this total using your billing address. It saves this address for renewals."
+        : `Total ${quote.currency.toUpperCase()} ${(quote.amount / 100).toFixed(2)}; no additional PostSteward checkout tax or fees.`,
       paymentPath: input.mode === "pass" ? "/payments/" + quote.id : null,
     };
   }
@@ -411,6 +417,10 @@ export class Billing implements BillingPort {
         session: existing.session,
         status: existing.status,
       };
+    requireValue(
+      !enforced(this.env) || q.currency !== "gbp" || q.automaticTax,
+      "QUOTE_EXPIRED", "Request a new tax-inclusive quote.", 409,
+    );
     // All callers, including interrupted retries, use the same Stripe key and parameters.
     const price = await stripe.prices.retrieve(q.priceId || this.env.STRIPE_PRICE_ID!);
     requireValue(
@@ -446,7 +456,12 @@ export class Billing implements BillingPort {
           success_url: this.env.PUBLIC_ORIGIN + "/app?checkout=returned",
           cancel_url: this.env.PUBLIC_ORIGIN + "/app?checkout=cancelled",
           allow_promotion_codes: false,
-          automatic_tax: { enabled: false },
+          automatic_tax: { enabled: q.automaticTax === true },
+          ...(q.automaticTax ? {
+            adaptive_pricing: { enabled: false },
+            billing_address_collection: "required" as const,
+            ...(knownCustomer ? { customer_update: { address: "auto" as const } } : {}),
+          } : {}),
         },
         { idempotencyKey: "checkout:" + this.workspace + ":" + q.id },
       );
@@ -621,8 +636,22 @@ export class Billing implements BillingPort {
       !invalid &&
       ["active", "past_due", "canceled"].includes(sub.status)
     ) {
+      // The original USD 5 portal fixture never mints paid service capacity.
+      if (enforced(this.env) && sandboxBillingEnabled(this.env) && expected.currency === "usd") {
+        a.status = "paid";
+        this.store.put("billing:attempt", a);
+        return;
+      }
       if(enforced(this.env)){
         requireValue(quoted && sub.metadata.quote===quoted.id && session.customer===sub.customer && invoice.livemode===session.livemode && sub.livemode===session.livemode && session.mode==="subscription" && session.status==="complete" && session.payment_status==="paid","SERVICE_PAYMENT_UNVERIFIED","Lineage of paid workspace could not be confirmed.",409);
+        requireValue(
+          quoted.automaticTax && session.automatic_tax?.enabled === true &&
+          session.automatic_tax.status === "complete" &&
+          session.amount_total === quoted.amount && session.currency === quoted.currency &&
+          sub.automatic_tax?.enabled === true && invoice.automatic_tax?.enabled === true &&
+          invoice.automatic_tax.status === "complete" && invoice.total === quoted.amount,
+          "TAX_UNVERIFIED", "Subscription tax or the inclusive total needs reconciliation.", 409,
+        );
         await recordPeriod(this.env.IDENTITY,this.workspace,quoted.plan??"autonomous",sub,sub.customer,item,paymentIntents,quoted.amount);
       }
       const until = Number(item.current_period_end) * 1000;
