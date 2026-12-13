@@ -15,6 +15,7 @@
     },
     "inspection": "autonomy_list",
     "retry": "Reuse the same idempotencyKey and exact inputs. Inspect status after disconnection; never create a fresh key to bypass an uncertain result.",
+    "tierMeaning": "Legacy operation category only. Check billing_status and workspace permissions for access.",
     "inputSchema": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "type": "object",
@@ -55,6 +56,7 @@
     "example": {},
     "inspection": "autonomy_list",
     "retry": "Safe to repeat.",
+    "tierMeaning": "Legacy operation category only. Check billing_status and workspace permissions for access.",
     "inputSchema": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "type": "object",
@@ -107,6 +109,7 @@
     },
     "inspection": "autonomy_list",
     "retry": "Reuse the same idempotencyKey and exact inputs. Inspect status after disconnection; never create a fresh key to bypass an uncertain result.",
+    "tierMeaning": "Legacy operation category only. Check billing_status and workspace permissions for access.",
     "inputSchema": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "type": "object",
@@ -270,6 +273,7 @@
     },
     "inspection": "autonomy_list",
     "retry": "Reuse the same idempotencyKey and exact inputs. Inspect status after disconnection; never create a fresh key to bypass an uncertain result.",
+    "tierMeaning": "Legacy operation category only. Check billing_status and workspace permissions for access.",
     "inputSchema": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "type": "object",
@@ -310,6 +314,7 @@
     "example": {},
     "inspection": "model_status",
     "retry": "Safe to repeat.",
+    "tierMeaning": "Legacy operation category only. Check billing_status and workspace permissions for access.",
     "inputSchema": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "type": "object",
@@ -342,6 +347,7 @@
     },
     "inspection": "model_status",
     "retry": "Reuse the same idempotencyKey and exact inputs. Inspect status after disconnection; never create a fresh key to bypass an uncertain result.",
+    "tierMeaning": "Legacy operation category only. Check billing_status and workspace permissions for access.",
     "inputSchema": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "type": "object",
@@ -572,6 +578,7 @@
     },
     "inspection": "model_status",
     "retry": "Reuse the same idempotencyKey and exact inputs. Inspect status after disconnection; never create a fresh key to bypass an uncertain result.",
+    "tierMeaning": "Legacy operation category only. Check billing_status and workspace permissions for access.",
     "inputSchema": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "type": "object",
@@ -605,6 +612,7 @@
     "example": {},
     "inspection": "preparations_list",
     "retry": "Safe to repeat.",
+    "tierMeaning": "Legacy operation category only. Check billing_status and workspace permissions for access.",
     "inputSchema": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "type": "object",
@@ -631,6 +639,7 @@
     },
     "inspection": "preparations_list",
     "retry": "Safe to repeat.",
+    "tierMeaning": "Legacy operation category only. Check billing_status and workspace permissions for access.",
     "inputSchema": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "type": "object",
@@ -670,6 +679,7 @@
     },
     "inspection": "preparations_list",
     "retry": "Reuse the same idempotencyKey and exact inputs. Inspect status after disconnection; never create a fresh key to bypass an uncertain result.",
+    "tierMeaning": "Legacy operation category only. Check billing_status and workspace permissions for access.",
     "inputSchema": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "type": "object",
@@ -728,6 +738,7 @@
     },
     "inspection": "workspace_status",
     "retry": "Reuse the same idempotencyKey and exact inputs. Inspect status after disconnection; never create a fresh key to bypass an uncertain result.",
+    "tierMeaning": "Legacy operation category only. Check billing_status and workspace permissions for access.",
     "inputSchema": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "type": "object",
@@ -807,6 +818,7 @@
     },
     "inspection": "preparations_list",
     "retry": "Reuse the same idempotencyKey and exact inputs. Inspect status after disconnection; never create a fresh key to bypass an uncertain result.",
+    "tierMeaning": "Legacy operation category only. Check billing_status and workspace permissions for access.",
     "inputSchema": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "type": "object",
@@ -951,6 +963,7 @@
     },
     "inspection": "preparations_list",
     "retry": "Reuse the same idempotencyKey and exact inputs. Inspect status after disconnection; never create a fresh key to bypass an uncertain result.",
+    "tierMeaning": "Legacy operation category only. Check billing_status and workspace permissions for access.",
     "inputSchema": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "type": "object",
@@ -1133,6 +1146,7 @@
     },
     "inspection": "preparations_list",
     "retry": "Reuse the same idempotencyKey and exact inputs. Inspect status after disconnection; never create a fresh key to bypass an uncertain result.",
+    "tierMeaning": "Legacy operation category only. Check billing_status and workspace permissions for access.",
     "inputSchema": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "type": "object",
@@ -1241,6 +1255,7 @@
     },
     "inspection": "preparations_list",
     "retry": "Reuse the same idempotencyKey and exact inputs. Inspect status after disconnection; never create a fresh key to bypass an uncertain result.",
+    "tierMeaning": "Legacy operation category only. Check billing_status and workspace permissions for access.",
     "inputSchema": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "type": "object",
@@ -1292,6 +1307,7 @@
     },
     "inspection": "preparations_list",
     "retry": "Reuse the same idempotencyKey and exact inputs. Inspect status after disconnection; never create a fresh key to bypass an uncertain result.",
+    "tierMeaning": "Legacy operation category only. Check billing_status and workspace permissions for access.",
     "inputSchema": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "type": "object",
@@ -1343,6 +1359,7 @@
     "example": {},
     "inspection": "workspace_status",
     "retry": "Safe to repeat.",
+    "tierMeaning": "Legacy operation category only. Check billing_status and workspace permissions for access.",
     "inputSchema": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "type": "object",
@@ -1367,6 +1384,7 @@
     "example": {},
     "inspection": "publishing_capabilities",
     "retry": "Safe to repeat.",
+    "tierMeaning": "Legacy operation category only. Check billing_status and workspace permissions for access.",
     "inputSchema": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "type": "object",
@@ -1391,6 +1409,7 @@
     "example": {},
     "inspection": "accounts_list",
     "retry": "Safe to repeat.",
+    "tierMeaning": "Legacy operation category only. Check billing_status and workspace permissions for access.",
     "inputSchema": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "type": "object",
@@ -1419,6 +1438,7 @@
     },
     "inspection": "accounts_list",
     "retry": "Reuse the same idempotencyKey and exact inputs. Inspect status after disconnection; never create a fresh key to bypass an uncertain result.",
+    "tierMeaning": "Legacy operation category only. Check billing_status and workspace permissions for access.",
     "inputSchema": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "type": "object",
@@ -1466,6 +1486,7 @@
     },
     "inspection": "projects_list",
     "retry": "Reuse the same idempotencyKey and exact inputs. Inspect status after disconnection; never create a fresh key to bypass an uncertain result.",
+    "tierMeaning": "Legacy operation category only. Check billing_status and workspace permissions for access.",
     "inputSchema": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "type": "object",
@@ -1524,6 +1545,7 @@
     "example": {},
     "inspection": "projects_list",
     "retry": "Safe to repeat.",
+    "tierMeaning": "Legacy operation category only. Check billing_status and workspace permissions for access.",
     "inputSchema": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "type": "object",
@@ -1554,6 +1576,7 @@
     },
     "inspection": "campaign_get",
     "retry": "Reuse the same idempotencyKey and exact inputs. Inspect status after disconnection; never create a fresh key to bypass an uncertain result.",
+    "tierMeaning": "Legacy operation category only. Check billing_status and workspace permissions for access.",
     "inputSchema": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "type": "object",
@@ -1611,6 +1634,7 @@
     },
     "inspection": "campaign_get",
     "retry": "Safe to repeat.",
+    "tierMeaning": "Legacy operation category only. Check billing_status and workspace permissions for access.",
     "inputSchema": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "type": "object",
@@ -1647,6 +1671,7 @@
     },
     "inspection": "campaign_get",
     "retry": "Safe to repeat.",
+    "tierMeaning": "Legacy operation category only. Check billing_status and workspace permissions for access.",
     "inputSchema": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "type": "object",
@@ -1685,6 +1710,7 @@
     },
     "inspection": "receipts_list",
     "retry": "Reuse the same idempotencyKey and exact inputs. Inspect status after disconnection; never create a fresh key to bypass an uncertain result.",
+    "tierMeaning": "Legacy operation category only. Check billing_status and workspace permissions for access.",
     "inputSchema": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "type": "object",
@@ -1731,6 +1757,7 @@
     },
     "inspection": "receipts_list",
     "retry": "Reuse the same idempotencyKey and exact inputs. Inspect status after disconnection; never create a fresh key to bypass an uncertain result.",
+    "tierMeaning": "Legacy operation category only. Check billing_status and workspace permissions for access.",
     "inputSchema": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "type": "object",
@@ -1785,6 +1812,7 @@
     },
     "inspection": "receipt_get",
     "retry": "Reuse the same idempotencyKey and exact inputs. Inspect status after disconnection; never create a fresh key to bypass an uncertain result.",
+    "tierMeaning": "Legacy operation category only. Check billing_status and workspace permissions for access.",
     "inputSchema": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "type": "object",
@@ -1829,6 +1857,7 @@
     },
     "inspection": "receipt_get",
     "retry": "Reuse the same idempotencyKey and exact inputs. Inspect status after disconnection; never create a fresh key to bypass an uncertain result.",
+    "tierMeaning": "Legacy operation category only. Check billing_status and workspace permissions for access.",
     "inputSchema": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "type": "object",
@@ -1873,6 +1902,7 @@
     },
     "inspection": "receipt_get",
     "retry": "Reuse the same idempotencyKey and exact inputs. Inspect status after disconnection; never create a fresh key to bypass an uncertain result.",
+    "tierMeaning": "Legacy operation category only. Check billing_status and workspace permissions for access.",
     "inputSchema": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "type": "object",
@@ -1920,6 +1950,7 @@
     },
     "inspection": "receipt_get",
     "retry": "Reuse the same idempotencyKey and exact inputs. Inspect status after disconnection; never create a fresh key to bypass an uncertain result.",
+    "tierMeaning": "Legacy operation category only. Check billing_status and workspace permissions for access.",
     "inputSchema": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "type": "object",
@@ -1979,6 +2010,7 @@
     },
     "inspection": "receipt_get",
     "retry": "Safe to repeat.",
+    "tierMeaning": "Legacy operation category only. Check billing_status and workspace permissions for access.",
     "inputSchema": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "type": "object",
@@ -2016,6 +2048,7 @@
     },
     "inspection": "receipt_get",
     "retry": "Reuse the same idempotencyKey and exact inputs. Inspect status after disconnection; never create a fresh key to bypass an uncertain result.",
+    "tierMeaning": "Legacy operation category only. Check billing_status and workspace permissions for access.",
     "inputSchema": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "type": "object",
@@ -2058,6 +2091,7 @@
     },
     "inspection": "receipts_list",
     "retry": "Safe to repeat.",
+    "tierMeaning": "Legacy operation category only. Check billing_status and workspace permissions for access.",
     "inputSchema": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "type": "object",
@@ -2095,6 +2129,7 @@
     "example": {},
     "inspection": "workspace_export",
     "retry": "Safe to repeat.",
+    "tierMeaning": "Legacy operation category only. Check billing_status and workspace permissions for access.",
     "inputSchema": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "type": "object",
@@ -2122,6 +2157,7 @@
     },
     "inspection": "receipt_get",
     "retry": "Reuse the same idempotencyKey and exact inputs. Inspect status after disconnection; never create a fresh key to bypass an uncertain result.",
+    "tierMeaning": "Legacy operation category only. Check billing_status and workspace permissions for access.",
     "inputSchema": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "type": "object",
@@ -2166,6 +2202,7 @@
     },
     "inspection": "workspace_status",
     "retry": "Reuse the same idempotencyKey and exact inputs. Inspect status after disconnection; never create a fresh key to bypass an uncertain result.",
+    "tierMeaning": "Legacy operation category only. Check billing_status and workspace permissions for access.",
     "inputSchema": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "type": "object",
@@ -2216,6 +2253,7 @@
     },
     "inspection": "automation_inspect",
     "retry": "Reuse the same idempotencyKey and exact inputs. Inspect status after disconnection; never create a fresh key to bypass an uncertain result.",
+    "tierMeaning": "Legacy operation category only. Check billing_status and workspace permissions for access.",
     "inputSchema": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "type": "object",
@@ -2314,6 +2352,7 @@
     "example": {},
     "inspection": "engagement_inspect",
     "retry": "Safe to repeat.",
+    "tierMeaning": "Legacy operation category only. Check billing_status and workspace permissions for access.",
     "inputSchema": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "type": "object",
@@ -2338,6 +2377,7 @@
     "example": {},
     "inspection": "automation_inspect",
     "retry": "Safe to repeat.",
+    "tierMeaning": "Legacy operation category only. Check billing_status and workspace permissions for access.",
     "inputSchema": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "type": "object",
@@ -2364,6 +2404,7 @@
     },
     "inspection": "automation_inspect",
     "retry": "Safe to repeat.",
+    "tierMeaning": "Legacy operation category only. Check billing_status and workspace permissions for access.",
     "inputSchema": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "type": "object",
@@ -2402,6 +2443,7 @@
     },
     "inspection": "automation_inspect",
     "retry": "Reuse the same idempotencyKey and exact inputs. Inspect status after disconnection; never create a fresh key to bypass an uncertain result.",
+    "tierMeaning": "Legacy operation category only. Check billing_status and workspace permissions for access.",
     "inputSchema": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "type": "object",
@@ -2446,6 +2488,7 @@
     },
     "inspection": "automation_inspect",
     "retry": "Reuse the same idempotencyKey and exact inputs. Inspect status after disconnection; never create a fresh key to bypass an uncertain result.",
+    "tierMeaning": "Legacy operation category only. Check billing_status and workspace permissions for access.",
     "inputSchema": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "type": "object",
@@ -2486,6 +2529,7 @@
     "example": {},
     "inspection": "billing_status",
     "retry": "Safe to repeat.",
+    "tierMeaning": "Legacy operation category only. Check billing_status and workspace permissions for access.",
     "inputSchema": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "type": "object",
@@ -2513,6 +2557,7 @@
     },
     "inspection": "billing_status",
     "retry": "Reuse the same idempotencyKey and exact inputs. Inspect status after disconnection; never create a fresh key to bypass an uncertain result.",
+    "tierMeaning": "Legacy operation category only. Check billing_status and workspace permissions for access.",
     "inputSchema": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "type": "object",
@@ -2564,6 +2609,7 @@
     },
     "inspection": "billing_status",
     "retry": "Reuse the same idempotencyKey and exact inputs. Inspect status after disconnection; never create a fresh key to bypass an uncertain result.",
+    "tierMeaning": "Legacy operation category only. Check billing_status and workspace permissions for access.",
     "inputSchema": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "type": "object",
@@ -2606,6 +2652,7 @@
     },
     "inspection": "billing_status",
     "retry": "Reuse the same idempotencyKey and exact inputs. Inspect status after disconnection; never create a fresh key to bypass an uncertain result.",
+    "tierMeaning": "Legacy operation category only. Check billing_status and workspace permissions for access.",
     "inputSchema": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "type": "object",
@@ -2642,6 +2689,7 @@
     },
     "inspection": "runtime_command_get",
     "retry": "Safe to repeat.",
+    "tierMeaning": "Legacy operation category only. Check billing_status and workspace permissions for access.",
     "inputSchema": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "type": "object",
@@ -2691,6 +2739,7 @@
     },
     "inspection": "runtime_command_get",
     "retry": "Reuse the same idempotencyKey and exact inputs. Inspect status after disconnection; never create a fresh key to bypass an uncertain result.",
+    "tierMeaning": "Legacy operation category only. Check billing_status and workspace permissions for access.",
     "inputSchema": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "type": "object",
@@ -2752,6 +2801,7 @@
     },
     "inspection": "runtime_command_get",
     "retry": "Reuse the same idempotencyKey and exact inputs. Inspect status after disconnection; never create a fresh key to bypass an uncertain result.",
+    "tierMeaning": "Legacy operation category only. Check billing_status and workspace permissions for access.",
     "inputSchema": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "type": "object",
@@ -2792,6 +2842,7 @@
     },
     "inspection": "runtime_command_get",
     "retry": "Safe to repeat.",
+    "tierMeaning": "Legacy operation category only. Check billing_status and workspace permissions for access.",
     "inputSchema": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "type": "object",

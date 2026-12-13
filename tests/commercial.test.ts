@@ -15,7 +15,12 @@ import {
   refreshAllowances,
 } from "../src/allowance.ts";
 import { fundingGuard } from "../src/provider-funding.ts";
+import { SocialProviders } from "../src/providers.ts";
+import { EffectLedgerProviders } from "../src/effects.ts";
 import { digest } from "../src/common.ts";
+import { stripeWebhook } from "../src/billing.ts";
+import { createHmac } from "node:crypto";
+import { closeStoppedOrder } from "../src/allowance.ts";
 import { Billing } from "../src/billing.ts";
 import { MemoryStore, environment } from "./helpers.ts";
 import type { Env } from "../src/types.ts";
@@ -260,6 +265,7 @@ test("a one-off paid usage order funds exactly one scoped allowance, never from 
     customer: charge.customer,
     currency: "usd",
     amount_total: 500,
+    total_details: { amount_tax: 60 },
     automatic_tax: { enabled: true, status: "requires_location_inputs" },
     line_items: {
       data: [{ price: { id: "price_x" }, quantity: 1 }],
@@ -274,6 +280,15 @@ test("a one-off paid usage order funds exactly one scoped allowance, never from 
       latest_charge: {
         ...charge,
         id: "ch_usage",
+        balance_transaction: {
+          id: "txn_usage",
+          source: "ch_usage",
+          status: "available",
+          currency: "usd",
+          amount: 500,
+          fee: 25,
+          net: 475,
+        },
         payment_intent: "pi_usage",
         amount_captured: 500,
         currency: "usd",
@@ -309,7 +324,31 @@ test("a one-off paid usage order funds exactly one scoped allowance, never from 
     },
   };
   const reserve = fundingGuard(db, w, { kind: "interactive", actor: owner }, e);
-  const send = () => reserve("https://api.x.com/2/tweets", "POST");
+  const attempts: string[] = [];
+  const base = new SocialProviders(
+    async (url) => {
+      attempts.push(String(url));
+      return Response.json({
+        data: { id: "429", author_id: "author", text: "approved" },
+      });
+    },
+    undefined,
+    reserve,
+  );
+  const ledger = new EffectLedgerProviders(base, db, w);
+  const delivery: any = {
+    id: "delivery1",
+    provider: "x",
+    identity: { id: "author" },
+    account: "my-account",
+    binding: 1,
+    fingerprint: "delivery1",
+    text: "approved",
+    digest: "post-digest",
+    actor: owner,
+  };
+  const cred = { accessToken: "fixture" };
+  const send = (d = delivery) => ledger.publish(d, cred);
   await assert.rejects(
     checkoutAllowance(e, w, { ...input, capacity: 9000000 }, client),
     { code: "ALLOWANCE_OFFER_CHANGED" },
@@ -330,8 +369,108 @@ test("a one-off paid usage order funds exactly one scoped allowance, never from 
   session.payment_intent.amount_received = 499;
   await assert.rejects(reconcile(), { code: "ALLOWANCE_PAYMENT_PENDING" });
   session.payment_intent.amount_received = 500;
+  session.payment_intent.latest_charge.balance_transaction.status = "pending";
+  await assert.rejects(reconcile(), { code: "ALLOWANCE_SETTLEMENT_PENDING" });
+  session.payment_intent.latest_charge.balance_transaction.status = "available";
+  session.total_details.amount_tax = 80;
+  await assert.rejects(reconcile(), { code: "ALLOWANCE_SETTLEMENT_PENDING" });
+  session.total_details.amount_tax = 60;
   await Promise.all([reconcile(), reconcile()]);
-  await send();
+  // Paid writes alone cannot start a post. No partial holds or API quota debits.
+  await assert.rejects(send(), { code: "PROVIDER_FUNDING_REQUIRED" });
+  assert.equal(attempts.length, 0);
+  assert.equal(
+    await db
+      .prepare("SELECT count(*) FROM provider_reservations")
+      .first("count(*)"),
+    0,
+  );
+  assert.equal(
+    await db.prepare("SELECT count(*) FROM service_usage").first("count(*)"),
+    0,
+  );
+  const vid = crypto.randomUUID();
+  const verifySession = structuredClone(session);
+  verifySession.id = "cs_v";
+  verifySession.metadata.usage_order = vid;
+  verifySession.client_reference_id = "usage-" + vid;
+  verifySession.payment_intent.metadata.usage_order = vid;
+  verifySession.payment_intent.id =
+    verifySession.payment_intent.latest_charge.payment_intent = "pi_v";
+  verifySession.payment_intent.latest_charge.id = "ch_v";
+  verifySession.payment_intent.latest_charge.balance_transaction.id =
+    "txn_verify";
+  verifySession.payment_intent.latest_charge.balance_transaction.source =
+    "ch_v";
+  const verifyClient: any = {
+    ...client,
+    checkout: {
+      sessions: {
+        create: async () => ({
+          url: "https://checkout.stripe.com/c/pay/v",
+          id: "cs_v",
+          livemode: false,
+        }),
+        retrieve: async () => verifySession,
+      },
+    },
+  };
+  await checkoutAllowance(
+    e,
+    w,
+    { ...input, id: vid, operation: "x.verify" },
+    verifyClient,
+  );
+  await reconcileAllowance(db, verifyClient, w, vid, false, "cs_v");
+  await spending(e, w, { action: "limit", meter: "provider", cap: 1 });
+  await assert.rejects(send(), { code: "PROVIDER_FUNDING_REQUIRED" });
+  await spending(e, w, { action: "limit", meter: "provider", cap: 2 });
+  const results = await Promise.allSettled(
+    Array.from({ length: 5 }, (_, i) =>
+      send({ ...delivery, fingerprint: "fp-" + i }),
+    ),
+  );
+  assert.equal(
+    results.filter((r) => r.status === "fulfilled").length,
+    1,
+    JSON.stringify(results),
+  );
+  assert.equal(attempts.length, 1);
+  const winner = {
+    ...delivery,
+    fingerprint: "fp-" + results.findIndex((r) => r.status === "fulfilled"),
+    postId: "429",
+  };
+  const reads = await Promise.allSettled([
+    ledger.verify(winner, cred),
+    ledger.verify(winner, cred),
+  ]);
+  assert.equal(
+    reads.filter((r) => r.status === "fulfilled" && r.value.verified).length,
+    1,
+  );
+  assert.equal(attempts.length, 2);
+  assert.equal(
+    await db
+      .prepare(
+        "SELECT sum(reserved_usd_micros) AS n FROM provider_reservations",
+      )
+      .first("n"),
+    205000,
+  );
+  assert.equal(
+    await db
+      .prepare("SELECT used FROM service_usage WHERE meter='provider'")
+      .first("used"),
+    2,
+  );
+  assert.equal(
+    await db
+      .prepare("SELECT used FROM service_usage WHERE meter='deliveries'")
+      .first("used"),
+    1,
+  );
+  await spending(e, w, { action: "limit", meter: "provider", cap: 10 });
   await assert.rejects(
     fundingGuard(
       db,
@@ -344,7 +483,7 @@ test("a one-off paid usage order funds exactly one scoped allowance, never from 
   await reconcile();
   assert.equal(
     await db.prepare("SELECT count(*) n FROM provider_allocations").first("n"),
-    1,
+    2,
   );
   assert.equal(
     await db
@@ -352,12 +491,18 @@ test("a one-off paid usage order funds exactly one scoped allowance, never from 
       .first("n"),
     200000,
   );
-  await db.prepare("UPDATE provider_orders SET checked=0").run();
+  await db
+    .prepare("UPDATE provider_orders SET checked=0 WHERE id=?")
+    .bind(id)
+    .run();
   await assert.rejects(send(), { code: "PROVIDER_FUNDING_REQUIRED" });
   session.payment_intent.latest_charge.amount_refunded = 1;
   await refreshAllowances(e, client, w);
   assert.ok(
-    await db.prepare("SELECT revoked FROM provider_orders").first("revoked"),
+    await db
+      .prepare("SELECT revoked FROM provider_orders WHERE id=?")
+      .bind(id)
+      .first("revoked"),
   );
   session.payment_intent.latest_charge.amount_refunded = 0;
   await revokeCharge(db, "ch_usage");
@@ -503,4 +648,152 @@ test("commercial checkout pins both GBP totals, inclusive automatic tax and bill
     assert.equal(calls[0].customer_update?.address, known ? "auto" : undefined);
     assert.equal(calls[0].adaptive_pricing.enabled, false);
   }
+});
+
+test("lost Checkout response, ambiguous inventory and owner stop reconcile without a second purchase", async (t) => {
+  const { db, mf } = await runtime();
+  t.after(() => mf.dispose());
+  await period(db);
+  const e = env(db),
+    id = crypto.randomUUID(),
+    other = crypto.randomUUID();
+  const request = {
+    id,
+    operation: "x.identity",
+    executor: "owner",
+    accept: true,
+    amount: 500,
+    capacity: 4000000,
+  };
+  const s: any = {
+    id: "cs_lost",
+    customer: charge.customer,
+    metadata: { workspace: w, usage_order: id },
+    mode: "payment",
+    livemode: false,
+    status: "open",
+    client_reference_id: "usage-" + id,
+    payment_status: "unpaid",
+  };
+  let created = 0,
+    expired = 0,
+    more = true;
+  const stripe: any = {
+    prices: {
+      retrieve: async () => ({
+        id: "price_x",
+        active: true,
+        livemode: false,
+        currency: "usd",
+        unit_amount: 500,
+        type: "one_time",
+        tax_behavior: "inclusive",
+      }),
+    },
+    checkout: {
+      sessions: {
+        create: async () => {
+          created++;
+          throw Error("Response lost");
+        },
+        list: async (params: any) => {
+          assert.equal(params.customer, charge.customer);
+          return { data: [s], has_more: more };
+        },
+        retrieve: async (session: string) => {
+          assert.equal(session, s.id);
+          return s;
+        },
+        expire: async (session: string) => {
+          assert.equal(session, s.id);
+          expired++;
+          s.status = "expired";
+          throw Error("Acknowledgement lost");
+        },
+      },
+    },
+  };
+  await assert.rejects(
+    checkoutAllowance(e, w, request, stripe),
+    /Response lost/,
+  );
+  const retry = () =>
+    checkoutAllowance(e, w, { ...request, id: other }, stripe);
+  await assert.rejects(retry(), { code: "ALLOWANCE_ORDER_CONFLICT" });
+  await assert.rejects(reconcileAllowance(db, stripe, w, id, false), {
+    code: "ALLOWANCE_RECONCILIATION_PENDING",
+  });
+  more = false;
+  await reconcileAllowance(db, stripe, w, id, false);
+  assert.equal(
+    await db
+      .prepare("SELECT checkout FROM provider_orders WHERE id=?")
+      .bind(id)
+      .first("checkout"),
+    s.id,
+  );
+  await spending(e, "other-workspace", { action: "revoke", id });
+  await closeStoppedOrder(e, "other-workspace", id, stripe);
+  assert.equal(expired, 0);
+  await spending(e, w, { action: "revoke", id });
+  await assert.rejects(
+    closeStoppedOrder(e, w, id, stripe),
+    /Acknowledgement lost/,
+  );
+  await refreshAllowances(e, stripe, w);
+  await closeStoppedOrder(e, w, id, stripe);
+  assert.equal(created, 1);
+  assert.equal(expired, 1);
+  const row: any = (await spending(e, w)).providers[0];
+  assert.ok(row.closed);
+  assert.equal(row.available, 0);
+  assert.equal(
+    await db.prepare("SELECT COUNT(*) n FROM provider_allocations").first("n"),
+    0,
+  );
+});
+test("signed refund delivery is idempotent across workspaces and cannot be forged or sent from the wrong Stripe mode", async (t) => {
+  const { db, mf } = await runtime();
+  t.after(() => mf.dispose());
+  await period(db);
+  const e = env(db);
+  const req = (live = false, secret = e.STRIPE_WEBHOOK_SECRET!) => {
+    const stamp = Math.floor(Date.now() / 1000);
+    const body = JSON.stringify({
+      id: "evt_reversal",
+      type: "charge.refunded",
+      livemode: live,
+      data: { object: { object: "charge", id: charge.id } },
+    });
+    const sig = createHmac("sha256", secret)
+      .update(stamp + "." + body)
+      .digest("hex");
+    return new Request("https://example.com/webhook", {
+      method: "POST",
+      headers: { "stripe-signature": "t=" + stamp + ",v1=" + sig },
+      body,
+    });
+  };
+  await assert.rejects(stripeWebhook(req(false, "wrong"), e), {
+    code: "INVALID_SIGNATURE",
+  });
+  await assert.rejects(stripeWebhook(req(true), e), {
+    code: "BILLING_MODE_MISMATCH",
+  });
+  await meter(e, w, "source");
+  await Promise.all([stripeWebhook(req(), e), stripeWebhook(req(), e)]);
+  await assert.rejects(meter(e, w, "source"), denied);
+  assert.equal(
+    await db.prepare("SELECT COUNT(*) n FROM payment_blocks").first("n"),
+    1,
+  );
+});
+
+test("agent discovery distinguishes a free sample from paid capabilities", async () => {
+  const { plans } = await import("../src/operations/catalog.ts");
+  const { openapi } = await import("../src/discovery.ts");
+  assert.deepEqual(plans.free.features, ["sample_preview"]);
+  assert.ok(plans.professional.features.includes("explicit_scheduling"));
+  assert.equal(plans.advanced.includes, "professional");
+  assert.match(openapi().info.description, /separate customer funding/);
 });

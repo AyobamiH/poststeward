@@ -9,7 +9,7 @@ import {
   logout,
 } from "./auth.ts";
 import {enforced,meter,spending} from "./commercial.ts";
-import {checkoutAllowance,offer} from "./allowance.ts";
+import {checkoutAllowance,offer,closeStoppedOrder} from "./allowance.ts";
 import { Billing, stripeWebhook } from "./billing.ts";
 import {
   digest,
@@ -991,7 +991,7 @@ export class Workspace extends DurableObject<Env> {
           await billing.reconcile();
           this.store.put("billing:next", Date.now() + 3600000);
         } catch {
-          // Stripe availability must not block a customer's Free/manual jobs.
+          // Stripe availability must not block unrelated maintenance.
           this.store.put("billing:next", Date.now() + 60000);
         }
       }
@@ -1458,7 +1458,17 @@ async function route(
         return json(await checkoutAllowance(env,ws,await request.json()));
       }
       requireValue(["GET","POST"].includes(request.method),"METHOD_NOT_ALLOWED","Use GET or POST.",405);
-      return json({...await spending(env,ws,request.method==="POST"?await request.json():undefined),offer:enforced(env)?offer(env):null});
+      const input = request.method==="POST" ? await request.json<{action?:string;id?:string}>() : undefined;
+      let state = await spending(env,ws,input);
+      if(input?.action==="revoke" && input.id && enforced(env)) {
+        try {
+          await closeStoppedOrder(env,ws,input.id);
+          state = await spending(env,ws);
+        } catch {
+          // Preserve the visible pending state. The reconciliation alarm retries.
+        }
+      }
+      return json({...state,offer:enforced(env)?offer(env):null});
     }
     if (path === "/api/runtime/pairing/inspect" && request.method === "POST") {
       requireValue(

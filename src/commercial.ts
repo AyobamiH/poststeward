@@ -261,7 +261,8 @@ export async function spending(env: Env, workspace: string, input?: unknown) {
   const providers = (
     await db
       .prepare(
-        `SELECT o.id,o.operation,o.expires,o.capacity,o.revoked,o.payment IS NOT NULL AS settled,
+        `SELECT o.id,o.operation,o.expires,o.capacity,o.revoked,o.closed,o.payment IS NOT NULL AS settled,
+ EXISTS(SELECT 1 FROM current_provider_funds a WHERE a.allocation=o.id) AS available,
  coalesce((SELECT max(cumulative_usd_micros) FROM provider_reservations WHERE allocation=o.id),0) reserved
  FROM provider_orders o WHERE o.workspace=? ORDER BY created DESC LIMIT 100`,
       )

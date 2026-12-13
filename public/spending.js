@@ -88,7 +88,7 @@ export async function renderSpending(root, api, action, navigate) {
     node("h4", "X spending permissions"),
     node(
       "p",
-      "Creating a post reserves up to US$0.20. Identity checks reserve US$0.01, readbacks and metrics US$0.005 each. An uncertain attempt retains its reserve. Each permission covers one operation and executor. No automatic top-ups.",
+      "Each X post requires a US$0.20 posting reserve and a US$0.005 readback reserve together. Identity checks reserve US$0.01 and metrics US$0.005. An uncertain attempt retains its reserve. Each permission covers one operation and executor. No automatic top-ups.",
     ),
   );
   for (const p of state.providers) {
@@ -98,15 +98,21 @@ export async function renderSpending(root, api, action, navigate) {
         " · " +
         p.id.slice(0, 8) +
         " · " +
-        (p.revoked
-          ? "Revoked"
-          : p.expires < Date.now()
-            ? "Expired"
-            : !p.settled
-              ? "Awaiting payment"
-              : "US$" +
-                ((p.capacity - p.reserved) / 1000000).toFixed(3) +
-                " remaining") +
+        (p.closed
+          ? "Checkout closed"
+          : p.revoked
+            ? p.settled
+              ? "Stopped · payment recorded"
+              : "Stopped · awaiting checkout reconciliation"
+            : p.expires < Date.now()
+              ? "Expired"
+              : !p.settled
+                ? "Awaiting payment or settlement"
+                : !p.available
+                  ? "Unavailable · check payment evidence"
+                  : "US$" +
+                    ((p.capacity - p.reserved) / 1000000).toFixed(3) +
+                    " remaining") +
         " · expires " +
         new Date(p.expires).toLocaleString("en-GB") +
         " ",

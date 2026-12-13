@@ -63,7 +63,7 @@ These are trial caps. The service cannot infer margin from them. The public samp
 
 Use the owner spending view to lower caps, including to zero. Caps persist across billing periods. The view shows an 80% warning on inspection. Increases cannot exceed the plan's allowance. Agent scopes, local pairing and provider permissions still apply. X spending requires an additional manual one-time payment specific to a principal and operation. A paid invoice cannot create a provider allowance.
 
-Service reconciliation requires the exact monthly GBP amount, tax-inclusive Stripe price, workspace, subscription and paid charge. X usage requires a separate USD one-time price. Signed webhook processing and the existing reconciliation alarm refresh the payment evidence. Duplicate checkout starts for an unresolved permission are blocked for an hour. Revocation blocks new reservations. A payment reversal received before settlement blocks later funding. Evidence older than two hours fails closed. No retry may automatically return funds from an uncertain provider attempt.
+Service reconciliation requires the exact monthly GBP amount, tax-inclusive Stripe price, workspace, subscription and paid charge. X usage requires a separate USD one-time price. Signed webhook processing and the existing reconciliation alarm refresh the payment evidence. An unresolved purchase blocks a replacement for the same permission until reconciled. Stopping a purchase revokes spending locally and requests expiry of an open Stripe checkout. After an interrupted response, identify the unique session from complete customer inventory. Without a matching session, wait at least one hour before closure. Ambiguous or incomplete inventory keeps the hold. Revocation blocks new reservations. A payment reversal received before settlement blocks later funding. Evidence older than two hours fails closed. No retry may automatically return funds from an uncertain provider attempt.
 
 ## Tax-inclusive checkout
 
@@ -86,7 +86,17 @@ The manually dispatched workflow reads PROFESSIONAL_PRICE_ID and PROFESSIONAL_PR
 
 Before release, reconcile at least 30 days of attributable X statements, platform usage, support, refunds and processor fees across light, typical and high-use workspaces. The [13 December cost observation](https://github.com/AyobamiH/poststeward/actions/runs/49086037726) projected zero workload. It cannot validate prices. The shared Cloudflare invoice cannot be assigned wholly to this product.
 
-Open work includes settlement against provider statements, permission to resell any usage, recovery of unspent or interrupted purchases, upfront reservation for a whole scheduled journey, pricing of non-X calls, storage and idle costs, and two independent staging workspaces with signed provider callbacks. Individual checks can still leave a sent post awaiting funded readback. A paused approval does not cancel a Stripe checkout already in the buyer's browser. Reconcile the payment before issuing a replacement. Do not enable real purchases until these cases have been accepted and existing owners have a migration route.
+Before an X post, one D1 batch reserves the write, first readback, delivery attempt and both provider calls. Only the matching effect and actor can use the reserved read. Further reads require new capacity. A reservation measures committed capacity. It cannot establish the provider's actual bill. A usage purchase must settle in USD with enough net proceeds after actual fees and tax. Unsettled, converted or insufficient proceeds require review and cannot authorise spending.
+
+### Reconcile a completed 30-day period
+
+Run `node scripts/commercial-reconcile.mjs /private/redacted-period.json` outside the repository. Use pseudonymous identifiers only. The exact input shape is exercised in `tests/commercial-reconcile.test.mjs`. Include start and exclusive end UTC dates and references to the underlying service, cloud, support, reservation and provider records. Retain evidence privately. Never commit statements, cookies, access tokens or personal data.
+
+Supply one service invoice per workspace covering the window. Report GBP pence after attributing shared idle, storage, platform, non-X and support costs. Use net VAT and processor expenses after adjustments alongside gross refunds. Keep X costs separate in micro-USD. Join provider reservations to allocations for workspace identity and match each provider statement line to a single attempt using independent request evidence. Never distribute aggregate charges across guessed attempts. If the provider offers only totals, leave that reconciliation outstanding.
+
+Exit 1 indicates invalid input. Exit 2 flags unresolved holds, unmatched bills, overspending, unprofitable service, missing cohorts or inadequate activity. Exit 0 describes arithmetic on the supplied records only. It cannot authenticate statements, release a hold, approve prices or enable sales.
+
+Outstanding commercial acceptance includes real cost attribution, settlement discrepancies and unused balances, provider resale terms, future scheduling capacity, migration for existing owners and two independent staging workspaces with verified callbacks. Keep purchases off pending evidence.
 
 For rollback, stop purchases and new effects, retain the ledger, protect previously dispatched attempts and reconcile outstanding payments. Never restore a pre-ledger snapshot to restart spending. Use a reviewed compatible release with admission still restricted.
 

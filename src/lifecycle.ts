@@ -169,6 +169,7 @@ export async function completeWorkspaceDeletion(
     ].map((table) =>
       db.prepare(`DELETE FROM ${table} WHERE workspace=?`).bind(workspace),
     ),
+    db.prepare("DELETE FROM funded_publications WHERE workspace=?").bind(workspace),
     db.prepare("DELETE FROM provider_reservations WHERE allocation IN (SELECT allocation FROM provider_allocations WHERE workspace=?)").bind(workspace),
     db.prepare("DELETE FROM service_usage WHERE invoice IN (SELECT invoice FROM service_periods WHERE workspace=?)").bind(workspace),
     db.prepare("DELETE FROM service_charges WHERE invoice IN (SELECT invoice FROM service_periods WHERE workspace=?)").bind(workspace),

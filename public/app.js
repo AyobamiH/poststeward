@@ -433,7 +433,7 @@ async function refresh() {
   $("plan").textContent = "Your publishing workspace";
   $("workspace-plan").textContent =
     status.plan === "advanced"
-      ? "Advanced workspace · reviewed automation and direct publishing"
+      ? "Autonomous workspace · reviewed automation and direct publishing"
       : status.plan === "professional" ? "Professional workspace · reviewed publishing and scheduling" : "Preview · check billing before connecting or publishing";
   $("pause").textContent = paused ? "Resume publishing" : "Pause publishing";
   const activeAccounts = accounts.filter((account) => account.active === true);

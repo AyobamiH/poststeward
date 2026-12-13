@@ -152,6 +152,7 @@ export class SocialProviders implements ProviderAPI {
     init: RequestInit = {},
     write = false,
     initiator?: Actor,
+    effect?: Delivery,
   ): Promise<{ data: any; response: Response }> {
     // Refusals here are known pre-dispatch failures, outside the ambiguous I/O catch.
     if (new URL(url).hostname === "api.x.com") {
@@ -162,7 +163,7 @@ export class SocialProviders implements ProviderAPI {
         402,
       );
     }
-    await this.reserve?.(url, init.method || "GET", initiator);
+    await this.reserve?.(url, init.method || "GET", initiator,effect);
     const signal = AbortSignal.timeout(15000);
     let response: Response;
     try {
@@ -398,6 +399,7 @@ export class SocialProviders implements ProviderAPI {
         },
         true,
         d.actor,
+        d,
       );
       requireValue(
         validId(data.data?.id),
@@ -481,6 +483,7 @@ export class SocialProviders implements ProviderAPI {
         {},
         false,
         d.actor,
+        d,
       );
       return {
         verified:

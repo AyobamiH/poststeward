@@ -3,7 +3,7 @@ import { catalog, describe } from "../src/operations/catalog.ts";
 import { releaseGateDefinitions } from "../src/release-gates.ts";
 const check = process.argv.includes("--check");
 const text =
-  "# PostSteward agent operation reference\n\nGenerated from src/operations/catalog.ts. Do not edit by hand.\n\n" +
+  "# PostSteward agent operation reference\n\nGenerated from src/operations/catalog.ts. Do not edit by hand. The tier field is a legacy operation category. It grants no service entitlement. The free preview uses sample data. Professional covers reviewed publishing and explicit scheduling. Autonomous adds continuing operation. Live access requires an eligible workspace and provider authorisation. X usage needs separate customer funding.\n\n" +
   catalog
     .map(
       (o) =>

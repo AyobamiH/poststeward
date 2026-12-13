@@ -129,8 +129,8 @@ export class Billing implements BillingPort {
     let checkoutSubscription: string | undefined;
     if (enforced(this.env)) {
       const pending = await this.env.IDENTITY.prepare(
-        "SELECT 1 FROM provider_orders WHERE workspace=? AND payment IS NULL AND created>? LIMIT 1",
-      ).bind(this.workspace,Date.now()-3600000).first();
+        "SELECT 1 FROM provider_orders WHERE workspace=? AND payment IS NULL AND closed IS NULL LIMIT 1",
+      ).bind(this.workspace).first();
       requireValue(!pending,"BILLING_DELETE_PENDING","Allow the open usage checkout to expire or settle before erasure.",409);
     }
     if (!attempt && !customer && !entitlement) return { cleared: true, subscriptions: 0 };

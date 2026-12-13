@@ -770,7 +770,7 @@ export class Engine {
     requireValue(
       operation.tier === "free" || this.paid(),
       "ADVANCED_REQUIRED",
-      "This operation requires active Advanced access. Free publishing remains available.",
+      "This operation requires active Autonomous access. Check the workspace plan before publishing.",
       402,
     );
     const data = parsed.data as any;

@@ -78,7 +78,7 @@ export function openapi() {
       title: "PostSteward",
       version: "0.1.0",
       description:
-        "Free agent-directed publication and explicit scheduling. Advanced continuing operation uses a configured GBP monthly workspace price; inspect billing_status before requesting an exact quote.",
+        "The free preview uses sample data. Professional covers reviewed publishing and explicit scheduling. Autonomous adds continuing operation. Live access requires an eligible workspace and provider authorisation. X usage needs separate customer funding. Inspect billing_status before requesting an exact quote.",
     },
     paths: Object.fromEntries(
       catalog.map((o) => [

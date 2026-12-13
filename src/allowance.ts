@@ -24,6 +24,12 @@ export function offer(env: Env) {
     capacity = Number(env.X_ALLOWANCE_MICROS);
   if (
     !env.X_ALLOWANCE_PRICE_ID ||
+    (env.ADVANCED_ENABLED !== "true" &&
+      !(
+        env.DEPLOY_ENV === "staging" &&
+        env.STRIPE_SANDBOX_ENABLED === "true" &&
+        env.STRIPE_SANDBOX_GBP === "true"
+      )) ||
     !stripeCredentialAllowed(env) ||
     !env.STRIPE_WEBHOOK_SECRET ||
     !Number.isSafeInteger(amount) ||
@@ -31,7 +37,7 @@ export function offer(env: Env) {
     amount > 100000 ||
     !Number.isSafeInteger(capacity) ||
     capacity < 200000 ||
-    capacity > amount * 10000
+    capacity >= amount * 10000
   )
     return null;
   return { amount, capacity, currency: "usd", tariff };
@@ -52,6 +58,7 @@ type Order = {
   payment: string | null;
   charge: string | null;
   revoked: number | null;
+  closed: number | null;
 };
 const stripeClient = (env: Env) =>
   new Stripe(env.STRIPE_SECRET_KEY!, {
@@ -144,7 +151,7 @@ export async function checkoutAllowance(
     .prepare(
       `INSERT INTO provider_orders(id,workspace,customer,subject,operation,tariff,price,amount_cents,capacity,created,expires)
  SELECT ?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11 WHERE NOT EXISTS(
- SELECT 1 FROM provider_orders WHERE workspace=?2 AND subject=?4 AND operation=?5 AND payment IS NULL AND created>?10-3600000
+ SELECT 1 FROM provider_orders WHERE workspace=?2 AND subject=?4 AND operation=?5 AND payment IS NULL AND closed IS NULL
  ) AND NOT EXISTS (SELECT 1 FROM workspace_deletions WHERE workspace=?2)
  ON CONFLICT(id) DO NOTHING`,
     )
@@ -175,11 +182,12 @@ export async function checkoutAllowance(
       o.price === price.id &&
       o.amount_cents === quote.amount &&
       o.capacity === quote.capacity &&
+      !o.closed &&
       !o.revoked &&
       !o.payment &&
       o.created > now - 10 * 60000,
     "ALLOWANCE_ORDER_CONFLICT",
-    "Check your recent orders. A second checkout for the same permission is blocked for one hour while payment is unresolved.",
+    "Check your recent orders. Finish or close the existing checkout before requesting another for this permission.",
     409,
   );
   const metadata = { workspace, usage_order: o.id };
@@ -236,8 +244,45 @@ export async function reconcileAllowance(
     .prepare("SELECT * FROM provider_orders WHERE workspace=? AND id=?")
     .bind(workspace, id)
     .first<Order>();
-  if (!order || order.revoked !== null) return;
-  const session = order.checkout || sessionId;
+  if (
+    !order ||
+    order.closed !== null ||
+    (order.revoked !== null && order.payment)
+  )
+    return;
+  let session = order.checkout || sessionId;
+  if (!session) {
+    // A connection can drop after Stripe accepted the request and before
+    // its ID was saved. Recover from inventory, never by creating a new order.
+    const sessions = await stripe.checkout.sessions.list({
+      customer: order.customer,
+      created: {
+        gte: Math.floor(order.created / 1000) - 60,
+        lte: Math.floor(order.created / 1000) + 3600,
+      },
+      limit: 100,
+    });
+    const matches = sessions.data.filter(
+      (s) =>
+        s.metadata?.usage_order === id && s.metadata.workspace === workspace,
+    );
+    requireValue(
+      sessions.has_more === false && matches.length <= 1,
+      "ALLOWANCE_RECONCILIATION_PENDING",
+      "Checkout inventory is incomplete or ambiguous.",
+      503,
+    );
+    session = matches[0]?.id;
+    if (!session && Date.now() > order.created + 3600000) {
+      await db
+        .prepare(
+          "UPDATE provider_orders SET closed=?,revoked=? WHERE workspace=? AND id=? AND payment IS NULL AND checkout IS NULL",
+        )
+        .bind(Date.now(), Date.now(), workspace, id)
+        .run();
+      return;
+    }
+  }
   requireValue(
     session && (!sessionId || sessionId === session),
     "ALLOWANCE_SESSION_PENDING",
@@ -245,7 +290,7 @@ export async function reconcileAllowance(
     503,
   );
   const s = await stripe.checkout.sessions.retrieve(session, {
-    expand: ["payment_intent.latest_charge", "line_items"],
+    expand: ["payment_intent.latest_charge.balance_transaction", "line_items"],
   });
   const pi = s.payment_intent as Stripe.PaymentIntent,
     charge = pi?.latest_charge as Stripe.Charge;
@@ -261,10 +306,40 @@ export async function reconcileAllowance(
     "Checkout mapping mismatch.",
     409,
   );
-  if (s.status === "expired") {
+  const linked = await db
+    .prepare(
+      "UPDATE provider_orders SET checkout=? WHERE id=? AND workspace=? AND closed IS NULL AND (checkout IS NULL OR checkout=?)",
+    )
+    .bind(session, id, workspace, session)
+    .run();
+  requireValue(
+    linked.meta.changes === 1,
+    "ALLOWANCE_SCOPE",
+    "Checkout mapping changed.",
+    409,
+  );
+  if (s.status === "open" && order.revoked !== null) {
+    const ended = await stripe.checkout.sessions.expire(
+      session,
+      {},
+      { idempotencyKey: "poststeward-stop-" + id },
+    );
+    requireValue(
+      ended.id === session &&
+        ended.status === "expired" &&
+        ended.livemode === live,
+      "ALLOWANCE_RECONCILIATION_PENDING",
+      "Confirm cancellation with Stripe.",
+      503,
+    );
+  }
+  if (
+    s.status === "expired" ||
+    (s.status === "open" && order.revoked !== null)
+  ) {
     await db
       .prepare(
-        "UPDATE provider_orders SET revoked=? WHERE id=? AND workspace=? AND payment IS NULL",
+        "UPDATE provider_orders SET closed=?1,revoked=coalesce(revoked,?1) WHERE id=?2 AND workspace=?3 AND payment IS NULL",
       )
       .bind(Date.now(), id, workspace)
       .run();
@@ -289,7 +364,7 @@ export async function reconcileAllowance(
     await revokeCharge(db, charge.id);
     await db
       .prepare(
-        "UPDATE provider_orders SET revoked=? WHERE workspace=? AND id=?",
+        "UPDATE provider_orders SET revoked=?1,closed=CASE WHEN payment IS NULL THEN ?1 ELSE closed END WHERE workspace=?2 AND id=?3",
       )
       .bind(Date.now(), workspace, id)
       .run();
@@ -326,33 +401,62 @@ export async function reconcileAllowance(
     "Verified one-off payment required.",
     503,
   );
+  // Do not issue credit from gross revenue or estimated processor rates.
+  // Keep uncertain, non-USD or insufficient settlement out of the spendable ledger.
+  const transaction =
+    charge.balance_transaction as Stripe.BalanceTransaction | null;
+  const tax = s.total_details?.amount_tax;
+  requireValue(
+    transaction &&
+      transaction.source === charge.id &&
+      transaction.status === "available" &&
+      transaction.currency === "usd" &&
+      transaction.amount === order.amount_cents &&
+      /^txn_[A-Za-z0-9_]+$/.test(transaction.id) &&
+      Number.isSafeInteger(transaction.fee) &&
+      transaction.fee >= 0 &&
+      transaction.net === transaction.amount - transaction.fee &&
+      typeof tax === "number" &&
+      Number.isSafeInteger(tax) &&
+      tax >= 0 &&
+      (transaction.net - tax) * 10000 >= order.capacity,
+    "ALLOWANCE_SETTLEMENT_PENDING",
+    "Waiting for sufficient cleared funds after tax and processing fees.",
+    503,
+  );
   const now = Date.now();
   await db.batch([
     db
       .prepare(
-        `UPDATE provider_orders SET checkout=?,payment=?,charge=?,checked=? WHERE id=? AND workspace=? AND revoked IS NULL AND (payment IS NULL OR payment=?) AND (checkout IS NULL OR checkout=?) AND (charge IS NULL OR charge=?)`,
+        `UPDATE provider_orders SET checkout=?,payment=?,charge=?,checked=?,tax_cents=?,fee_cents=?,balance_ref=?
+ WHERE id=? AND workspace=? AND closed IS NULL AND (payment IS NULL OR payment=?)
+ AND checkout=? AND (charge IS NULL OR charge=?) AND (balance_ref IS NULL OR balance_ref=?)`,
       )
       .bind(
         session,
         pi.id,
         charge.id,
         now,
+        tax,
+        transaction.fee,
+        transaction.id,
         id,
         workspace,
         pi.id,
         session,
         charge.id,
+        transaction.id,
       ),
     db
       .prepare(
         `INSERT INTO provider_allocations(allocation,payer_ref,consent_ref,workspace,principal_digest,operation,tariff,funded_usd_micros,starts_at,expires_at)
  SELECT id,customer,payment,workspace,subject,operation,tariff,capacity,created,expires FROM provider_orders o
- WHERE id=? AND workspace=? AND charge=? AND payment=? AND revoked IS NULL AND expires>? AND tariff=?
+ WHERE id=? AND workspace=? AND charge=? AND payment=? AND revoked IS NULL AND closed IS NULL AND expires>? AND tariff=? AND balance_ref=?
  AND NOT EXISTS(SELECT 1 FROM payment_blocks b WHERE b.charge=o.charge)
  AND NOT EXISTS(SELECT 1 FROM workspace_deletions d WHERE d.workspace=o.workspace)
  ON CONFLICT(allocation) DO NOTHING`,
       )
-      .bind(id, workspace, charge.id, pi.id, now, tariff),
+      .bind(id, workspace, charge.id, pi.id, now, tariff, transaction.id),
   ]);
 }
 
@@ -367,14 +471,19 @@ export async function refreshAllowances(
     db = env.IDENTITY;
   const rows = await db
     .prepare(
-      `SELECT id FROM provider_orders WHERE workspace=? AND checkout IS NOT NULL
-    AND revoked IS NULL AND expires>? AND (checked IS NULL OR checked<?)
-    ORDER BY coalesce(checked,0),created LIMIT 12`,
+      `SELECT id FROM provider_orders WHERE workspace=? AND closed IS NULL
+    AND (payment IS NULL OR (revoked IS NULL AND expires>?))
+    AND (checked IS NULL OR checked<? OR (revoked IS NOT NULL AND payment IS NULL))
+    ORDER BY coalesce(polled,0),created LIMIT 12`,
     )
     .bind(workspace, now, now - 1800000)
     .all<{ id: string }>();
   let failed = false;
   for (const { id } of rows.results) {
+    await db
+      .prepare("UPDATE provider_orders SET polled=? WHERE id=? AND workspace=?")
+      .bind(now, id, workspace)
+      .run();
     try {
       await reconcileAllowance(
         db,
@@ -384,9 +493,35 @@ export async function refreshAllowances(
         env.STRIPE_SECRET_KEY!.includes("_live_"),
       );
     } catch {
+      // Never refresh checked on failure. Only the independent poll time
+      // advances so a single pending transfer cannot starve the next batch.
       failed = true;
     }
   }
   if (failed || rows.results.length === 12)
     throw new Error("Usage reconciliation pending");
+}
+
+// The local stop is durable even if the Stripe response is lost. A later
+// reconciliation can only close this checkout or record a raced payment.
+export async function closeStoppedOrder(
+  env: Env,
+  workspace: string,
+  id: string,
+  client?: Stripe,
+) {
+  if (!stripeCredentialAllowed(env)) return;
+  const row = await env.IDENTITY.prepare(
+    "SELECT 1 FROM provider_orders WHERE workspace=? AND id=? AND revoked IS NOT NULL AND payment IS NULL AND closed IS NULL",
+  )
+    .bind(workspace, id)
+    .first();
+  if (!row) return;
+  await reconcileAllowance(
+    env.IDENTITY,
+    client ?? stripeClient(env),
+    workspace,
+    id,
+    env.STRIPE_SECRET_KEY!.includes("_live_"),
+  );
 }

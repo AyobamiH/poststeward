@@ -1,6 +1,7 @@
 import { digest, Fault } from "./common.ts";
 import { meter, enforced } from "./commercial.ts";
-import type { Actor, Env } from "./types.ts";
+import { fundPublication, consumeReadback } from "./funded-publication.ts";
+import type { Actor, Env, Delivery } from "./types.ts";
 
 // Conservative single-resource ceilings, not invoices. Never infer link
 // eligibility, read discounts or customer billing from submitted content.
@@ -60,9 +61,14 @@ export function fundingGuard(
   executor: Executor,
   env?: Env,
 ) {
-  return async (url: string, method: string, initiator?: Actor) => {
+  return async (
+    url: string,
+    method: string,
+    initiator?: Actor,
+    effect?: Delivery,
+  ) => {
     const u = new URL(url);
-    if (env && enforced(env)) {
+    if (env && enforced(env) && u.hostname !== "api.x.com") {
       await meter(env, workspace, "provider");
       if (
         method === "POST" &&
@@ -92,6 +98,56 @@ export function fundingGuard(
       );
     const key = await digest(principal(executor, initiator));
     let changes;
+    if (env && enforced(env)) {
+      try {
+        if (operation === "x.create") {
+          if (!effect)
+            throw new Fault(
+              "PROVIDER_FUNDING_REQUIRED",
+              "A frozen publication is required.",
+              402,
+            );
+          // A bridged write uses the grant. The runtime reads independently.
+          const readKey =
+            executor.kind === "runtime"
+              ? await digest(principal(executor))
+              : key;
+          await fundPublication(
+            db,
+            workspace,
+            effect,
+            key,
+            readKey,
+            actor?.grant ?? null,
+            tariff,
+            ceilings["x.create"],
+            ceilings["x.verify"],
+          );
+          return;
+        }
+        if (
+          operation === "x.verify" &&
+          effect &&
+          (await consumeReadback(
+            db,
+            workspace,
+            effect,
+            key,
+            actor?.grant ?? null,
+            tariff,
+          ))
+        )
+          return;
+        await meter(env, workspace, "provider");
+      } catch (error) {
+        if (error instanceof Fault) throw error;
+        throw new Fault(
+          "PROVIDER_FUNDING_UNAVAILABLE",
+          "Unable to reserve payment and readback. No provider request sent.",
+          503,
+        );
+      }
+    }
     try {
       const result = await db
         .prepare(
@@ -102,11 +158,7 @@ export function fundingGuard(
         WHERE r.allocation=a.allocation ORDER BY r.cumulative_usd_micros DESC LIMIT 1
       ),0) AS next_total
       FROM provider_allocations a
-      WHERE (?8=0 OR EXISTS(SELECT 1 FROM provider_orders o WHERE o.id=a.allocation AND o.workspace=a.workspace
-        AND o.subject=a.principal_digest AND o.operation=a.operation AND o.tariff=a.tariff AND o.payment=a.consent_ref
-        AND o.customer=a.payer_ref AND o.capacity=a.funded_usd_micros AND o.revoked IS NULL AND o.expires=a.expires_at
-        AND o.checked BETWEEN CAST(unixepoch('subsec')*1000 AS INTEGER)-7200000 AND CAST(unixepoch('subsec')*1000 AS INTEGER)+60000
-        AND o.charge IS NOT NULL AND NOT EXISTS(SELECT 1 FROM payment_blocks b WHERE b.charge=o.charge)))
+      WHERE (?8=0 OR EXISTS(SELECT 1 FROM current_provider_funds o WHERE o.allocation=a.allocation))
         AND a.workspace=?3 AND a.principal_digest=?4 AND a.operation=?5 AND a.tariff=?6
         AND NOT EXISTS (SELECT 1 FROM workspace_deletions WHERE workspace=a.workspace)
         AND a.revoked_at IS NULL AND a.starts_at<=unixepoch('subsec')*1000
