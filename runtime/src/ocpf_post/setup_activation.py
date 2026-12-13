@@ -1201,6 +1201,51 @@ class ActivationManager:
                 session_id=session_id,
             )
 
+    def _settled_stop(
+        self, marker: dict[str, Any], *, state_root: str | Path, runtime_root: str | Path,
+        reason: str, session_id: str,
+    ) -> dict[str, Any] | None:
+        """Recover a settled receipt locally. Never retry a remote write."""
+        session, operation, installation, events = self._session_context(session_id)
+        state = str(Path(state_root).resolve())
+        runtime = Path(runtime_root).resolve()
+        if (marker.get("reason") != str(reason).strip()
+                or marker.get("operation_id") != operation["operation_id"]
+                or marker.get("installation_id") != installation["installation_id"]
+                or marker.get("authority_generation") != operation["authority_generation"]
+                or marker.get("runtime_revision") != _runtime_revision(runtime)):
+            return None
+        stops = [e for e in events if e["event_type"] in {
+            "automation_cloud_fence_pending", "automation_deactivated"
+        } and e["evidence"].get("review_sha256") == marker["review_sha256"]]
+        if [e["event_type"] for e in stops] != ["automation_cloud_fence_pending", "automation_deactivated"]:
+            return None
+        pending, terminal = [e["evidence"] for e in stops]
+        if (pending.get("marker_cutoff_first") is not True
+                or pending.get("status") != "unconfirmed"
+                or terminal.get("marker_cutoff_first") is not True
+                or terminal.get("provider_replay_attempted") is not False
+                or terminal.get("reason") != marker["reason"]
+                or terminal.get("state_root") != state):
+            return None
+        cloud, receipt = terminal.get("cloud_executor"), terminal.get("cloud_fence")
+        if not isinstance(cloud, dict) or not isinstance(receipt, dict):
+            return None
+        binding = _json_sha([session["session_id"], state, str(runtime), marker, cloud])
+        if pending.get("stop_binding") != binding or terminal.get("stop_binding") != binding:
+            return None
+        ack = receipt.get("executor")
+        if (receipt.get("status") != "inactive" or receipt.get("attempted") is not True
+                or receipt.get("required") is not True or not isinstance(ack, dict)
+                or ack.get("executorMode") != "local" or ack.get("executorStatus") != "inactive"
+                or ack.get("workspace") != cloud["workspace"]
+                or ack.get("activeInstallationId") != cloud["installation_id"]
+                or type(ack.get("authorityGeneration")) is not int
+                or ack["authorityGeneration"] != cloud["authority_generation"] + 1
+                or "leaseExpiresAt" in ack):
+            return None
+        return receipt
+
     def _deactivate_locked(
         self, *, state_root: str | Path, reason: str, runtime_root: str | Path,
         expected_sha256: str, session_id: str | None = None
@@ -1213,6 +1258,16 @@ class ActivationManager:
             if (previous.get("status") == "inactive" and previous.get("review_sha256") == expected_sha256):
                 review["services"] = self.services.disarm()
                 review["cloud_fence"] = {"status": "unconfirmed", "attempted": False}
+                try:
+                    settled = self._settled_stop(
+                        previous, state_root=state_root, runtime_root=runtime_root,
+                        reason=reason, session_id=review["session_id"],
+                    )
+                except (ActivationError, OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
+                    settled = None
+                if settled:
+                    review["cloud_fence"] = settled
+                    review["receipt_recovered"] = True
             return review
         if review["review_sha256"] != expected_sha256:
             _fail("deactivation.review.changed", "Deactivation review changed")
@@ -1229,10 +1284,12 @@ class ActivationManager:
         # with disable will fail the unattended wrapper check.
         observed = self.services.disarm()
         session, _operation, _installation, _events = self._session_context(review["session_id"])
+        binding = _json_sha([session["session_id"], str(state), str(Path(runtime_root).resolve()),
+                             marker, review.get("cloud_executor")])
         if cloud_fence["required"]:
             self.store.record_evidence_event(
                 session["session_id"], event_type="automation_cloud_fence_pending",
-                payload={"review_sha256": review["review_sha256"], "marker_cutoff_first": True,
+                payload={"review_sha256": review["review_sha256"], "marker_cutoff_first": True, "stop_binding": binding,
                          "status": "unconfirmed", "provider_replay_attempted": False},
             )
             cloud_fence["attempted"] = True
@@ -1276,7 +1333,7 @@ class ActivationManager:
             payload={
                 "review_sha256": review["review_sha256"], "reason": review["reason"],
                 "state_root": str(state),
-                "cloud_fence": cloud_fence,
+                "cloud_fence": cloud_fence, "stop_binding": binding,
                 "cloud_fence_attempted_before_local_marker": False,
                 "marker_cutoff_first": True, "provider_replay_attempted": False,
                 "service_attestation": observed,

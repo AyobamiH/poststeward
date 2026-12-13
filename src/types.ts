@@ -115,6 +115,7 @@ export interface Delivery {
   metrics?: unknown;
 }
 export interface Entitlement {
+  plan?: "professional" | "autonomous";
   kind: "subscription" | "pass";
   until: number;
   reference: string;
@@ -151,6 +152,12 @@ export interface Store {
   tx<T>(fn: () => T): T;
 }
 export interface Env {
+  COMMERCIAL_CONTROLS?: string;
+  PROFESSIONAL_PRICE_AMOUNT_PENCE?: string;
+  PROFESSIONAL_PRICE_ID?: string;
+  X_ALLOWANCE_PRICE_ID?: string;
+  X_ALLOWANCE_CENTS?: string;
+  X_ALLOWANCE_MICROS?: string;
   DEPLOY_ENV?: string;
   EDGE_LIMITER: RateLimit;
   LOGIN_LIMITER: RateLimit;

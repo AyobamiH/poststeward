@@ -458,6 +458,37 @@ try {
     });
     return context;
   }
+  await check('Owner can inspect a spending warning and pause without opening checkout', async () => {
+    const meter = {meter: 'provider', used: 8, cap: 10, max: 1500, remaining: 2, warning: true};
+    const changes = [];
+    const context = await ownerContext({
+      '/api/spending': route => {
+        if (route.request().method() === 'POST') {
+          changes.push(route.request().postDataJSON());
+          meter.cap = 0;
+          meter.remaining = 0;
+        }
+        return route.fulfill({json: {
+          plan: 'professional', until: Date.now()+86400000, allowances: [meter],
+          providers: [], agents: [], machines: [], offer: null,
+        }});
+      },
+    });
+    try {
+      const page = await context.newPage();
+      await page.goto(origin+'/app#advanced');
+      await page.waitForLoadState('networkidle');
+      await page.locator('#spending-load').click({ timeout:5000 });
+      const view = page.locator('#spending-view');
+      await view.getByText(/At least 80% used/).first().waitFor({timeout:3000});
+      await view.locator('input').fill('0');
+      await view.getByRole('button',{name:'Set limit'}).click();
+      await view.getByText(/Paused\./).first().waitFor({timeout:3000});
+      assert.deepEqual(changes,[{action:'limit',meter:'provider',cap:0}]);
+      assert.match(await view.innerText(),/X purchases are unavailable/);
+      assert.equal(await view.getByRole('button',{name:/Stripe/}).count(),0);
+    } finally {await context.close();}
+  });
   await check('Empty workspace gives an actionable account-first path', async () => {
     const context = await ownerContext({'/api/operations/accounts_list':[], '/api/operations/projects_list':[], '/api/operations/receipts_list':[]});
     const page = await context.newPage(); await page.goto(origin+'/app'); await page.waitForLoadState('networkidle');

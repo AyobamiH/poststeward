@@ -748,6 +748,43 @@ class ActivationTests(ActivationFixture):
         self.assertEqual(reactivated["operation"]["authority_generation"], 2)
         self.assertEqual(automation_authority.read(state_root)["status"], "active")
 
+    def test_retry_returns_only_the_exact_durable_cloud_stop_receipt(self) -> None:
+        target, _ = self.migration_target()
+        state = self.root / "stop-state"
+        services = MarkerAwareServices(state)
+        session = target.store.latest_session()
+        operation = target.store.operation(session["operation_id"])
+        installation = target.store.installation_for_operation(session["operation_id"])
+        cloud = {"workspace": "fixture", "installation_id": str(uuid.uuid4()), "authority_generation": 4}
+        automation_authority.activate(
+            root=state, operation_id=operation["operation_id"], installation_id=installation["installation_id"],
+            authority_generation=operation["authority_generation"], review_sha256="c"*64,
+            runtime_revision=REVISION, cloud_executor=cloud,
+        )
+        ack = {"workspace": "fixture", "executorMode": "local", "executorStatus": "inactive",
+               "activeInstallationId": cloud["installation_id"], "authorityGeneration": 5}
+        params = dict(runtime_root=ROOT, state_root=state, reason="maintenance", service_controller=services)
+        with (patch.dict(os.environ, {"POSTSTEWARD_REQUIRE_CLOUD_FENCE":"1", "POSTSTEWARD_RUNTIME_RELEASE_SHA":REVISION}),
+              patch("ocpf_post.poststeward_cloud.deactivate_executor_fence", return_value=ack) as call):
+            preview = target.deactivation_preview(**params)
+            params["expected_sha256"] = preview["review_sha256"]
+            first = target.deactivate(**params)
+            self.assertEqual(first["cloud_fence"]["executor"], ack)
+            retry = target.deactivate(**params)
+            self.assertEqual(retry["cloud_fence"], first["cloud_fence"])
+            self.assertTrue(retry["receipt_recovered"])
+            self.assertTrue(services.marker_was_inactive_before_disarm)
+            for key, value in [("reason","different"), ("runtime_root",self.root)]:
+                changed = target.deactivate(**{**params, key:value})
+                self.assertEqual(changed["cloud_fence"]["status"], "unconfirmed")
+            with patch.dict(os.environ, {"POSTSTEWARD_RUNTIME_RELEASE_SHA": "b"*40}):
+                self.assertEqual(target.deactivate(**params)["cloud_fence"]["status"], "unconfirmed")
+            target.store.record_evidence_event(session["session_id"], event_type="automation_cloud_fence_pending",
+                payload={"review_sha256":params["expected_sha256"], "status":"unconfirmed"})
+            self.assertEqual(target.deactivate(**params)["cloud_fence"]["status"], "unconfirmed")
+            call.assert_called_once()
+            self.assertEqual(automation_authority.read(state)["status"], "inactive")
+
     def test_deactivation_local_marker_cutoff_precedes_cloud_self_fence(self) -> None:
         target, _before = self.migration_target()
         state_root = self.root / "target-state"

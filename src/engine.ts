@@ -1,3 +1,4 @@
+import { destinationLimit, automationLimit } from "./commercial.ts";
 import { recordAdvancedSloEvent } from "./slo-telemetry.ts";
 import { Autonomy, type StandingAdmission } from "./autonomy.ts";
 import { billingPrice } from "./billing-mode.ts";
@@ -56,6 +57,7 @@ export interface EngineOptions {
   preparationEvidence?: PreparationOptions["evidence"];
   preparationModel?: PreparationOptions["model"];
   preparationSend?: typeof fetch;
+  beforeModel?:()=>Promise<void>;
 }
 type Handler = (input: any, actor: Actor) => unknown | Promise<unknown>;
 // The root keeps its historical fingerprint. Each subsequent frozen part
@@ -102,6 +104,7 @@ export class Engine {
       evidence: options.preparationEvidence,
       model: options.preparationModel,
       send: options.preparationSend,
+      beforeModel:options.beforeModel,
       standingCurrent: (project, revision) => {
         this.autonomy.assertCurrent(project, revision);
       },
@@ -141,7 +144,7 @@ export class Engine {
         workspace: actor.workspace,
         release: env.RELEASE_SHA,
         preparationProjects: this.store.list<Project>("project:"),
-        plan: this.paid() ? "advanced" : "free",
+        plan: this.paid() ? "advanced" : this.professional() ? "professional" : "free",
         entitlement: this.store.get("entitlement") || null,
         publishingPaused: this.paused(),
         limits: {
@@ -549,6 +552,7 @@ export class Engine {
       automation_enable: async (i, a) => {
         const p = this.get<Profile>("profile:", i.id);
         this.validateTemplates(p);
+        automationLimit(this.env,this.store,p);
         p.authority = a;
         p.enabled = true;
         p.nextRun = this.now();
@@ -623,11 +627,16 @@ export class Engine {
     );
     return result;
   }
+  private professional() {
+    const e = this.store.get<Entitlement>("entitlement");
+    return e?.plan === "professional" && !e.revoked && e.until > this.now();
+  }
   paid() {
     const e = this.store.get<Entitlement>("entitlement");
     return (
       this.env.ADVANCED_ENABLED === "true" &&
       !!e &&
+      e.plan !== "professional" &&
       !e.revoked &&
       e.until > this.now()
     );
@@ -691,6 +700,7 @@ export class Engine {
       this.store.get("account:" + input.alias),
       this.store.get("oauth:" + input.alias),
     ]);
+    destinationLimit(this.env,this.store,input.alias,this.now());
     const identity = await this.providers.identity(input.provider, input);
     const encrypted = await seal(
       {
@@ -722,6 +732,7 @@ export class Engine {
         active: true,
         verifiedAt: this.now(),
       };
+      destinationLimit(this.env,this.store,input.alias,this.now());
       this.store.put("account:" + a.alias, a);
       this.store.delete("oauth-attempt:" + a.alias);
       // Manual replacement must never inherit the previous OAuth refresh grant.
@@ -1348,6 +1359,12 @@ export class Engine {
       .list<Profile>("profile:")
       .filter((p) => p.enabled)
       .slice(0, 10)) {
+      try { automationLimit(this.env,this.store,p); }
+      catch(error) {
+        if (!(error instanceof Fault)) throw error;
+        this.store.put("profile:"+p.id,{...p,enabled:false,error:error.code});
+        continue;
+      }
       if (!this.paid() || !(await this.options.authorized(p.authority))) {
         this.pauseProfile(
           p.id,

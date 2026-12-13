@@ -672,6 +672,7 @@ export const catalog: Operation[] = [
     ["STATE_WRITE"],
     z.strictObject({
       mode: z.enum(["subscription", "pass"]),
+      plan: z.enum(["professional","autonomous"]).optional(),
       idempotencyKey: key,
     }),
     { mode: "subscription", idempotencyKey: "quote-001" },

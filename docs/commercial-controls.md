@@ -1,12 +1,12 @@
 # Commercial controls under review · 13 December 2026
 
-Based on signed V6 `442f94382502bdfc620cea6973fbeae48365c178`. This branch is separate from release renewal. Keep admission restricted. Applying migration 0025 creates **no spending authority**. Deploying this branch without a funding issuer would stop X identity checks, posting, readback and metrics for existing owners too. Never apply it as a renewal hotfix.
+Based on signed V6 `442f94382502bdfc620cea6973fbeae48365c178`. This branch is separate from release renewal. Keep admission restricted. Includes the runtime retry correction from signed V6 head `e384e1f`. Migrations 0025 and 0026 create **no spending authority**. Deploying without paid service periods and independent X funding will also stop current owner workflows. Never apply it as a renewal hotfix.
 
 ## Why the registration cap is insufficient
 
 The [September capacity observation](capacity-cost-live-evidence-2026-09-19.md) sampled one production workspace and four staging workspaces. It projected 108,000 Worker requests, 976,860 ms of CPU, about 85,137 D1 reads and 16,237 writes per month for 100 production workspaces. That projection covered a narrow hosting workload. It excluded a realistic mix of agents, provider charges, model calls, recovery, support, refunds and current code. A limit of 100 admissions and ten per hour controls sign-up velocity. An admitted agent can act for months.
 
-The [GBP decision](advanced-gbp-launch-2026-09-30.md) left the amount open. Retain the existing monthly workspace entitlement and validated Price. The USD 5 test price has no production authority. Free and Advanced are the two existing catalogue tiers. Product proposals below require a separate decision and implementation.
+The [GBP decision](advanced-gbp-launch-2026-09-30.md) left the amount open. Retain the existing monthly workspace entitlement and validated Price. The USD 5 test price has no production authority. Free and Advanced are the two existing catalogue tiers. The review branch adds Professional and uses the Advanced engine for Autonomous. Prices remain provisional.
 
 ## Cost and authority map
 
@@ -43,14 +43,38 @@ The production deployment script refuses public registration. In production the 
 
 The X data adapter requires an explicit reservation before HTTP. An unrecognised endpoint, missing guard, missing allocation, failed database or exhausted budget refuses dispatch. Allocation identity includes workspace, executor or exact grant, operation and tariff. Each allocation represents a distinct prepaid slice with its own opaque payer and consent references. An owner allowance cannot fund an agent. A local bridged publication uses installation plus the verified scheduling grant. Independent runtime reads use installation funding. A hosted job with a saved grant uses that grant and checks it again. Unattributed background work needs separate authority.
 
-A single D1 conditional insert reads the latest indexed cumulative total and reserves integer micro-USD. One authorisation lasts at most 31 days. No automatic renewal of spending consent. There is no client-facing allocator or wallet. The approved ceiling is reserved on every attempt, including failed calls. This can deliberately overreserve. A linked or plain X post reserves $0.20, a single user lookup $0.01 and a single post read $0.005 at the [reviewed tariff](https://docs.x.com/x-api/getting-started/pricing). A reservation is not an invoice. A known pre-send refusal clears only the pending effect intent. An ambiguous send preserves both the reservation and existing effect fence. Never blindly replay. Pending deletion prevents new reservations and final erasure removes operational records.
+A single D1 conditional insert reads the latest indexed cumulative total and reserves integer micro-USD. One authorisation lasts at most 31 days. No automatic renewal of spending consent. Only an authenticated owner with fresh proof can initiate a fixed one-off checkout. There is no transferable balance. The approved ceiling is reserved on every attempt, including failed calls. This can deliberately overreserve. A linked or plain X post reserves $0.20, a single user lookup $0.01 and a single post read $0.005 at the [reviewed tariff](https://docs.x.com/x-api/getting-started/pricing). A reservation is not an invoice. A known pre-send refusal clears only the pending effect intent. An ambiguous send preserves both the reservation and existing effect fence. Never blindly replay. Pending deletion prevents new reservations and final erasure removes operational records.
 
-## Conditions before launch
+## Pilot controls in this branch
 
-1. Prove payer attribution with provider evidence, including third-party rules and any customer-owned routes. For service-app usage, reconcile payment, provider permissions and actual costs before issuing customer-funded allowances. Default to unavailable where evidence is missing.
-2. A protected issuer must reconcile cleared funds, FX, fees, consent, workspace, grant, expiry and authorised sublimits. Allocate once per unique payment slice under a shared parent balance. An allocation row alone cannot verify a payment. No customer or agent may mint credit, increase limits, switch payer, turn on fallback or accept automatic top-ups. Never recycle an allocation after erasure or restore.
-3. Link authorised amounts to actual attempts and provider statements. Reconcile excess holds from independent evidence. Stop on tariff drift. Audit refunds, disputes and cancellations. Revoke future spend immediately on lost funding. Retain evidence for unresolved effects. Stripe subscription revocation alone does not revoke these separate allocations yet.
-4. Meter storage, CPU, requests, autonomous work, local relay overhead and non-X routes across the whole workspace. Add owner controls for balances, estimates, alerts and explicit renewals. Reserve the full planned journey before accepting a schedule, with separate readback capacity. This branch checks individual X requests only. Insufficient later funding can leave a sent post awaiting verification.
-5. Keep trials to sample previews or explicitly prepaid capacity. Do not promise provider-backed live Free. Retain safety, inspection, export and cancellation controls. Test in staging with two tenants, simultaneous grants, revocation in flight, interrupted operation, quota exhaustion, ledger recovery and settlement. Then independently verify an authorised paid customer journey before opening registration.
+| Monthly workspace capacity | Professional | Autonomous |
+| --- | ---: | ---: |
+| Price hypothesis including any applicable tax | £12 | £29 |
+| Connected destinations | 3 | 5 |
+| Metered workspace actions | 5,000 | 15,000 |
+| Delivery attempts | 100 | 300 |
+| Provider calls | 1,500 | 4,500 |
+| Source checks | 100 | 600 |
+| Model attempts with a customer account | 125 | 500 |
+| Runtime heartbeats | 50,000 | 50,000 |
+| Enabled automation profiles | 0 | 2 with a minimum four-hour interval |
 
-Use `npm run verify` for the cumulative Worker checks. The D1 tests use local workerd with fixture providers. The scenario calculator in `scripts/commercial-scenario.mjs` has no billing or deployment path.
+These are trial caps. The service cannot infer margin from them. The public sample uses static HTML. Inspection, export, cancellation and billing remain accessible when the action balance is exhausted. Calls that fail later checks can count towards limits. Counters track attempts and exclude exempt reads. They are not raw request, storage or CPU measurements.
+
+Use the owner spending view to lower caps, including to zero. Caps persist across billing periods. The view shows an 80% warning on inspection. Increases cannot exceed the plan's allowance. Agent scopes, local pairing and provider permissions still apply. X spending requires an additional manual one-time payment specific to a principal and operation. A paid invoice cannot create a provider allowance.
+
+Service reconciliation requires the exact monthly GBP amount, tax-inclusive Stripe price, workspace, subscription and paid charge. X usage requires a separate USD one-time price. Signed webhook processing and the existing reconciliation alarm refresh the payment evidence. Duplicate checkout starts for an unresolved permission are blocked for an hour. Revocation blocks new reservations. A payment reversal received before settlement blocks later funding. Evidence older than two hours fails closed. No retry may automatically return funds from an uncertain provider attempt.
+
+## Deployment and verification
+
+Production enforces the controls independently of the optional test flag. The generated deployment configuration enables them in staging. Keep sign-up restricted and paid rollout stopped. Set no live prices during validation. The existing USD 5 staging instrument does not prove a GBP subscription. Configure isolated GBP test products and the one-off instrument separately before end-to-end testing. The test catalogue must be compatible with the staging price and portal guards before enabling checkout.
+
+The manually dispatched workflow reads PROFESSIONAL_PRICE_ID and PROFESSIONAL_PRICE_AMOUNT_PENCE alongside the existing Advanced variables for Autonomous. X_ALLOWANCE_PRICE_ID, X_ALLOWANCE_CENTS and X_ALLOWANCE_MICROS specify a fixed offer. Leave all three unset pending provider and margin validation. Allocation capacity uses micro-USD. A gross payment ceiling alone cannot cover fees, tax, currency movement or refunds.
+
+Before release, reconcile at least 30 days of attributable X statements, platform usage, support, refunds and processor fees across light, typical and high-use workspaces. The [13 December cost observation](https://github.com/AyobamiH/poststeward/actions/runs/49086037726) projected zero workload. It cannot validate prices. The shared Cloudflare invoice cannot be assigned wholly to this product.
+
+Open work includes settlement against provider statements, permission to resell any usage, recovery of unspent or interrupted purchases, upfront reservation for a whole scheduled journey, pricing of non-X calls, storage and idle costs, and two independent staging workspaces with signed provider callbacks. Individual checks can still leave a sent post awaiting funded readback. A paused approval does not cancel a Stripe checkout already in the buyer's browser. Reconcile the payment before issuing a replacement. Do not enable real purchases until these cases have been accepted and existing owners have a migration route.
+
+For rollback, stop purchases and new effects, retain the ledger, protect previously dispatched attempts and reconcile outstanding payments. Never restore a pre-ledger snapshot to restart spending. Use a reviewed compatible release with admission still restricted.
+
+Run `npm run verify` and `node tools/browser/verify.mjs`. The D1 tests use local workerd with fixture providers. The browser checks use synthetic identities. The scenario calculator in `scripts/commercial-scenario.mjs` has no billing or deployment path.

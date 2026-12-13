@@ -1018,6 +1018,10 @@
                     </p>
                   </div>
                   <div class="status-cluster">
+                    <select id="plan-choice" aria-label="Subscription plan" hidden>
+                      <option value="autonomous">Autonomous</option>
+                      <option value="professional">Professional</option>
+                    </select>
                     <button id="subscribe">Get subscription quote</button>
                     <button id="portal">Manage billing</button>
                     <a class="button" href="/advanced-inventory"
@@ -1028,6 +1032,9 @@
                 <div class="zone-body">
                   <div id="billing-status"></div>
                   <div id="quote" class="preview" hidden></div>
+                  <h3>Spending controls</h3>
+                  <button id="spending-load" type="button">View balances and set limits</button>
+                  <div id="spending-view" aria-live="polite"></div>
                   <h3>Autonomous projects</h3>
                   <p>
                     Inspect stock and holds here. Pause revokes ongoing
@@ -1090,9 +1097,9 @@
                       >Interval minutes<input
                         name="interval"
                         type="number"
-                        min="15"
+                        min="240"
                         max="10080"
-                        value="60"
+                        value="240"
                     /></label>
                     <label
                       >Minimum spacing minutes<input

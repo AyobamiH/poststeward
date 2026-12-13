@@ -2524,6 +2524,13 @@
             "pass"
           ]
         },
+        "plan": {
+          "type": "string",
+          "enum": [
+            "professional",
+            "autonomous"
+          ]
+        },
         "idempotencyKey": {
           "type": "string",
           "minLength": 8,

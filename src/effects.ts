@@ -68,6 +68,7 @@ function knownNoEffect(error: unknown) {
     error instanceof Fault &&
     (error.code === "CONTAINER_REQUIRED" ||
       [
+        "SERVICE_LIMIT",
         "PROVIDER_FUNDING_REQUIRED",
         "PROVIDER_FUNDING_UNAVAILABLE",
         "PROVIDER_TARIFF_UNKNOWN",

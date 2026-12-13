@@ -161,8 +161,8 @@ export class SocialProviders implements ProviderAPI {
         "X funding is unconfigured.",
         402,
       );
-      await this.reserve(url, init.method || "GET", initiator);
     }
+    await this.reserve?.(url, init.method || "GET", initiator);
     const signal = AbortSignal.timeout(15000);
     let response: Response;
     try {

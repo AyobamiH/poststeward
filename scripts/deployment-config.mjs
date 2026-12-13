@@ -194,6 +194,12 @@ export function buildConfiguration(base, env) {
         ? env.STRIPE_SANDBOX_PRICE_ID || ""
         : env.DEPLOY_ENV === "production" ? env.STRIPE_PRICE_ID || "" : "",
     ADVANCED_PRICE_AMOUNT_PENCE: env.ADVANCED_PRICE_AMOUNT_PENCE || "",
+    COMMERCIAL_CONTROLS: "enforced",
+    PROFESSIONAL_PRICE_AMOUNT_PENCE: env.PROFESSIONAL_PRICE_AMOUNT_PENCE || "",
+    PROFESSIONAL_PRICE_ID: env.PROFESSIONAL_PRICE_ID || "",
+    X_ALLOWANCE_PRICE_ID: env.X_ALLOWANCE_PRICE_ID || "",
+    X_ALLOWANCE_CENTS: env.X_ALLOWANCE_CENTS || "",
+    X_ALLOWANCE_MICROS: env.X_ALLOWANCE_MICROS || "",
     ADVANCED_ENABLED: advanced.enabled,
     ADVANCED_ROLLOUT_MODE: advanced.mode,
     ADVANCED_CANARY_BPS: advanced.bps,

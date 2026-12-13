@@ -181,7 +181,7 @@ export async function handleRuntimeRelay(
     fundingGuard(env.IDENTITY, workspace, {
       kind: "runtime",
       installation: auth.installationId,
-    }),
+    },env),
   );
   const providers = new EffectLedgerProviders(base, env.IDENTITY, workspace);
 
