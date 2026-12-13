@@ -18,6 +18,10 @@ import {
 const c = JSON.parse(readFileSync("wrangler.jsonc", "utf8"));
 validateConfiguration(c);
 demand(
+  (process.env.DEPLOY_ENV === "staging" && c.vars.DEPLOY_ENV === "staging") || c.vars.SIGNUP_MODE === "restricted",
+  "Commercial review pending. Production registration must remain restricted.",
+);
+demand(
   process.env.GITHUB_REF === "refs/heads/main" &&
     process.env.GITHUB_REPOSITORY === "AyobamiH/poststeward" &&
     process.env.GITHUB_SHA === c.vars.RELEASE_SHA,

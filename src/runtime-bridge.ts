@@ -1,3 +1,6 @@
+import { checkScheduleCapacity } from "./schedule-capacity.ts";
+import { explicitTime } from "./common.ts";
+import type { Provider } from "./types.ts";
 import { z } from "zod";
 import { isAuthorized } from "./auth.ts";
 import { canonical, digest, requireValue, uid } from "./common.ts";
@@ -137,6 +140,10 @@ export async function bridgeOperation(
     "The reviewed local executor must be online before queuing a command.",
     409,
   );
+  if (name === "runtime_schedule_create") {
+    await checkScheduleCapacity(env, actor, explicitTime(String(input.at)),
+      [input.provider as Provider], executor.activeInstallationId!);
+  }
   const now = Date.now();
   await env.IDENTITY.prepare(
     "UPDATE runtime_commands SET status='expired' WHERE workspace=? AND status='queued' AND expires_at<=?",
@@ -192,12 +199,13 @@ export async function claimCommand(
   env: Env,
   auth: RuntimeAuth,
   generation: number,
+  cancelOnly = false,
 ) {
   await requireLocalExecutor(env.IDENTITY, auth, generation);
   const row = await env.IDENTITY.prepare(
-    "SELECT * FROM runtime_commands WHERE workspace=? AND installation_id=? AND generation=? AND status='queued' AND expires_at>? ORDER BY created_at,id LIMIT 1",
+    "SELECT * FROM runtime_commands WHERE workspace=? AND installation_id=? AND generation=? AND status='queued' AND expires_at>? AND (?=0 OR operation='runtime_schedule_cancel') ORDER BY created_at,id LIMIT 1",
   )
-    .bind(auth.workspace, auth.installationId, generation, Date.now())
+    .bind(auth.workspace, auth.installationId, generation, Date.now(), cancelOnly ? 1 : 0)
     .first<CommandRow>();
   if (!row) return { command: null };
   if (!(await isAuthorized(commandActor(row), env))) {
@@ -252,6 +260,10 @@ export async function authorizeCommand(
     "The command's original authority was revoked or expired.",
     403,
   );
+  if (row.operation === "runtime_schedule_create") {
+    const input = JSON.parse(row.input);
+    await checkScheduleCapacity(env, commandActor(row), explicitTime(input.at), [input.provider], auth.installationId);
+  }
   return { authorized: true };
 }
 export const commandCompletionSchema = z.strictObject({
@@ -332,4 +344,5 @@ export async function requireCommandEffect(
     "Scheduled agent authority or destination no longer matches.",
     403,
   );
+  return commandActor(row);
 }

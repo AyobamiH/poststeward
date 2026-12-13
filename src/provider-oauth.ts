@@ -1,3 +1,4 @@
+import { destinationLimit } from "./commercial.ts";
 import { digest, Fault, json, requireValue, uid } from "./common.ts";
 import { recordAdvancedSloEvent } from "./slo-telemetry.ts";
 import { credentialRoots, seal, unseal } from "./crypto.ts";
@@ -753,6 +754,7 @@ export class ProviderOAuthConnections {
       "Provider token expires too soon.",
       409,
     );
+    destinationLimit(this.env,this.store,input.alias,this.now());
     const expected = this.snapshot(input.alias);
     const identity = await this.api.identity(
       input.token.provider,
@@ -800,6 +802,7 @@ export class ProviderOAuthConnections {
           "Provider token expires too soon.",
           409,
         );
+        destinationLimit(this.env,this.store,input.alias,this.now());
         checkAttempt();
         this.store.delete(attemptKey);
         this.store.put("account:" + input.alias, account);

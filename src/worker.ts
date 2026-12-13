@@ -8,6 +8,8 @@ import {
   login,
   logout,
 } from "./auth.ts";
+import {enforced,meter,spending} from "./commercial.ts";
+import {checkoutAllowance,offer,closeStoppedOrder} from "./allowance.ts";
 import { Billing, stripeWebhook } from "./billing.ts";
 import {
   digest,
@@ -29,6 +31,7 @@ import { credentialRoots, unseal } from "./crypto.ts";
 import type { Credential } from "./providers.ts";
 import { readGitHubSource, readPreparationEvidence } from "./github-sources.ts";
 import { byName } from "./operations/catalog.ts";
+import { fundingGuard } from "./provider-funding.ts";
 import { SocialProviders } from "./providers.ts";
 import {
   completeProviderOAuth,
@@ -278,7 +281,7 @@ export class Workspace extends DurableObject<Env> {
     );
     return storage;
   }
-  private services(workspace: string) {
+  private services(workspace: string, actor?: Actor) {
     const known = this.store.get<string>("workspace");
     requireValue(
       !known || known === workspace,
@@ -288,7 +291,15 @@ export class Workspace extends DurableObject<Env> {
     );
     if (!known) this.store.put("workspace", workspace);
     const billing = new Billing(this.store, this.env, workspace);
-    const baseProviders = new SocialProviders(fetch, this.env.LINKEDIN_VERSION);
+    const baseProviders = new SocialProviders(
+      fetch,
+      this.env.LINKEDIN_VERSION,
+      fundingGuard(
+        this.env.IDENTITY,
+        workspace,
+        actor ? { kind: "interactive", actor } : { kind: "background" },this.env,
+      ),
+    );
     const providers = new EffectLedgerProviders(
       baseProviders,
       this.env.IDENTITY,
@@ -298,9 +309,9 @@ export class Workspace extends DurableObject<Env> {
     const engine = new Engine(this.store, this.env, providers, {
       wake: (at) => this.wake(at),
       authorized,
-      source: (profile) => readGitHubSource(profile, this.env, workspace),
-      preparationEvidence: (selection) =>
-        readPreparationEvidence(selection, this.env, workspace),
+      source: async (profile) => {await meter(this.env,workspace,"source");return readGitHubSource(profile, this.env, workspace)},
+      preparationEvidence: async (selection) => {await meter(this.env,workspace,"source");return readPreparationEvidence(selection, this.env, workspace)},
+      beforeModel:()=>meter(this.env,workspace,"model"),
       billing,
       engagementReader: threadsReplyReader(async (alias) => {
         const account = this.store.get<Account>("account:" + alias);
@@ -324,6 +335,7 @@ export class Workspace extends DurableObject<Env> {
           "Threads token unavailable.",
           403,
         );
+        await meter(this.env,workspace,"provider");
         return sealed.accessToken;
       }),
     });
@@ -795,7 +807,10 @@ export class Workspace extends DurableObject<Env> {
         this.env.IDENTITY,
         data.workspace,
       );
-      const { engine, billing, pilot, oauth } = this.services(data.workspace);
+      const { engine, billing, pilot, oauth } = this.services(
+        data.workspace,
+        data.actor,
+      );
       let result: unknown;
       if (path.startsWith("/pilot/")) {
         const action = path.slice("/pilot/".length);
@@ -976,7 +991,7 @@ export class Workspace extends DurableObject<Env> {
           await billing.reconcile();
           this.store.put("billing:next", Date.now() + 3600000);
         } catch {
-          // Stripe availability must not block a customer's Free/manual jobs.
+          // Stripe availability must not block unrelated maintenance.
           this.store.put("billing:next", Date.now() + 60000);
         }
       }
@@ -1016,6 +1031,8 @@ async function invoke(
   payment?: any,
 ) {
   if (path === "/operation") {
+    if(!riskReducingOperations.has(name)&&!["runtime_schedule_cancel","delivery_reject","projects_list","preparations_list","campaign_get","publishing_capabilities","workspace_status","workspace_export","receipt_get","receipts_list","preparation_export","billing_status","billing_portal","billing_quote","billing_checkout","runtime_inspect","runtime_command_get","accounts_list","model_status","automation_inspect","autonomy_list"].includes(name))
+      await meter(env,actor.workspace,"requests");
     if (runtimeOperations.has(name) || name === "runtime_command_get")
       return json(await bridgeOperation(env, actor, name, input));
     const executor = await executorStatus(env.IDENTITY, actor.workspace);
@@ -1317,6 +1334,15 @@ async function route(
   if (path === "/api/runtime/commands/claim" && request.method === "POST") {
     const runtime = await authenticateRuntime(request, env.IDENTITY);
     const input = parse(runtimeHeartbeatSchema, await request.json());
+    try {
+      await meter(env, runtime.workspace, "heartbeat");
+    } catch (error) {
+      if (!(error instanceof Fault && error.code === "SERVICE_LIMIT")) throw error;
+      // Retain executor, generation and actor checks. No paid command may use this route.
+      const cancellation = await claimCommand(env, runtime, input.authorityGeneration, true);
+      if (cancellation.command) return json(cancellation);
+      throw error;
+    }
     return json(await claimCommand(env, runtime, input.authorityGeneration));
   }
   if (path === "/api/runtime/commands/authorize" && request.method === "POST") {
@@ -1431,6 +1457,27 @@ async function route(
   ) {
     const auth = await authenticate(request, env);
 
+    if (path === "/api/spending"||path==="/api/spending/checkout"){
+      requireValue(auth.browser&&!auth.actor.grant&&auth.actor.scopes.includes("admin"),"OWNER_SESSION_REQUIRED","The workspace owner must approve spending.",403);
+      const ws=auth.actor.workspace;
+      if(request.method==="POST")demandFreshOwner(await ownerAuthority(request,env,auth),Date.now());
+      if(path.endsWith("/checkout")){
+        requireValue(request.method==="POST"&&enforced(env)&&!(await workspaceQuarantined(env.IDENTITY,ws)).quarantined,"ALLOWANCE_UNAVAILABLE","Purchases are unavailable.",409);
+        return json(await checkoutAllowance(env,ws,await request.json()));
+      }
+      requireValue(["GET","POST"].includes(request.method),"METHOD_NOT_ALLOWED","Use GET or POST.",405);
+      const input = request.method==="POST" ? await request.json<{action?:string;id?:string}>() : undefined;
+      let state = await spending(env,ws,input);
+      if(input?.action==="revoke" && input.id && enforced(env)) {
+        try {
+          await closeStoppedOrder(env,ws,input.id);
+          state = await spending(env,ws);
+        } catch {
+          // Preserve the visible pending state. The reconciliation alarm retries.
+        }
+      }
+      return json({...state,offer:enforced(env)?offer(env):null});
+    }
     if (path === "/api/runtime/pairing/inspect" && request.method === "POST") {
       requireValue(
         auth.browser &&

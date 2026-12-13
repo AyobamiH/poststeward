@@ -1,3 +1,4 @@
+import { fund } from "./funding-fixture.ts";
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync, readdirSync } from "node:fs";
@@ -95,6 +96,7 @@ test("real Workers runtime serves discovery, isolates tenants and runs HTTP/MCP 
         .map((x) => x.trim())
         .filter(Boolean))
         await db.prepare(statement).run();
+    await fund(db, owner.workspace, [["grant",await digest("test-agent")]]);
     await db
       .prepare("INSERT INTO principals VALUES (?,?,?)")
       .bind(owner.id, owner.workspace, Date.now())

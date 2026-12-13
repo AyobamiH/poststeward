@@ -371,3 +371,14 @@ test("capacity response-body transport interruption can recover but timeout exha
   }), { name: "TimeoutError" });
   assert.equal(calls, 3);
 });
+
+test("zero product usage cannot validate an operating cost estimate", () => {
+  const result = buildCapacityObservation({
+    highWater: highWater({ requestsPerWorkspaceDay: 0 }),
+    workerAnalytics: worker, d1Analytics: d1, providerQuota: providerQuota(),
+    pricing: pricing(), windowDays: 7,
+  });
+  assert.equal(result.ready, false);
+  assert.equal(result.costEvidence.monthlyEstimate, null);
+  assert.equal(result.costEvidence.commerciallyValidated, false);
+});

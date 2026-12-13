@@ -115,6 +115,7 @@ export interface Delivery {
   metrics?: unknown;
 }
 export interface Entitlement {
+  plan?: "professional" | "autonomous";
   kind: "subscription" | "pass";
   until: number;
   reference: string;
@@ -151,6 +152,12 @@ export interface Store {
   tx<T>(fn: () => T): T;
 }
 export interface Env {
+  COMMERCIAL_CONTROLS?: string;
+  PROFESSIONAL_PRICE_AMOUNT_PENCE?: string;
+  PROFESSIONAL_PRICE_ID?: string;
+  X_ALLOWANCE_PRICE_ID?: string;
+  X_ALLOWANCE_CENTS?: string;
+  X_ALLOWANCE_MICROS?: string;
   DEPLOY_ENV?: string;
   EDGE_LIMITER: RateLimit;
   LOGIN_LIMITER: RateLimit;
@@ -186,6 +193,7 @@ export interface Env {
   LINKEDIN_ORGANIZATION_OAUTH_CLIENT_SECRET?: string;
   LINKEDIN_MEMBER_READBACK?: string;
   STRIPE_SANDBOX_ENABLED?: string;
+  STRIPE_SANDBOX_GBP?: string;
   STRIPE_SECRET_KEY?: string;
   STRIPE_WEBHOOK_SECRET?: string;
   STRIPE_PRICE_ID?: string;

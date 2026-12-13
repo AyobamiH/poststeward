@@ -387,6 +387,17 @@ test("sandbox preflight rejects live keys before network and rejects live or wro
   await assert.rejects(verifySandboxPrice(env, send), /test-mode/);
   price = { ...price, livemode: false, unit_amount: 5000 };
   await assert.rejects(verifySandboxPrice(env, send), /USD 5/);
+  const pilot = {...env, STRIPE_SANDBOX_GBP:"true", ADVANCED_PRICE_AMOUNT_PENCE:"2900",
+    PROFESSIONAL_PRICE_ID:"price_professional", PROFESSIONAL_PRICE_AMOUNT_PENCE:"1200"};
+  const prices = (wrong={})=> async url=>{
+    const id=url.split("/").at(-1);
+    const pro=id===pilot.PROFESSIONAL_PRICE_ID;
+    return Response.json({...price,id,unit_amount:pro?1200:2900,currency:"gbp",tax_behavior:"inclusive",...(pro?wrong:{})});
+  };
+  assert.equal((await verifySandboxPrice(pilot,prices())).priceVerified,true);
+  for(const mismatch of [{currency:"usd"},{livemode:true},{unit_amount:2900},{tax_behavior:"exclusive"}])
+    await assert.rejects(verifySandboxPrice(pilot,prices(mismatch)),/Professional/);
+  await assert.rejects(verifySandboxPrice({...pilot,PROFESSIONAL_PRICE_ID:pilot.STRIPE_SANDBOX_PRICE_ID},prices()),/separate GBP/);
   const values = deploymentSecrets(env);
   assert.equal(values.STRIPE_SECRET_KEY, env.STRIPE_SANDBOX_SECRET_KEY);
   assert.equal(values.STRIPE_WEBHOOK_SECRET, env.STRIPE_SANDBOX_WEBHOOK_SECRET);

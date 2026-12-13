@@ -216,6 +216,12 @@ export async function resolveOwnerPrincipal(
     return { workspace: existing.workspace };
   }
 
+  requireValue(
+    env.DEPLOY_ENV !== "production" || env.SIGNUP_MODE === "restricted",
+    "PUBLIC_ADMISSION_ON_HOLD",
+    "New public workspaces are on hold pending commercial approval.",
+    403,
+  );
   const workspace = uid();
   if (env.SIGNUP_MODE !== "public") {
     await env.IDENTITY.batch([

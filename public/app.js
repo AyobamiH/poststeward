@@ -1,3 +1,4 @@
+import { renderSpending } from "./spending.js";
 import { renderOwnerSnapshot, showFeedback } from "./owner-ui.js";
 import { renderWorkspaceTask } from "./workspace-guidance.js";
 import { mountPreparation } from "./preparation-ui.js";
@@ -432,8 +433,8 @@ async function refresh() {
   $("plan").textContent = "Your publishing workspace";
   $("workspace-plan").textContent =
     status.plan === "advanced"
-      ? "Advanced workspace · reviewed automation and direct publishing"
-      : "Free workspace · direct publishing and scheduling";
+      ? "Autonomous workspace · reviewed automation and direct publishing"
+      : status.plan === "professional" ? "Professional workspace · reviewed publishing and scheduling" : "Preview · check billing before connecting or publishing";
   $("pause").textContent = paused ? "Resume publishing" : "Pause publishing";
   const activeAccounts = accounts.filter((account) => account.active === true);
   const connectedProviders = new Set(
@@ -583,7 +584,7 @@ async function refresh() {
   const priceHeading = $("advanced-heading");
   if (priceHeading)
     priceHeading.textContent =
-      "Advanced · " +
+      "Autonomous · " +
       (billing.price.amount === null
         ? "GBP price to be confirmed"
         : new Intl.NumberFormat("en-GB", {
@@ -614,7 +615,7 @@ async function refresh() {
                 ? "Payment recorded. No current access period is confirmed."
                 : billing.methods.checkout.available
                   ? "No payment recorded. Subscription checkout is available."
-                  : "GBP price to be confirmed. New purchases are unavailable; Free publishing remains available.";
+                  : "GBP price to be confirmed. New purchases are unavailable.";
   billingRoot.append(summary);
   if (billing.attempt || entitlement || billing.recoveryPending) {
     const receipt = {
@@ -647,6 +648,10 @@ async function refresh() {
     covered ||
     paymentState === "pending";
   $("portal").disabled = !billing.portalAvailable;
+  if($("plan-choice")){
+    $("plan-choice").hidden=!billing.professionalAvailable;
+    $("spending-load").onclick=()=>action(()=>renderSpending($("spending-view"),api,action,navigateExternal));
+  }
   $("profile-configure").disabled = status.plan !== "advanced";
   records("profiles", profiles.profiles, (r, p) => {
     line(r, p.id + " · " + (p.enabled ? "Running" : "Paused"), true);
@@ -983,12 +988,13 @@ $("subscribe").onclick = () =>
   action(async () => {
     const q = await invoke("billing_quote", {
       mode: "subscription",
+      ...($("plan-choice")?.value==="professional" ? {plan:"professional"}:{}),
       idempotencyKey: key(),
     });
     $("quote").hidden = false;
     $("quote").replaceChildren(
       document.createTextNode(
-        `${new Intl.NumberFormat("en-GB", { style: "currency", currency: q.currency.toUpperCase() }).format(q.amount / 100)} per workspace per month. Automatically renews. ${q.tax} Quote expires ${new Date(q.expires).toLocaleString("en-GB")}. `,
+        `${q.plan==="professional"?"Professional":"Autonomous"} · ${new Intl.NumberFormat("en-GB", { style: "currency", currency: q.currency.toUpperCase() }).format(q.amount / 100)} per workspace per month. Automatically renews. ${q.tax} Quote expires ${new Date(q.expires).toLocaleString("en-GB")}. `,
       ),
     );
     button($("quote"), "Continue to Stripe", async () => {

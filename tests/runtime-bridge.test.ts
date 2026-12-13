@@ -369,7 +369,7 @@ test("future scheduled effects retain original grant and exact schedule identity
       )
       .bind(JSON.stringify({ scheduleId }), command.commandId)
       .run();
-    await requireCommandEffect(
+    const commandActor = await requireCommandEffect(
       env,
       auth,
       command.commandId,
@@ -377,6 +377,7 @@ test("future scheduled effects retain original grant and exact schedule identity
       "threads",
       2,
     );
+    assert.equal(commandActor.grant, await digest(grant));
     await assert.rejects(
       requireCommandEffect(
         env,
@@ -457,4 +458,34 @@ test("workspace erasure removes runtime credentials and command data, and pendin
   } finally {
     await mf.dispose();
   }
+});
+
+test("exhausted service can collect only cancellations and cannot replay them", async (t) => {
+  const { mf, db } = await runtime(undefined, { COMMERCIAL_CONTROLS: "enforced" });
+  t.after(() => mf.dispose());
+  const { token, grant } = await seed(db);
+  const post = (path: string, input: unknown, credential = grant) =>
+    mf.dispatchFetch(origin + path, {
+      method: "POST",
+      headers: { Authorization: "Bearer " + credential, "Content-Type": "application/json" },
+      body: JSON.stringify(input),
+    });
+  const claim = () => post("/api/runtime/commands/claim", {authorityGeneration: 2}, token);
+  const result = await post("/api/operations/runtime_schedule_cancel", {
+    scheduleId: "sch_" + "1".repeat(32), idempotencyKey: "cancel-unfunded-01",
+  });
+  assert.equal(result.status, 200, await result.clone().text());
+  const cancelled = (await result.json() as any).commandId;
+  await db.prepare(`INSERT INTO runtime_commands
+    (id,workspace,installation_id,generation,actor,grant_hash,scope,operation,input,request_digest,idempotency_key,status,created_at,expires_at)
+    SELECT 'paid-command',workspace,installation_id,generation,actor,grant_hash,scope,'runtime_schedule_create','{}','other','paid-attempt','queued',created_at-50,expires_at
+    FROM runtime_commands WHERE id=?`).bind(cancelled).run();
+  const response = await claim();
+  assert.equal(response.status, 200, await response.clone().text());
+  assert.equal((await response.json() as any).command.commandId, cancelled);
+  assert.equal((await claim()).status, 402);
+  assert.equal(await db.prepare("SELECT status FROM runtime_commands WHERE id='paid-command'").first("status"), "queued");
+  assert.equal((await post("/api/runtime/commands/authorize", {authorityGeneration:2,commandId:cancelled},token)).status,200);
+  await db.prepare("UPDATE grants SET revoked_at=?").bind(Date.now()).run();
+  assert.equal((await post("/api/runtime/commands/authorize", {authorityGeneration:2,commandId:cancelled},token)).status,403);
 });
