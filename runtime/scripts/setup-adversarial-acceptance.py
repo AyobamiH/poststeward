@@ -440,7 +440,7 @@ class Harness:
         subprocess.run(["git", "init", str(release)], check=True, capture_output=True, text=True)
         subprocess.run(["git", "-C", str(release), "config", "user.name", "J"], check=True)
         subprocess.run(["git", "-C", str(release), "config", "user.email", "j@example.test"], check=True)
-        cli = release / "post-once"
+        cli = release / "poststeward"
         cli.write_text(
             "#!/bin/sh\n"
             "if [ \"$1\" = \"--version\" ]; then echo 0.0.0; exit 0; fi\n"
@@ -449,7 +449,7 @@ class Harness:
             encoding="utf-8",
         )
         cli.chmod(0o755)
-        subprocess.run(["git", "-C", str(release), "add", "post-once"], check=True)
+        subprocess.run(["git", "-C", str(release), "add", cli.name], check=True)
         subprocess.run(
             ["git", "-C", str(release), "commit", "-m", "candidate"],
             check=True,
@@ -1276,6 +1276,8 @@ def main() -> None:
     with tempfile.TemporaryDirectory(prefix="post-once-j-adversarial-") as temp:
         result = Harness(Path(temp)).run()
         print(json.dumps(result, sort_keys=True))
+        if result["status"] != "pass":
+            raise SystemExit(1)
 
 
 if __name__ == "__main__":

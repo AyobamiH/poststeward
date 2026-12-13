@@ -25,9 +25,15 @@ test("Workers cutover preserves account/OAuth/GitHub authority across redeployme
     await db.prepare("INSERT INTO workspace_registry(workspace) VALUES (?)").bind(workspace).run();
     const connect = async (alias: string) => {
       const ns = await f.mf.getDurableObjectNamespace("WORKSPACES");
+      const attempt = crypto.randomUUID().replaceAll("-", "").repeat(2);
+      const reserved = await ns.get(ns.idFromName(workspace)).fetch("https://workspace/oauth/reserve", {
+        method: "POST", body: JSON.stringify({ workspace, actor: { workspace, id: "owner", scopes: ["admin"] },
+          input: { alias, hash: attempt, expires: Date.now() + 600000 } }),
+      });
+      assert.equal(reserved.status, 200, await reserved.text());
       return ns.get(ns.idFromName(workspace)).fetch("https://workspace/oauth/connect", {
       method: "POST", body: JSON.stringify({ workspace, actor: { workspace, id: "owner", scopes: ["admin"] },
-        input: { alias, token: { provider: "x", accessToken: "private-access", refreshToken: "private-refresh",
+        input: { alias, attempt, token: { provider: "x", accessToken: "private-access", refreshToken: "private-refresh",
           expiresAt: Date.now() + 86400000, scopes: ["tweet.read", "tweet.write", "users.read", "offline.access"] } } }),
     }); };
     const connected = await connect("account");

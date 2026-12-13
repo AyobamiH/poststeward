@@ -26,7 +26,7 @@ def main() -> None:
             "  status      Inspect local/cloud runtime authority and provider bindings\n"
             "  doctor      Diagnose host, pairing, provider and automation readiness\n"
             "  activate    Preview/apply reviewed local unattended activation\n"
-            "  deactivate  Preview/apply cloud-first local deactivation\n"
+            "  deactivate  Preview/apply local deactivation before Cloud fencing\n"
             "  update      Install a reviewed stable/beta runtime release\n"
             "  rollback    Review/restore the retained previous archive while inactive\n"
             "  uninstall   Review/remove managed software with an explicit data choice\n"
@@ -98,7 +98,7 @@ def main() -> None:
                         "path": "deactivate",
                         "consequence": "AUTHORITY_CHANGE",
                         "safe_form": "omit --apply",
-                        "summary": "Preview/apply cloud-first deactivation while preserving durable evidence.",
+                        "summary": "Preview/apply local deactivation before Cloud fencing while preserving durable evidence.",
                     },
                     {
                         "path": "update",

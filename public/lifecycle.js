@@ -1,5 +1,6 @@
 const $ = (id) => document.getElementById(id);
 let session;
+let erasureReview;
 
 async function api(path, input, method = input === undefined ? "GET" : "POST") {
   const response = await fetch(path, {
@@ -20,20 +21,23 @@ async function api(path, input, method = input === undefined ? "GET" : "POST") {
     const error = new Error(value.error?.message || "Request failed.");
     error.status = response.status;
     error.code = value.error?.code;
+    error.details = value.error?.details;
     throw error;
   }
   return value;
 }
 
 function renderControls() {
-  const phrase = session ? `DELETE ${session.workspace}` : "";
+  const phrase = session
+    ? erasureReview
+      ? `ERASE ${erasureReview.unresolved} UNCERTAIN RECORDS`
+      : `DELETE ${session.workspace}`
+    : "";
   $("instruction").textContent = session
     ? `Type exactly: ${phrase}`
     : "Sign in before managing workspace data.";
   $("delete").disabled =
-    !session ||
-    !$("understand").checked ||
-    $("confirmation").value !== phrase;
+    !session || !$("understand").checked || $("confirmation").value !== phrase;
 }
 
 for (const id of ["confirmation", "understand"])
@@ -47,7 +51,8 @@ $("delete-form").onsubmit = async (event) => {
   try {
     const value = await api("/api/lifecycle/delete", {
       delete: true,
-      confirmation: $("confirmation").value,
+      confirmation: `DELETE ${session.workspace}`,
+      ...(erasureReview ? { eraseUncertainReview: erasureReview.review } : {}),
     });
     session = undefined;
     $("result").hidden = false;
@@ -58,6 +63,15 @@ $("delete-form").onsubmit = async (event) => {
   } catch (error) {
     $("result").hidden = false;
     $("result").textContent = error.message || "Deletion did not complete.";
+    if (error.code === "ERASURE_REVIEW_REQUIRED" && error.details?.review) {
+      erasureReview = error.details;
+      $("confirmation").value = "";
+      $("understand").checked = false;
+      $("status").textContent =
+        "Deletion is paused. Continuing will permanently erase evidence of unresolved provider requests. Confirm only after reviewing those accounts.";
+      renderControls();
+      return;
+    }
     let pending = false;
     try {
       const lifecycle = await api("/api/lifecycle/status");
@@ -91,23 +105,27 @@ try {
   $("delete-form").hidden = true;
 }
 
-
 let retentionArchive;
 $("archive-export").onclick = async () => {
   $("archive-prune").disabled = true;
   retentionArchive = undefined;
   try {
     const value = await api("/api/lifecycle/retention/export", {});
-    const blob = new Blob([JSON.stringify(value, null, 2)], { type: "application/json" });
+    const blob = new Blob([JSON.stringify(value, null, 2)], {
+      type: "application/json",
+    });
     const url = URL.createObjectURL(blob);
     const link = document.createElement("a");
     link.href = url;
-    link.download = "poststeward-retention-" + value.digest.slice(0, 16) + ".json";
+    link.download =
+      "poststeward-retention-" + value.digest.slice(0, 16) + ".json";
     link.click();
     setTimeout(() => URL.revokeObjectURL(url), 1000);
     retentionArchive = value;
     $("archive-result").hidden = false;
-    $("archive-result").textContent = value.records.length + " eligible records. Save the download before confirming cleanup.";
+    $("archive-result").textContent =
+      value.records.length +
+      " eligible records. Save the download before confirming cleanup.";
   } catch (error) {
     $("archive-result").hidden = false;
     $("archive-result").textContent = error.message;
@@ -115,7 +133,9 @@ $("archive-export").onclick = async () => {
   renderRetention();
 };
 function renderRetention() {
-  $("archive-prune").disabled = !session || !retentionArchive?.records.length ||
+  $("archive-prune").disabled =
+    !session ||
+    !retentionArchive?.records.length ||
     $("archive-confirmation").value !== "PRUNE " + session.workspace;
 }
 $("archive-confirmation").addEventListener("input", renderRetention);
@@ -124,7 +144,8 @@ $("archive-prune").onclick = async () => {
   $("archive-prune").disabled = true;
   try {
     const value = await api("/api/lifecycle/retention/prune", {
-      cutoff: retentionArchive.cutoff, digest: retentionArchive.digest,
+      cutoff: retentionArchive.cutoff,
+      digest: retentionArchive.digest,
       confirmation: $("archive-confirmation").value,
     });
     $("archive-result").textContent = JSON.stringify(value, null, 2);

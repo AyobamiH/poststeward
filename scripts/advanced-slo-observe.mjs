@@ -154,6 +154,36 @@ async function hostedReadiness(origin) {
   return response.json();
 }
 
+export function verifyCorrelations(rows, counts) {
+  const indexed=new Map();
+  const required = {
+    inventory_snapshot:["source_change"],
+    publication_eligible:["spaced_allocation"],
+    schedule_observation:["publication_eligible"],
+    provider_reconciliation:["schedule_observation"],
+    verified_readback:["provider_reconciliation"],
+    oauth_refresh_success:["oauth_refresh_attempt"],
+  };
+  const key=(row,type)=>JSON.stringify([row.workspace,row.reference_hash,type]);
+  const observed={};
+  for(const row of rows){
+    demand(/^[a-f0-9]{64}$/.test(row.reference_hash) && Number.isSafeInteger(row.observed_at) &&
+      !indexed.has(key(row,row.event_type)), "Invalid or duplicated evidence identity.");
+    indexed.set(key(row,row.event_type),row.observed_at);
+    observed[row.event_type]=(observed[row.event_type]||0)+1;
+  }
+  for(const type of new Set([...Object.keys(counts), ...Object.keys(observed)]))
+    demand((counts[type]||0)===(observed[type]||0),"Evidence changed between aggregate and detail reads.");
+  for(const row of rows){
+    for (const type of required[row.event_type]||[]){
+      const at=indexed.get(key(row,type));
+      demand(at!==undefined && at<=row.observed_at,"Unmatched or out-of-order "+row.event_type+" receipt.");
+      if(["schedule_observation","provider_reconciliation"].includes(row.event_type))
+        demand(row.observed_at-at===row.duration_ms,"Duration does not match receipt timestamps.");
+    }
+  }
+}
+
 export async function observeAdvancedSlo(env = process.env, query = queryD1, fetchReadiness = hostedReadiness) {
   const accountId = env.CLOUDFLARE_ACCOUNT_ID || "";
   const databaseId = env.D1_ID || "";
@@ -273,7 +303,7 @@ export async function observeAdvancedSlo(env = process.env, query = queryD1, fet
   }
   const durationRows = await query(
     accountId, databaseId, token,
-    `SELECT workspace,event_type,duration_ms FROM advanced_slo_events
+    `SELECT workspace,event_type,duration_ms,reference_hash,observed_at FROM advanced_slo_events
       WHERE ${scopedWhere} ORDER BY observed_at LIMIT 5000`,
     scopeParams,
   );
@@ -290,6 +320,9 @@ export async function observeAdvancedSlo(env = process.env, query = queryD1, fet
       return Number(row.duration_ms);
     });
   };
+  const scheduleDurations=durations("schedule_observation");
+  const providerReconciliationDurations=durations("provider_reconciliation");
+  verifyCorrelations(durationRows.filter(row=>completeIds.has(row.workspace)),eventCounts);
   // Only the same fully eligible workspace(s) can contribute webhook
   // observations. Never borrow webhook evidence from another workspace.
   const webhookRows = completeIds.size
@@ -325,8 +358,8 @@ export async function observeAdvancedSlo(env = process.env, query = queryD1, fet
     observedAt,
     eventCounts,
     workspaceCount: completeWorkspaces.length,
-    scheduleDurations: durations("schedule_observation"),
-    providerReconciliationDurations: durations("provider_reconciliation"),
+    scheduleDurations,
+    providerReconciliationDurations,
     webhookDurations,
     duplicateExternalEffects: null,
     duplicateEvidenceMethod: "workspace_fingerprint_primary_key",

@@ -163,7 +163,9 @@ export async function claimRuntimePairing(
 
   // The same owner-poll credential and private client-generated token
   // can recover an already-committed claim after a lost HTTP acknowledgement.
-  const runtimeCandidate = request.headers.get("x-poststeward-runtime-candidate");
+  const runtimeCandidate = request.headers.get(
+    "x-poststeward-runtime-candidate",
+  );
   if (runtimeCandidate !== null)
     requireValue(
       /^[A-Za-z0-9_-]{64,128}$/.test(runtimeCandidate),
@@ -178,10 +180,13 @@ export async function claimRuntimePairing(
       "Pairing bootstrap has already been consumed or revoked.",
       409,
     );
-    const installed = await db.prepare(
-      `SELECT workspace,token_expires_at FROM runtime_installations
+    const installed = await db
+      .prepare(
+        `SELECT workspace,token_expires_at FROM runtime_installations
        WHERE installation_id=? AND token_hash=? AND status='active' AND token_expires_at>?`,
-    ).bind(row.installation_id, await digest(runtimeCandidate), now).first<any>();
+      )
+      .bind(row.installation_id, await digest(runtimeCandidate), now)
+      .first<any>();
     requireValue(
       installed && installed.workspace === row.workspace,
       "RUNTIME_PAIRING_ALREADY_CONSUMED",
@@ -230,15 +235,17 @@ export async function claimRuntimePairing(
   // owner workspace and expiration of its former active credential. Never
   // revive a revoked device, transfer it between workspaces or rotate a
   // currently valid token behind an active executor's back.
-  const previous = await db.prepare(
-    "SELECT workspace,status,token_expires_at FROM runtime_installations WHERE installation_id=?",
-  ).bind(row.installation_id).first<any>();
+  const previous = await db
+    .prepare(
+      "SELECT workspace,status,token_expires_at FROM runtime_installations WHERE installation_id=?",
+    )
+    .bind(row.installation_id)
+    .first<any>();
   requireValue(
-    !previous || (
-      previous.workspace === row.workspace &&
-      previous.status === "active" &&
-      previous.token_expires_at <= now
-    ),
+    !previous ||
+      (previous.workspace === row.workspace &&
+        previous.status === "active" &&
+        previous.token_expires_at <= now),
     "RUNTIME_PAIRING_INSTALLATION_CONFLICT",
     "Installation belongs to another workspace, was revoked or still has an active token.",
     409,
@@ -307,7 +314,14 @@ export async function claimRuntimePairing(
                AND status='active' AND token_expires_at>?
            )`,
       )
-      .bind(now, pairingId, row.installation_id, row.workspace, runtimeTokenHash, now),
+      .bind(
+        now,
+        pairingId,
+        row.installation_id,
+        row.workspace,
+        runtimeTokenHash,
+        now,
+      ),
   ]);
   requireValue(
     result[0].meta.changes === 1 && result[1].meta.changes === 1,
@@ -321,12 +335,15 @@ export async function claimRuntimePairing(
     status: "paired",
     workspace: row.workspace,
     installationId: row.installation_id,
-    ...(runtimeCandidate === null ? { runtimeToken } : { candidateAccepted: true }),
+    ...(runtimeCandidate === null
+      ? { runtimeToken }
+      : { candidateAccepted: true }),
     tokenExpiresAt,
     executor: await executorStatus(db, row.workspace, now),
-    notice: runtimeCandidate === null
-      ? "Runtime token is shown once. Store it with user-only permissions."
-      : "Approved runtime credential retained only by the local client.",
+    notice:
+      runtimeCandidate === null
+        ? "Runtime token is shown once. Store it with user-only permissions."
+        : "Approved runtime credential retained only by the local client.",
   };
 }
 
@@ -535,10 +552,23 @@ export async function revokeRuntimeInstallation(
   );
   const result = await db
     .prepare(
-      "UPDATE runtime_installations SET status='revoked',revoked_at=? WHERE workspace=? AND installation_id=? AND status='active'",
+      `UPDATE runtime_installations SET status='revoked',revoked_at=?
+       WHERE workspace=? AND installation_id=? AND status='active'
+         AND NOT EXISTS (SELECT 1 FROM workspace_executors e
+           WHERE e.workspace=runtime_installations.workspace
+             AND e.active_installation_id=runtime_installations.installation_id)`,
     )
     .bind(now, workspace, id)
     .run();
+  if (
+    !result.meta.changes &&
+    (await executorStatus(db, workspace)).activeInstallationId === id
+  )
+    throw new Fault(
+      "RUNTIME_EXECUTOR_ACTIVE",
+      "Executor authority changed before revocation. Review again.",
+      409,
+    );
   requireValue(
     result.meta.changes === 1,
     "RUNTIME_INSTALLATION_NOT_ACTIVE",
@@ -659,8 +689,18 @@ export async function setExecutor(
     recoveryReviewSha256?: string;
   },
   now = Date.now(),
+  reviewedGeneration?: number,
 ) {
   const current = await executorStatus(db, workspace, now);
+  requireValue(
+    reviewedGeneration === undefined ||
+      (Number.isSafeInteger(reviewedGeneration) &&
+        reviewedGeneration >= 1 &&
+        reviewedGeneration === current.authorityGeneration),
+    "RUNTIME_EXECUTOR_REVIEW_CHANGED",
+    "Executor authority changed after review. Preview again.",
+    409,
+  );
   const reason = cleanLabel(input.reason, "Executor transition reason", 240);
   requireValue(
     !(
@@ -696,7 +736,7 @@ export async function setExecutor(
     requireValue(
       input.mode === "local" &&
         input.sourceInstallationId &&
-        input.sourceInstallationId !== targetInstallation &&
+        installationId(input.sourceInstallationId) !== targetInstallation &&
         /^[a-f0-9]{64}$/.test(input.recoveryReviewSha256 || ""),
       "RUNTIME_RECOVERY_REVIEW_REQUIRED",
       "Recovery/migration requires a newly paired target, source installation and exact local review digest.",
@@ -718,54 +758,155 @@ export async function setExecutor(
     );
   }
   const nextGeneration = current.authorityGeneration + 1;
+  // Evaluate the deadline and installation at mutation time, including the time spent in the D1 queue.
   const statement = db
     .prepare(
       `UPDATE workspace_executors
-       SET executor_mode=?,active_installation_id=?,authority_generation=?,
-           lease_expires_at=?,updated_at=?,reason=?,executor_status='active'
-       WHERE workspace=? AND authority_generation=?`,
+       SET executor_mode=?, active_installation_id=?, authority_generation=?,
+           lease_expires_at=CASE WHEN ? IS NULL THEN NULL ELSE MIN(?,(
+             SELECT token_expires_at FROM runtime_installations i
+             WHERE i.workspace=workspace_executors.workspace AND i.installation_id=?)) END,
+           updated_at=?, reason=?, executor_status='active'
+       WHERE workspace=? AND authority_generation=?
+         AND NOT (executor_mode='local' AND executor_status='active' AND
+           COALESCE(lease_expires_at,0)>? AND (?<>'local' OR active_installation_id IS NOT ?))
+         AND (?<>'local' OR (? > unixepoch('subsec')*1000 AND EXISTS(
+            SELECT 1 FROM runtime_installations i WHERE i.workspace=workspace_executors.workspace
+              AND i.installation_id=? AND i.status='active'
+              AND i.token_expires_at>MAX(?,unixepoch('subsec')*1000))))
+         AND NOT EXISTS (SELECT 1 FROM runtime_transitions t WHERE t.workspace=workspace_executors.workspace
+              AND t.generation=?)`,
     )
     .bind(
       input.mode,
       targetInstallation,
       nextGeneration,
-      input.mode === "local" ? now + EXECUTOR_LEASE_MS : null,
+      targetInstallation,
+      now + EXECUTOR_LEASE_MS,
+      targetInstallation,
       now,
       reason,
       workspace,
       current.authorityGeneration,
+      now,
+      input.mode,
+      targetInstallation,
+      input.mode,
+      now + EXECUTOR_LEASE_MS,
+      targetInstallation,
+      now,
+      nextGeneration,
     );
   const statements = [statement];
+  // Only this batch's winning UPDATE may produce a transition. An insert failure must abort it.
   if (recovery)
     statements.push(
       db
         .prepare(
           `INSERT INTO runtime_transitions
-    (workspace,generation,installation_id,source_installation_id,purpose,review_sha256,reviewed_at)
-    SELECT ?,?,?,?,?,?,? FROM workspace_executors WHERE workspace=? AND authority_generation=? AND active_installation_id=?
-    ON CONFLICT(workspace,generation) DO NOTHING`,
+       (workspace,generation,installation_id,source_installation_id,purpose,review_sha256,reviewed_at)
+     SELECT ?,?,?,?,?,?,? WHERE changes()=1`,
         )
         .bind(
           workspace,
           nextGeneration,
           targetInstallation,
-          input.sourceInstallationId!,
+          installationId(input.sourceInstallationId),
           input.purpose!,
           input.recoveryReviewSha256!,
           now,
-          workspace,
-          nextGeneration,
-          targetInstallation,
         ),
     );
   const results = await db.batch(statements);
   requireValue(
-    results[0].meta.changes === 1,
+    results[0].meta.changes === 1 &&
+      (!recovery || results[1].meta.changes === 1),
     "RUNTIME_EXECUTOR_TRANSITION_RACE",
     "Executor authority changed concurrently. Inspect current status and review again.",
     409,
   );
-  return executorStatus(db, workspace, now);
+  const observed = await committedExecutor(
+    db,
+    workspace,
+    nextGeneration,
+    targetInstallation,
+  );
+  requireValue(
+    recovery
+      ? observed.transition?.purpose === input.purpose &&
+          observed.transition?.sourceInstallationId ===
+            installationId(input.sourceInstallationId) &&
+          observed.transition?.reviewSha256 === input.recoveryReviewSha256
+      : !observed.transition,
+    "RUNTIME_EXECUTOR_COMMITTED_READBACK_CHANGED",
+    "Committed transition evidence changed. Inspect current status before continuing.",
+    409,
+  );
+  return observed;
+}
+
+// One joined read avoids mixing a superseded executor with a later credential or receipt.
+async function committedExecutor(
+  db: D1Database,
+  workspace: string,
+  generation: number,
+  target: string | null,
+  tokenHash?: string,
+): Promise<ExecutorState> {
+  const row = await db
+    .prepare(
+      `SELECT e.*, t.purpose,t.source_installation_id,t.review_sha256
+     FROM workspace_executors e
+     LEFT JOIN runtime_installations i ON i.workspace=e.workspace AND i.installation_id=e.active_installation_id
+     LEFT JOIN runtime_transitions t ON t.workspace=e.workspace AND t.generation=e.authority_generation
+       AND t.installation_id=e.active_installation_id
+     WHERE e.workspace=? AND e.authority_generation=? AND e.executor_mode=?
+       AND e.active_installation_id IS ? AND e.executor_status='active'
+       AND (e.executor_mode='hosted' OR (i.status='active' AND (? IS NULL OR i.token_hash=?)
+       AND e.lease_expires_at<=i.token_expires_at AND e.lease_expires_at>unixepoch('subsec')*1000))`,
+    )
+    .bind(
+      workspace,
+      generation,
+      target ? "local" : "hosted",
+      target,
+      tokenHash ?? null,
+      tokenHash ?? null,
+    )
+    .first<any>()
+    .catch(() => {
+      throw new Fault(
+        "RUNTIME_EXECUTOR_COMMITTED_READBACK_UNAVAILABLE",
+        "The update committed. Inspect current authority before continuing.",
+        409,
+      );
+    });
+  requireValue(
+    row,
+    "RUNTIME_EXECUTOR_COMMITTED_READBACK_CHANGED",
+    "The committed executor is no longer current. Inspect status before continuing.",
+    409,
+  );
+  return {
+    workspace,
+    executorMode: row.executor_mode,
+    executorStatus: row.executor_status,
+    authorityGeneration: generation,
+    updatedAt: row.updated_at,
+    reason: row.reason,
+    ...(target
+      ? { activeInstallationId: target, leaseExpiresAt: row.lease_expires_at }
+      : {}),
+    ...(row.purpose
+      ? {
+          transition: {
+            purpose: row.purpose,
+            sourceInstallationId: row.source_installation_id,
+            reviewSha256: row.review_sha256,
+          },
+        }
+      : {}),
+  };
 }
 
 export async function renewExecutorLease(
@@ -782,9 +923,15 @@ export async function renewExecutorLease(
   const result = await db
     .prepare(
       `UPDATE workspace_executors
-       SET lease_expires_at=?,updated_at=?
+       SET lease_expires_at=MIN(MAX(COALESCE(lease_expires_at,0),?),(
+          SELECT token_expires_at FROM runtime_installations i WHERE i.workspace=workspace_executors.workspace
+          AND i.installation_id=workspace_executors.active_installation_id)),
+           updated_at=MAX(updated_at,?)
        WHERE workspace=? AND executor_mode='local' AND executor_status='active'
-         AND active_installation_id=? AND authority_generation=?`,
+         AND active_installation_id=? AND authority_generation=? AND ?>unixepoch('subsec')*1000
+         AND EXISTS(SELECT 1 FROM runtime_installations i WHERE i.workspace=workspace_executors.workspace
+            AND i.installation_id=workspace_executors.active_installation_id AND i.status='active'
+            AND i.token_hash=? AND i.token_expires_at>MAX(?,unixepoch('subsec')*1000))`,
     )
     .bind(
       now + EXECUTOR_LEASE_MS,
@@ -792,6 +939,9 @@ export async function renewExecutorLease(
       auth.workspace,
       auth.installationId,
       generation,
+      now + EXECUTOR_LEASE_MS,
+      auth.tokenHash,
+      now,
     )
     .run();
   requireValue(
@@ -800,7 +950,13 @@ export async function renewExecutorLease(
     "This installation no longer owns the current executor generation.",
     409,
   );
-  return executorStatus(db, auth.workspace, now);
+  return committedExecutor(
+    db,
+    auth.workspace,
+    generation,
+    auth.installationId,
+    auth.tokenHash,
+  );
 }
 
 export async function requireLocalExecutor(

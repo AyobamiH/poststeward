@@ -847,7 +847,7 @@ class ActivationManager:
         if os.environ.get("POSTSTEWARD_REQUIRE_CLOUD_FENCE") == "1":
             try:
                 from ocpf_post.poststeward_cloud import CloudError, activation_executor_proof
-                cloud_executor = activation_executor_proof()
+                cloud_executor = activation_executor_proof(renew=False)
                 if session["mode"] in {"migrate", "recover"}:
                     transition = cloud_executor.get("transition") or {}
                     if (transition.get("purpose") != session["mode"] or
@@ -1008,6 +1008,12 @@ class ActivationManager:
             _fail("activation.review.changed", "Activation review changed")
         if review["status"] == "already_active":
             return review
+        if review.get("cloud_executor"):
+            from ocpf_post.poststeward_cloud import CloudError, activation_executor_proof
+            try:
+                activation_executor_proof(reviewed=review["cloud_executor"])
+            except CloudError as exc:
+                raise ActivationError("activation.cloud_executor.not_ready", str(exc)) from exc
         runtime = Path(review["runtime_root"])
         state = Path(review["state_root"])
         config = Path(review["config_root"])
@@ -1203,6 +1209,10 @@ class ActivationManager:
             state_root=state_root, reason=reason, runtime_root=runtime_root, session_id=session_id
         )
         if review.get("status") == "already_inactive":
+            previous = automation_authority.read(Path(state_root))
+            if (previous.get("status") == "inactive" and previous.get("review_sha256") == expected_sha256):
+                review["services"] = self.services.disarm()
+                review["cloud_fence"] = {"status": "unconfirmed", "attempted": False}
             return review
         if review["review_sha256"] != expected_sha256:
             _fail("deactivation.review.changed", "Deactivation review changed")
@@ -1211,7 +1221,20 @@ class ActivationManager:
             "attempted": False,
             "status": "not_required",
         }
+        state = Path(review["state_root"])
+        marker = automation_authority.deactivate(
+            root=state, review_sha256=review["review_sha256"], reason=review["reason"]
+        )
+        # The marker is closed before touching systemd: even a timer wakeup racing
+        # with disable will fail the unattended wrapper check.
+        observed = self.services.disarm()
+        session, _operation, _installation, _events = self._session_context(review["session_id"])
         if cloud_fence["required"]:
+            self.store.record_evidence_event(
+                session["session_id"], event_type="automation_cloud_fence_pending",
+                payload={"review_sha256": review["review_sha256"], "marker_cutoff_first": True,
+                         "status": "unconfirmed", "provider_replay_attempted": False},
+            )
             cloud_fence["attempted"] = True
             try:
                 from ocpf_post.poststeward_cloud import (
@@ -1219,7 +1242,9 @@ class ActivationManager:
                     deactivate_executor_fence,
                 )
 
-                observed_cloud = deactivate_executor_fence(review["reason"])
+                observed_cloud = deactivate_executor_fence(
+                    review["reason"], expected_fence=review.get("cloud_executor")
+                )
                 cloud_fence.update(
                     {
                         "status": "inactive",
@@ -1246,21 +1271,13 @@ class ActivationManager:
                         "detail": "Cloud executor self-fence could not be confirmed.",
                     }
                 )
-        state = Path(review["state_root"])
-        marker = automation_authority.deactivate(
-            root=state, review_sha256=review["review_sha256"], reason=review["reason"]
-        )
-        # The marker is closed before touching systemd: even a timer wakeup racing
-        # with disable will fail the unattended wrapper check.
-        observed = self.services.disarm()
-        session, _operation, _installation, _events = self._session_context(review["session_id"])
         self.store.record_evidence_event(
             session["session_id"], event_type="automation_deactivated",
             payload={
                 "review_sha256": review["review_sha256"], "reason": review["reason"],
                 "state_root": str(state),
                 "cloud_fence": cloud_fence,
-                "cloud_fence_attempted_before_local_marker": bool(cloud_fence["attempted"]),
+                "cloud_fence_attempted_before_local_marker": False,
                 "marker_cutoff_first": True, "provider_replay_attempted": False,
                 "service_attestation": observed,
                 **({"cloud_executor": review["cloud_executor"]} if "cloud_executor" in review else {}),
@@ -1272,7 +1289,7 @@ class ActivationManager:
             "session": session, "publishing_authority": False, "automation_enabled": False,
             "boundary": (
                 "Unattended automation is deactivated. When cloud coordination is required, the runtime attempts "
-                "to fence its cloud executor generation before closing the local marker; cloud failure never prevents local "
+                "to fence its cloud executor generation after closing the local marker; cloud failure never prevents local "
                 "risk reduction and never promotes hosted execution. Operation identity/history and durable receipts remain current."
             ),
         }

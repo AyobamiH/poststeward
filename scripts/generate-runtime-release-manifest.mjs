@@ -2,6 +2,7 @@
 import { createHash } from "node:crypto";
 import { execFileSync } from "node:child_process";
 import {
+  existsSync,
   mkdirSync,
   readFileSync,
   readdirSync,
@@ -82,6 +83,15 @@ function treeDigest(dir) {
 }
 
 const revision = releaseSha();
+// Detached distribution archives have no Git database. Only the protected
+// checkout can issue renewable metadata. Never infer identity from a parent repo.
+const gitId = (ref) => execFileSync("git", ["rev-parse", "--verify", ref],
+  { encoding: "utf8" }).trim();
+const checkout = existsSync(join(root, ".git")) && gitId("HEAD") === revision;
+if (["staging", "production"].includes(wrangler.vars?.DEPLOY_ENV)) {
+  if (!checkout) throw Error("Release metadata requires the exact deployed checkout.");
+  execFileSync("git", ["diff", "--quiet", "HEAD", "--", "runtime", "public/install.sh"]);
+}
 const provenance = JSON.parse(
   readFileSync(join(runtime, "POSTSTEWARD_RUNTIME_PROVENANCE.json"), "utf8"),
 );
@@ -104,6 +114,7 @@ const manifest = {
   revision,
   runtime_version: "0.28.29",
   runtime_tree_sha256: treeDigest(runtime),
+  ...(checkout ? { runtime_git_tree: gitId("HEAD:runtime") } : {}),
   runtime_source_repository: provenance.source_repository,
   runtime_source_revision: provenance.source_revision,
   runtime_source_tree: provenance.source_tree,

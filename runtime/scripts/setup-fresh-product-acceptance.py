@@ -12,8 +12,10 @@ import os
 from pathlib import Path
 import tempfile
 
-from ocpf_post import product_runtime
-from ocpf_post.setup_engine import SetupEngine
+from unittest.mock import patch
+
+from ocpf_post import poststeward_cloud, product_runtime
+from ocpf_post.setup_engine import SetupEngine, SetupEngineError
 
 ROOT = Path(__file__).resolve().parents[1]
 ACCOUNT_ID = "123456789"
@@ -37,12 +39,19 @@ def main() -> None:
             config = root / "config"
             state = root / "state"
             workspace = root / "setup"
+            # The customer product owns both the runtime roots and its separate
+            # pairing state. Never discover an operator's existing client.
+            os.environ.pop("POSTSTEWARD_RUNTIME_TOKEN", None)
             os.environ.update({
-                "POST_ONCE_CONFIG_DIR": str(config),
-                "POST_ONCE_STATE_DIR": str(state),
-                "POST_ONCE_SETUP_STATE_DIR": str(workspace),
-                "POST_ONCE_RELEASES_DIR": str(root / "releases"),
-                "POST_ONCE_PRODUCT_LINEAGE": product_runtime.PRODUCT_LINEAGE,
+                "XDG_CONFIG_HOME": str(root / "xdg-config"),
+                "XDG_STATE_HOME": str(root / "xdg-state"),
+                "XDG_DATA_HOME": str(root / "xdg-data"),
+                "POSTSTEWARD_RUNTIME_ROOT": str(ROOT),
+                "POSTSTEWARD_RUNTIME_CONFIG_DIR": str(config),
+                "POSTSTEWARD_RUNTIME_STATE_DIR": str(state),
+                "POSTSTEWARD_SETUP_STATE_DIR": str(workspace),
+                "POSTSTEWARD_RELEASES_DIR": str(root / "releases"),
+                "POSTSTEWARD_RUNTIME_LINEAGE": product_runtime.PRODUCT_LINEAGE,
             })
             product_runtime.apply_environment()
 
@@ -122,12 +131,35 @@ def main() -> None:
             if verified["publishing_authority"] or verified["automation_enabled"]:
                 raise RuntimeError("Fresh verification unexpectedly granted automation authority")
 
-            preview = engine.activation_preview(
-                runtime_root=ROOT,
-                state_root=state,
-                config_root=config,
-                service_controller=FakeServices(),
-            )
+            def review():
+                return engine.activation_preview(
+                    runtime_root=ROOT,
+                    state_root=state,
+                    config_root=config,
+                    service_controller=FakeServices(),
+                )
+
+            # A verified project alone grants no execution authority. Exercise
+            # the normal executor validation with an inert binding for preview.
+            with patch.object(poststeward_cloud, "_request", side_effect=AssertionError("unexpected network I/O")):
+                try:
+                    review()
+                except SetupEngineError as exc:
+                    if exc.code != "activation.cloud_executor.not_ready":
+                        raise
+                else:
+                    raise RuntimeError("Unpaired Fresh activation preview was accepted")
+                installation = poststeward_cloud.installation_identity()["installation_id"]
+                binding = {
+                    "schemaVersion": 1, "workspace": "fixture", "installationId": installation,
+                    "executor": {
+                        "workspace": "fixture", "executorMode": "local", "executorStatus": "active",
+                        "activeInstallationId": installation, "authorityGeneration": 1,
+                    },
+                }
+                with patch.object(poststeward_cloud, "bindings", return_value=binding) as read_bindings:
+                    preview = review()
+                    read_bindings.assert_called_once_with(guarded=True, expected_fence=None)
             if preview["status"] != "preview":
                 raise RuntimeError("Fresh activation did not produce a review-only preview")
             if preview["publishing_authority"] or preview["automation_enabled"]:
@@ -146,6 +178,8 @@ def main() -> None:
                 "expected_account_id": ACCOUNT_ID,
                 "provider_identity_match": True,
                 "provider_write_readiness": True,
+                "unpaired_preview_denied": True,
+                "cloud_binding": "fixture",
                 "activation_preview_status": preview["status"],
                 "publishing_authority": preview["publishing_authority"],
                 "automation_enabled": preview["automation_enabled"],

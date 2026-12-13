@@ -1,3 +1,4 @@
+import { recordAdvancedSloEvent } from "./slo-telemetry.ts";
 import { Autonomy, type StandingAdmission } from "./autonomy.ts";
 import { billingPrice } from "./billing-mode.ts";
 import { Preparation, type PreparationOptions } from "./preparation.ts";
@@ -57,6 +58,31 @@ export interface EngineOptions {
   preparationSend?: typeof fetch;
 }
 type Handler = (input: any, actor: Actor) => unknown | Promise<unknown>;
+// The root keeps its historical fingerprint. Each subsequent frozen part
+// needs an independent durable effect and independent provider readback.
+export async function effectPart(
+  delivery: Delivery,
+  publication: FrozenPublication,
+  index: number,
+): Promise<Delivery> {
+  const part = publication.parts[index];
+  requireValue(
+    part && Number.isInteger(index) && index >= 0,
+    "INVALID_PUBLICATION_PART",
+    "Missing frozen part.",
+    409,
+  );
+  return {
+    ...delivery,
+    text: part.text,
+    digest: part.digest,
+    fingerprint:
+      index === 0
+        ? delivery.fingerprint
+        : await digest({ root: delivery.fingerprint, index }),
+  };
+}
+
 export class Engine {
   readonly preparation: Preparation;
   readonly autonomy: Autonomy;
@@ -225,6 +251,7 @@ export class Engine {
       account_disconnect: (i) =>
         this.store.tx(() => {
           const a = this.get<Account>("account:", i.alias);
+          this.store.delete("oauth-attempt:" + a.alias);
           a.active = false;
           a.version++;
           this.store.put("account:" + a.alias, a);
@@ -497,7 +524,10 @@ export class Engine {
         return p;
       },
       engagement_inspect: () => ({
-        checkpoints: this.store.list<import("./engagement-collector.ts").EngagementCheckpoint>("engagement:checkpoint:")
+        checkpoints: this.store
+          .list<import("./engagement-collector.ts").EngagementCheckpoint>(
+            "engagement:checkpoint:",
+          )
           .map(({ claimId, ...checkpoint }) => checkpoint),
         replyEvidenceCount: this.store.list("engagement:reply:").length,
         readOnly: true,
@@ -693,6 +723,7 @@ export class Engine {
         verifiedAt: this.now(),
       };
       this.store.put("account:" + a.alias, a);
+      this.store.delete("oauth-attempt:" + a.alias);
       // Manual replacement must never inherit the previous OAuth refresh grant.
       this.store.delete("oauth:" + a.alias);
       return {
@@ -738,6 +769,7 @@ export class Engine {
       key =
         "operation:" +
         (await digest({ actor: actor.id, key: data.idempotencyKey }));
+    const admittedAt = this.now();
     const prior = this.store.tx(() => {
       const previous = this.store.get<any>(key);
       if (previous) {
@@ -771,12 +803,25 @@ export class Engine {
     }
     try {
       const result = await this.handlers[name](data, actor);
-      this.store.put(key, {
-        hash,
-        status: "complete",
-        result,
-        completedAt: this.now(),
-      });
+      const completedAt = this.now();
+      this.store.put(key, { hash, status: "complete", result, completedAt });
+      // Cached and pending idempotency responses return before this settlement.
+      if (
+        operation.tier === "advanced" &&
+        this.store.get<string>("workspace") === actor.workspace
+      )
+        await recordAdvancedSloEvent(
+          this.env,
+          actor.workspace,
+          "advanced_operation",
+          {
+            dedupeKey: key,
+            evidenceOrigin: "completed_operation",
+            evidenceOutcome: "succeeded",
+            startedAt: admittedAt,
+          },
+          completedAt,
+        );
       return result;
     } catch (e) {
       if (e instanceof Fault)
@@ -813,7 +858,7 @@ export class Engine {
       const part = publication.parts[index];
       const evidence = await this.providers.verify(
         {
-          ...delivery,
+          ...(await effectPart(delivery, publication, index)),
           postId: ids[index],
           text: part.text,
           digest: part.digest,
@@ -1625,7 +1670,7 @@ export class Engine {
             claimUntil: this.now() + 60000,
           });
           const containerId = await this.providers.createContainer(
-            d,
+            await effectPart(d, publication, completedParts),
             credential,
             { text: part.text, ...(replyToId ? { replyToId } : {}) },
           );
@@ -1709,10 +1754,14 @@ export class Engine {
         );
       }
       this.update(d, { phase: "publish", claimUntil: this.now() + 60000 });
-      const published = await this.providers.publish(d, credential, {
-        text: part.text,
-        ...(replyToId ? { replyToId } : {}),
-      });
+      const published = await this.providers.publish(
+        await effectPart(d, publication, completedParts),
+        credential,
+        {
+          text: part.text,
+          ...(replyToId ? { replyToId } : {}),
+        },
+      );
       const current = this.get<Delivery>("delivery:", id);
       if (current.claimId !== claimId) return;
       d = current;
@@ -1731,7 +1780,7 @@ export class Engine {
       try {
         const evidence = await this.providers.verify(
           {
-            ...d,
+            ...(await effectPart(d, publication, completedParts)),
             postId: published.id,
             text: part.text,
             digest: part.digest,
@@ -1807,23 +1856,49 @@ export class Engine {
     }
   }
   private async engagementTick() {
-    if (this.env.DEPLOY_ENV !== "staging" || !this.paid() || !this.options.engagementReader || this.paused()) return;
+    if (
+      this.env.DEPLOY_ENV !== "staging" ||
+      !this.paid() ||
+      !this.options.engagementReader ||
+      this.paused()
+    )
+      return;
     const now = this.now();
     if ((this.store.get<number>("engagement:nextAt") || 0) > now) return;
     const workspace = this.store.get<string>("workspace");
-    if (!workspace || !this.store.list<Profile>("profile:").some((p) => p.enabled)) return;
-    const scopes: EngagementScope[] = this.store.list<Account>("account:")
+    if (
+      !workspace ||
+      !this.store.list<Profile>("profile:").some((p) => p.enabled)
+    )
+      return;
+    const scopes: EngagementScope[] = this.store
+      .list<Account>("account:")
       .filter((account) => account.provider === "threads")
       .map((account) => ({
-        workspace, account: account.alias, provider: "threads" as const,
-        active: account.active, readbackGranted: account.capabilities?.readback === true,
-        rootIds: this.deliveries().filter((d) =>
-          d.account === account.alias && d.provider === "threads" &&
-          d.status === "published_verified" && !!d.postId,
-        ).map((d) => d.postId!),
+        workspace,
+        account: account.alias,
+        provider: "threads" as const,
+        active: account.active,
+        readbackGranted: account.capabilities?.readback === true,
+        rootIds: this.deliveries()
+          .filter(
+            (d) =>
+              d.account === account.alias &&
+              d.provider === "threads" &&
+              d.status === "published_verified" &&
+              !!d.postId,
+          )
+          .map((d) => d.postId!),
       }));
     this.store.tx(() => this.store.put("engagement:nextAt", now + 15 * 60000));
-    await collectEngagement(this.store, workspace, scopes, this.options.engagementReader, now, 20000);
+    await collectEngagement(
+      this.store,
+      workspace,
+      scopes,
+      this.options.engagementReader,
+      now,
+      20000,
+    );
   }
   async tick() {
     await this.autonomy.tick();
@@ -1861,9 +1936,15 @@ export class Engine {
         .filter((p) => p.enabled)
         .flatMap((p) => [p.nextRun, p.nextMetrics]),
     );
-    if (this.env.DEPLOY_ENV === "staging" && this.paid() && this.options.engagementReader &&
-        this.store.list<Profile>("profile:").some((p) => p.enabled))
-      times.push(this.store.get<number>("engagement:nextAt") || this.now() + 15 * 60000);
+    if (
+      this.env.DEPLOY_ENV === "staging" &&
+      this.paid() &&
+      this.options.engagementReader &&
+      this.store.list<Profile>("profile:").some((p) => p.enabled)
+    )
+      times.push(
+        this.store.get<number>("engagement:nextAt") || this.now() + 15 * 60000,
+      );
     if (times.length)
       await this.options.wake(
         Math.max(

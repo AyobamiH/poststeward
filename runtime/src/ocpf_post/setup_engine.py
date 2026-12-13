@@ -1202,6 +1202,7 @@ class SetupEngine:
         expected_identities: list[dict[str, str]],
         *,
         session_id: str | None = None,
+        expected_revision: int | None = None, fresh_review_sha256: str | None = None,
     ) -> dict[str, Any]:
         """Verify one fresh standalone installation without granting authority.
 
@@ -1225,6 +1226,12 @@ class SetupEngine:
             raise SetupEngineError(exc.code, str(exc)) from exc
         if session is None or session["mode"] != "fresh":
             _fail("setup.fresh.session_required", "No fresh setup session exists")
+        if expected_revision is not None or fresh_review_sha256 is not None:
+            if (type(expected_revision) is not int or session["revision"] != expected_revision
+                    or session["stage"] != "configuration_ready" or session["session_id"] != session_id
+                    or not isinstance(fresh_review_sha256, str) or len(fresh_review_sha256) != 64
+                    or any(ch not in "0123456789abcdef" for ch in fresh_review_sha256)):
+                _fail("setup.fresh.review_changed", "The reviewed Fresh setup revision is no longer current")
         if session["stage"] == "verification_ready":
             return self.status(session["session_id"])
         if session["stage"] != "configuration_ready":
@@ -1308,6 +1315,7 @@ class SetupEngine:
                 expected_revision=session["revision"],
                 next_stage="verification_ready",
                 event_payload={
+                    **({"fresh_review_sha256": fresh_review_sha256} if fresh_review_sha256 else {}),
                     "fresh_provider_validation": validation,
                     "provider_readiness": safe_rows,
                     "runtime_project_count": len(projects),

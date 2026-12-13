@@ -414,7 +414,11 @@ class ActivationTests(ActivationFixture):
             proof = {'workspace':'fixture', 'installation_id':'33333333-3333-4333-8333-333333333333',
                      'authority_generation':7, 'transition': {'purpose':'migrate',
                        'reviewSha256':manager.cloud_recovery_review()['recoveryReviewSha256']}}
-            def heartbeat():
+            renewals = []
+            def heartbeat(*, renew=True, reviewed=None):
+                if renew:
+                    self.assertEqual(reviewed, proof)
+                    renewals.append(reviewed)
                 with self.assertRaises(BlockingIOError):
                     with installed_lifecycle.managed_writer_lock(receipt):
                         self.fail('lifecycle admitted during activation preview')
@@ -450,6 +454,9 @@ class ActivationTests(ActivationFixture):
                     self.assertEqual(blocked.exception.code, 'activation.installation.stale')
                 cloud.assert_not_called()
                 preview = manager.preview(**params)
+                with self.assertRaises(ActivationError):
+                    manager.apply(**params, expected_sha256='wrong')
+                self.assertEqual(renewals, [])
                 arm = services.arm
                 def guarded_arm():
                     with self.assertRaises(BlockingIOError):
@@ -459,6 +466,7 @@ class ActivationTests(ActivationFixture):
                 with patch.object(services, 'arm', side_effect=guarded_arm):
                     result = manager.apply(**params, expected_sha256=preview['review_sha256'])
                 self.assertEqual(result['status'], 'active')
+                self.assertEqual(renewals, [proof])
                 self.assertEqual(automation_authority.read(paths['state'])['status'], 'active')
                 with installed_lifecycle.managed_writer_lock(receipt):
                     pass
@@ -520,6 +528,27 @@ class ActivationTests(ActivationFixture):
         }
         with patch("ocpf_post.poststeward_product.time.time", return_value=1800000000):
             self.assertEqual(_compatibility(marker, cloud, REVISION)["status"], "compatible")
+
+        # A real reviewed activation must carry its Cloud identity through to
+        # deactivation. An active response cannot confirm the remote stop.
+        cloud["executor"]["workspace"] = cloud_fence["workspace"]
+        saved = {**cloud_fence, "executor_mode": "local", "runtime_token": "fixture-token",
+                 "origin": "https://poststeward.example"}
+        with (
+            patch.dict(os.environ, {"POSTSTEWARD_REQUIRE_CLOUD_FENCE": "1"}),
+            patch("ocpf_post.poststeward_cloud._read", return_value=saved),
+            patch("ocpf_post.poststeward_cloud._request",
+                  side_effect=[(200, cloud), (200, cloud["executor"])]) as remote,
+        ):
+            review = target.deactivation_preview(runtime_root=ROOT, state_root=state_root,
+                reason="maintenance", service_controller=services)
+            stopped = target.deactivate(runtime_root=ROOT, state_root=state_root,
+                reason="maintenance", expected_sha256=review["review_sha256"], service_controller=services)
+        self.assertEqual(remote.call_count, 2)
+        self.assertEqual(remote.call_args.kwargs["payload"]["authorityGeneration"], 7)
+        self.assertEqual(stopped["cloud_fence"]["status"], "attention")
+        self.assertEqual(stopped["cloud_fence"]["error_code"], "RUNTIME_EXECUTOR_FENCE_UNVERIFIED")
+        self.assertEqual(automation_authority.read(state_root)["status"], "inactive")
 
     def test_deactivation_preserves_history_and_old_parser_compatibility_even_during_outage(self) -> None:
         import importlib.util
@@ -719,7 +748,7 @@ class ActivationTests(ActivationFixture):
         self.assertEqual(reactivated["operation"]["authority_generation"], 2)
         self.assertEqual(automation_authority.read(state_root)["status"], "active")
 
-    def test_deactivation_cloud_self_fence_precedes_local_marker_cutoff(self) -> None:
+    def test_deactivation_local_marker_cutoff_precedes_cloud_self_fence(self) -> None:
         target, _before = self.migration_target()
         state_root = self.root / "target-state"
         config_root = self.root / "target-config"
@@ -740,9 +769,10 @@ class ActivationTests(ActivationFixture):
         )
         observed: list[str] = []
 
-        def cloud_fence(reason: str):
+        def cloud_fence(reason: str, *, expected_fence):
+            self.assertIsNone(expected_fence)
             self.assertEqual(reason, "maintenance")
-            self.assertEqual(automation_authority.read(state_root)["status"], "active")
+            self.assertEqual(automation_authority.read(state_root)["status"], "inactive")
             observed.append("cloud_fenced")
             return {
                 "executorMode": "local",
@@ -819,6 +849,41 @@ class ActivationTests(ActivationFixture):
 
         self.assertEqual(inactive["cloud_fence"]["status"], "attention")
         self.assertTrue(inactive["cloud_fence"]["attempted"])
+        self.assertTrue(services.marker_was_inactive_before_disarm)
+        self.assertEqual(automation_authority.read(state_root)["status"], "inactive")
+
+    def test_missing_cloud_fence_review_closes_local_gate_without_false_success(self) -> None:
+        target, _before = self.migration_target()
+        state_root = self.root / "target-state"
+        config_root = self.root / "target-config"
+        config_root.mkdir()
+        services = MarkerAwareServices(state_root)
+        preview = target.activation_preview(
+            runtime_root=ROOT, state_root=state_root, config_root=config_root,
+            service_controller=services,
+        )
+        target.activate(
+            runtime_root=ROOT, state_root=state_root, config_root=config_root,
+            expected_sha256=preview["review_sha256"], service_controller=services,
+        )
+        off_preview = target.deactivation_preview(
+            runtime_root=ROOT, state_root=state_root, reason="network ambiguity",
+            service_controller=services,
+        )
+        with (
+            patch.dict(os.environ, {"POSTSTEWARD_REQUIRE_CLOUD_FENCE": "1"}),
+            patch("ocpf_post.poststeward_cloud._request") as remote,
+        ):
+            inactive = target.deactivate(
+                runtime_root=ROOT, state_root=state_root, reason="network ambiguity",
+                expected_sha256=off_preview["review_sha256"],
+                service_controller=services,
+            )
+        remote.assert_not_called()
+        self.assertEqual(inactive["status"], "inactive")
+        self.assertEqual(inactive["cloud_fence"]["status"], "attention")
+        self.assertEqual(inactive["cloud_fence"]["error_code"],
+                         "RUNTIME_EXECUTOR_FENCE_REVIEW_REQUIRED")
         self.assertTrue(services.marker_was_inactive_before_disarm)
         self.assertEqual(automation_authority.read(state_root)["status"], "inactive")
 

@@ -9,7 +9,7 @@ export interface RecoveryLocalInvalidation {
   billingReset: boolean;
 }
 
-const marker = "recovery:authority-invalidated";
+const markerPrefix = "recovery:authority-invalidated";
 
 /**
  * A point-in-time restore can resurrect locally stored credentials, automation
@@ -26,7 +26,9 @@ export async function invalidateRestoredAuthority(
   env: Env,
   workspace: string,
   now = Date.now(),
+  attempt?: string,
 ): Promise<RecoveryLocalInvalidation> {
+  const marker = attempt ? markerPrefix + ":" + attempt : markerPrefix;
   if (store.get(marker))
     return {
       accounts: [],

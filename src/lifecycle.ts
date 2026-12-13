@@ -1,4 +1,4 @@
-import { requireValue } from "./common.ts";
+import { requireValue, digest, Fault } from "./common.ts";
 
 export interface WorkspaceDeletion {
   workspace: string;
@@ -84,10 +84,63 @@ export async function beginWorkspaceDeletion(
  * to retry an already-pending deletion. The completed tombstone intentionally
  * remains outside the deleted Durable Object and is never removed by retention.
  */
+const pendingEffects = `SELECT json_group_array(json_array(kind,fingerprint,status,updated_at)) AS snapshot
+ FROM (SELECT 'post' AS kind,fingerprint,status,updated_at FROM external_effects
+       WHERE workspace=?1 AND status IN ('intent','uncertain')
+       UNION ALL SELECT 'container',fingerprint,status,updated_at FROM external_containers
+       WHERE workspace=?1 AND status IN ('intent','uncertain') ORDER BY 1,2)`;
+
+export async function reviewErasure(
+  db: D1Database,
+  workspace: string,
+  disposition?: string,
+) {
+  const pending = await workspaceDeletion(db, workspace);
+  requireValue(
+    pending?.state === "pending",
+    "WORKSPACE_DELETE_NOT_PENDING",
+    "Workspace deletion is not pending.",
+    409,
+  );
+  const snapshot = await db
+    .prepare(pendingEffects)
+    .bind(workspace)
+    .first<string>("snapshot");
+  requireValue(
+    typeof snapshot === "string",
+    "ERASURE_EVIDENCE_UNAVAILABLE",
+    "Unable to check unresolved publications.",
+    503,
+  );
+  const items = JSON.parse(snapshot);
+  requireValue(
+    !items.some((row: unknown[]) => row[2] === "intent"),
+    "RECOVERY_EFFECTS_IN_FLIGHT",
+    "Provider requests remain in flight. Check again before deletion.",
+    409,
+  );
+  if (items.length) {
+    const review = await digest({
+      workspace,
+      requestedAt: pending.requested_at,
+      snapshot,
+    });
+    if (disposition !== review)
+      throw new Fault(
+        "ERASURE_REVIEW_REQUIRED",
+        "Some provider requests have an unknown outcome. Deleting their records cannot undo a post. Check the provider first and never resend an uncertain post.",
+        409,
+        { review, unresolved: items.length },
+      );
+  }
+  return snapshot;
+}
+
 export async function completeWorkspaceDeletion(
   db: D1Database,
   workspace: string,
   now = Date.now(),
+  disposition?: string,
 ) {
   const row = await workspaceDeletion(db, workspace);
   requireValue(
@@ -96,8 +149,18 @@ export async function completeWorkspaceDeletion(
     "Workspace deletion has not been started.",
     409,
   );
+  const snapshot = await reviewErasure(db, workspace, disposition);
   const statements = [
+    db
+      .prepare(
+        `INSERT INTO workspace_erasure_guards(workspace,ready) SELECT ?1, ((${pendingEffects})=?2 AND EXISTS(SELECT 1 FROM workspace_deletions WHERE workspace=?1 AND state='pending'))`,
+      )
+      .bind(workspace, snapshot),
+    db
+      .prepare("DELETE FROM workspace_erasure_guards WHERE workspace=?")
+      .bind(workspace),
     ...[
+      "advanced_slo_events",
       "runtime_commands",
       "runtime_transitions",
       "runtime_pairings",

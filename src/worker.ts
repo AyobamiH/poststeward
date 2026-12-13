@@ -43,6 +43,7 @@ import { invalidateRestoredAuthority } from "./recovery-local.ts";
 import { captureRecoveryBookmarks } from "./recovery-pitr.ts";
 import {
   armRecoveryPlan,
+  releaseRecoveryGate,
   assertRecoveryCanResume,
   prepareRecoveryPlan,
   rearmRecoveryPlanForUndo,
@@ -63,7 +64,6 @@ import {
 import type { Account, Actor, Delivery, Env } from "./types.ts";
 import {
   registerProviderIdentity,
-  removeProviderIdentity,
   threadsDeleteCallback,
   threadsDeleteStatus,
   threadsUninstallCallback,
@@ -230,6 +230,37 @@ export class Workspace extends DurableObject<Env> {
     super(ctx, env);
     this.store = new SQLiteStore(ctx.storage);
   }
+  // Serialise the final local read and the index write, never provider I/O.
+  // Catch inside the gate so an unavailable index does not reset the object.
+  private async exclusive<T>(fn: () => Promise<T>): Promise<T> {
+    const outcome = await this.ctx.blockConcurrencyWhile(async () => {
+      try {
+        return { ok: true as const, value: await fn() };
+      } catch (error) {
+        return { ok: false as const, error };
+      }
+    });
+    if (!outcome.ok) throw outcome.error;
+    return outcome.value;
+  }
+  private async indexCurrent(workspace: string, alias: string) {
+    await this.exclusive(async () => {
+      const current = this.store.get<Account>("account:" + alias);
+      if (current?.active)
+        await registerProviderIdentity(this.env.IDENTITY, {
+          provider: current.provider,
+          identityId: current.identity.id,
+          workspace,
+          alias,
+        });
+      else
+        await this.env.IDENTITY.prepare(
+          "DELETE FROM provider_identity_bindings WHERE workspace=? AND alias=?",
+        )
+          .bind(workspace, alias)
+          .run();
+    });
+  }
   private async wake(at: number) {
     const current = await this.ctx.storage.getAlarm();
     if (current === null || at < current) await this.ctx.storage.setAlarm(at);
@@ -273,12 +304,26 @@ export class Workspace extends DurableObject<Env> {
       billing,
       engagementReader: threadsReplyReader(async (alias) => {
         const account = this.store.get<Account>("account:" + alias);
-        requireValue(account?.active && account.provider === "threads" &&
-          account.capabilities?.readback === true,
-          "THREADS_READ_AUTHORITY_REQUIRED", "Account has no active Threads read authority.", 403);
-        const sealed = await unseal<Credential>(account.secret, credentialRoots(this.env), workspace + ":" + alias);
-        requireValue(typeof sealed.accessToken === "string" && sealed.accessToken.length > 0,
-          "THREADS_READ_AUTHORITY_REQUIRED", "Threads token unavailable.", 403);
+        requireValue(
+          account?.active &&
+            account.provider === "threads" &&
+            account.capabilities?.readback === true,
+          "THREADS_READ_AUTHORITY_REQUIRED",
+          "Account has no active Threads read authority.",
+          403,
+        );
+        const sealed = await unseal<Credential>(
+          account.secret,
+          credentialRoots(this.env),
+          workspace + ":" + alias,
+        );
+        requireValue(
+          typeof sealed.accessToken === "string" &&
+            sealed.accessToken.length > 0,
+          "THREADS_READ_AUTHORITY_REQUIRED",
+          "Threads token unavailable.",
+          403,
+        );
         return sealed.accessToken;
       }),
     });
@@ -443,9 +488,11 @@ export class Workspace extends DurableObject<Env> {
           identityId?: unknown;
           action?: unknown;
           alias?: unknown;
+          requestId: string;
         };
         requireValue(
-          input.provider === "threads" &&
+          /^[a-f0-9]{64}$/.test(input.requestId) &&
+            input.provider === "threads" &&
             typeof input.identityId === "string" &&
             input.identityId.length >= 1 &&
             input.identityId.length <= 256 &&
@@ -457,72 +504,100 @@ export class Workspace extends DurableObject<Env> {
           "Threads callback request is invalid.",
           400,
         );
-        const { engine, oauth } = this.services(data.workspace);
-        const accounts = this.store
-          .list<Account>("account:")
-          .filter(
-            (account) =>
-              account.provider === "threads" &&
-              account.identity.id === input.identityId &&
-              (input.alias === undefined || account.alias === input.alias),
-          );
-        const aliases: string[] = [];
-        for (const account of accounts) {
-          const actor: Actor = {
-            workspace: data.workspace,
-            id: "threads-meta-callback",
-            scopes: ["admin"],
-          };
-          if (account.active)
-            await engine.run(
-              "account_disconnect",
-              {
-                alias: account.alias,
-                idempotencyKey:
-                  "threads-meta-" +
+        return await this.exclusive(async () => {
+          const key = "threads-callback:" + input.requestId;
+          const saved = this.store.get<{
+            aliases: string[];
+            complete: boolean;
+          }>(key);
+          if (saved?.complete)
+            return json({
+              matched: saved.aliases.length,
+              aliases: saved.aliases,
+            });
+          const possible = this.store
+            .list<Account>("account:")
+            .filter(
+              (a) =>
+                a.provider === "threads" && a.identity.id === input.identityId,
+            );
+          const targets = saved?.aliases ?? possible.map((a) => a.alias);
+          if (!saved && targets.length)
+            this.store.put(key, { aliases: targets, complete: false });
+          const accounts = possible.filter((a) => targets.includes(a.alias));
+          if (accounts.length) {
+            const { engine, oauth } = this.services(data.workspace);
+
+            for (const account of accounts) {
+              const actor: Actor = {
+                workspace: data.workspace,
+                id: "threads-meta-callback",
+                scopes: ["admin"],
+              };
+              if (account.active)
+                await engine.run(
+                  "account_disconnect",
+                  {
+                    alias: account.alias,
+                    idempotencyKey:
+                      "threads-meta-" +
+                      (
+                        await digest({
+                          requestId: input.requestId,
+                          action: input.action,
+                          identity: input.identityId,
+                          alias: account.alias,
+                        })
+                      ).slice(0, 32),
+                  },
+                  actor,
+                );
+              this.store.delete("oauth-attempt:" + account.alias);
+              await oauth.afterDisconnect(account.alias);
+
+              if (input.action === "delete") {
+                const tombstone =
+                  "deleted:" +
                   (
                     await digest({
-                      action: input.action,
+                      provider: "threads",
                       identity: input.identityId,
-                      alias: account.alias,
                     })
-                  ).slice(0, 32),
-              },
-              actor,
-            );
-          await oauth.afterDisconnect(account.alias);
-          aliases.push(account.alias);
-          if (input.action === "delete") {
-            const tombstone =
-              "deleted:" +
-              (
-                await digest({
-                  provider: "threads",
-                  identity: input.identityId,
-                })
-              ).slice(0, 24);
-            const current = this.store.get<Account>("account:" + account.alias);
-            if (current) {
-              current.identity = { id: tombstone, username: "deleted" };
-              this.store.put("account:" + account.alias, current);
-            }
-            for (const entry of this.store.entries("delivery:")) {
-              const delivery = entry.value as Delivery;
-              if (
-                delivery.provider === "threads" &&
-                delivery.account === account.alias &&
-                delivery.identity.id === input.identityId
-              ) {
-                delivery.identity = { id: tombstone, username: "deleted" };
-                delete delivery.metrics;
-                delete delivery.postId;
-                delete delivery.url;
-                this.store.put(entry.key, delivery);
+                  ).slice(0, 24);
+                const current = this.store.get<Account>(
+                  "account:" + account.alias,
+                );
+                if (current) {
+                  current.identity = { id: tombstone, username: "deleted" };
+                  this.store.put("account:" + account.alias, current);
+                }
+                for (const entry of this.store.entries("delivery:")) {
+                  const delivery = entry.value as Delivery;
+                  if (
+                    delivery.provider === "threads" &&
+                    delivery.account === account.alias &&
+                    delivery.identity.id === input.identityId
+                  ) {
+                    delivery.identity = { id: tombstone, username: "deleted" };
+                    delete delivery.metrics;
+                    delete delivery.postId;
+                    delete delivery.url;
+                    this.store.put(entry.key, delivery);
+                  }
+                }
               }
             }
           }
-        }
-        return json({ matched: aliases.length, aliases });
+          // Conditional removal protects an alias now owned by a different identity.
+          await this.env.IDENTITY.prepare(
+            "DELETE FROM provider_identity_bindings WHERE provider='threads' AND identity_id=? AND workspace=?",
+          )
+            .bind(input.identityId, data.workspace)
+            .run();
+          if (targets.length)
+            this.store.put(key, { aliases: targets, complete: true });
+          return json({ matched: targets.length, aliases: targets });
+        });
       }
 
       requireValue(
@@ -590,10 +665,18 @@ export class Workspace extends DurableObject<Env> {
           409,
         );
         const storage = this.pitr(true);
+        const restoreNonce = crypto.randomUUID();
+        this.store.put("recovery:before:" + restoreNonce, true);
         const undoBookmark = await storage.onNextSessionRestoreBookmark!(
           plan.target_bookmark,
         );
-        await armRecoveryPlan(this.env.IDENTITY, plan, undoBookmark);
+        await armRecoveryPlan(
+          this.env.IDENTITY,
+          plan,
+          undoBookmark,
+          Date.now(),
+          restoreNonce,
+        );
         this.ctx.abort("Workspace point-in-time recovery armed", {
           retryAlarm: false,
         });
@@ -631,10 +714,18 @@ export class Workspace extends DurableObject<Env> {
           409,
         );
         const storage = this.pitr(true);
+        const restoreNonce = crypto.randomUUID();
+        this.store.put("recovery:before:" + restoreNonce, true);
         const redoBookmark = await storage.onNextSessionRestoreBookmark!(
           plan.undo_bookmark,
         );
-        await rearmRecoveryPlanForUndo(this.env.IDENTITY, plan, redoBookmark);
+        await rearmRecoveryPlanForUndo(
+          this.env.IDENTITY,
+          plan,
+          redoBookmark,
+          Date.now(),
+          restoreNonce,
+        );
         this.ctx.abort("Workspace point-in-time recovery undo armed", {
           retryAlarm: false,
         });
@@ -648,12 +739,35 @@ export class Workspace extends DurableObject<Env> {
           409,
         );
         const storage = this.pitr();
+        const proof = data.input as {
+          id: string;
+          digest: string;
+          restoreNonce: string;
+        };
+        const armed = await requireRecoveryPlan(this.env.IDENTITY, {
+          workspace: data.workspace,
+          actor: data.actor.id,
+          id: proof.id,
+          digest: proof.digest,
+          states: ["armed"],
+        });
+        requireValue(
+          armed.restore_nonce &&
+            proof.restoreNonce === armed.restore_nonce &&
+            !this.store.get("recovery:before:" + proof.restoreNonce),
+          "RECOVERY_RESTORE_NOT_READY",
+          "The pre-restore marker has not been superseded.",
+          409,
+        );
         const invalidated = await invalidateRestoredAuthority(
           this.store,
           this.env,
           data.workspace,
+          Date.now(),
+          proof.restoreNonce,
         );
         return json({
+          restoreNonce: proof.restoreNonce,
           workspacePresent: true,
           currentBookmark: await storage.getCurrentBookmark!(),
           authorityInvalidated: {
@@ -718,6 +832,29 @@ export class Workspace extends DurableObject<Env> {
           "Invalid connection inputs.",
         );
         result = await engine.connect(data.actor, parsed.data);
+        await this.indexCurrent(data.workspace, parsed.data.alias);
+      } else if (path === "/oauth/reserve") {
+        this.ownerOnly(data.actor);
+        const pending = data.input as {
+          alias: string;
+          hash: string;
+          expires: number;
+        };
+        requireValue(
+          !control.quarantined &&
+            /^[A-Za-z0-9_-]{1,100}$/.test(pending.alias) &&
+            /^[a-f0-9]{64}$/.test(pending.hash) &&
+            Number.isSafeInteger(pending.expires) &&
+            pending.expires > Date.now(),
+          "OAUTH_RESERVATION_INVALID",
+          "Could not reserve this connection.",
+          409,
+        );
+        this.store.put("oauth-attempt:" + pending.alias, {
+          hash: pending.hash,
+          expires: pending.expires,
+        });
+        result = { reserved: true };
       } else if (path === "/oauth/connect") {
         requireValue(
           !control.quarantined,
@@ -728,7 +865,15 @@ export class Workspace extends DurableObject<Env> {
         const input = data.input as Parameters<
           ProviderOAuthConnections["connect"]
         >[1];
+        requireValue(
+          typeof input.attempt === "string" &&
+            /^[a-f0-9]{64}$/.test(input.attempt),
+          "OAUTH_STATE_INVALID",
+          "Missing authorisation attempt.",
+          409,
+        );
         result = await oauth.connect(data.actor, input);
+        await this.indexCurrent(data.workspace, input.alias);
       } else if (path === "/oauth/status") {
         requireValue(
           !data.actor.grant && data.actor.scopes.includes("admin"),
@@ -781,7 +926,10 @@ export class Workspace extends DurableObject<Env> {
         result = await engine.run(data.name, data.input, data.actor);
         if (data.name === "account_disconnect") {
           const alias = (data.input as { alias?: unknown })?.alias;
-          if (typeof alias === "string") await oauth.afterDisconnect(alias);
+          if (typeof alias === "string") {
+            await oauth.afterDisconnect(alias);
+            await this.indexCurrent(data.workspace, alias);
+          }
         }
         if (data.name === "schedule_cancel") {
           const cancellation = result as {
@@ -1122,6 +1270,7 @@ async function route(
       "",
       {
         alias: completed.alias,
+        attempt: completed.attempt,
         token: completed.token,
         ...(completed.actorUrn ? { actorUrn: completed.actorUrn } : {}),
       },
@@ -1145,17 +1294,6 @@ async function route(
         },
       );
     }
-    if (
-      value?.account?.provider &&
-      value.account.identity?.id &&
-      value.account.alias
-    )
-      await registerProviderIdentity(env.IDENTITY, {
-        provider: value.account.provider,
-        identityId: value.account.identity.id,
-        workspace: auth.actor.workspace,
-        alias: value.account.alias,
-      });
     return providerOAuthSuccess(provider, completed.returnPath);
   }
   if (path === "/api/runtime/pairing/start" && request.method === "POST") {
@@ -1413,7 +1551,13 @@ async function route(
       return json({
         status: "applied",
         reviewSha256: review.reviewSha256,
-        executor: await setExecutor(env.IDENTITY, auth.actor.workspace, input),
+        executor: await setExecutor(
+          env.IDENTITY,
+          auth.actor.workspace,
+          input,
+          Date.now(),
+          review.current.authorityGeneration,
+        ),
       });
     }
 
@@ -1439,7 +1583,7 @@ async function route(
           "Recovery target must be in the past.",
           400,
         );
-        await setWorkspaceQuarantine(
+        const gate = await setWorkspaceQuarantine(
           env.IDENTITY,
           auth.actor.workspace,
           true,
@@ -1458,6 +1602,7 @@ async function route(
           const plan = await prepareRecoveryPlan(env.IDENTITY, {
             workspace: auth.actor.workspace,
             actor: auth.actor.id,
+            gateNonce: gate.nonce,
             targetTime,
             targetBookmark: bookmarks.targetBookmark,
             preRestoreBookmark: bookmarks.preRestoreBookmark,
@@ -1481,10 +1626,10 @@ async function route(
               !status.plan ||
               !["prepared", "armed"].includes(status.plan.state)
             )
-              await setWorkspaceQuarantine(
+              await releaseRecoveryGate(
                 env.IDENTITY,
                 auth.actor.workspace,
-                false,
+                gate.nonce,
                 "Recovery preparation failed before restore was armed.",
               );
           } catch {
@@ -1548,10 +1693,22 @@ async function route(
           states: ["armed"],
         });
         const probe = await internalValue(
-          await invoke(env, auth.actor, "", {}, "/recovery/probe"),
+          await invoke(
+            env,
+            auth.actor,
+            "",
+            {
+              id: plan.id,
+              digest: plan.digest,
+              restoreNonce: plan.restore_nonce,
+            },
+            "/recovery/probe",
+          ),
         );
         requireValue(
-          probe.workspacePresent === true &&
+          !!plan.restore_nonce &&
+            probe.restoreNonce === plan.restore_nonce &&
+            probe.workspacePresent === true &&
             typeof probe.currentBookmark === "string",
           "RECOVERY_RESTORE_NOT_READY",
           "Recovered workspace is not yet ready for reconciliation.",
@@ -1572,7 +1729,7 @@ async function route(
           auth.actor.workspace,
           input.confirmation,
         );
-        await requireRecoveryPlan(env.IDENTITY, {
+        const plan = await requireRecoveryPlan(env.IDENTITY, {
           id: input.id,
           digest: input.digest,
           workspace: auth.actor.workspace,
@@ -1580,25 +1737,16 @@ async function route(
           states: ["reconciled"],
         });
         await assertRecoveryCanResume(env.IDENTITY, auth.actor.workspace);
-        await setWorkspaceQuarantine(
+        await internalValue(
+          await invoke(env, auth.actor, "", {}, "/recovery/resume"),
+        );
+        await releaseRecoveryGate(
           env.IDENTITY,
           auth.actor.workspace,
-          false,
+          plan.gate_nonce,
           "Recovery reconciled and owner resumed publication.",
+          { id: plan.id, digest: plan.digest, state: "reconciled" },
         );
-        try {
-          await internalValue(
-            await invoke(env, auth.actor, "", {}, "/recovery/resume"),
-          );
-        } catch (error) {
-          await setWorkspaceQuarantine(
-            env.IDENTITY,
-            auth.actor.workspace,
-            true,
-            "Recovery resume failed; publication remains quarantined.",
-          );
-          throw error;
-        }
         return json({
           resumed: true,
           status: await recoveryStatus(env.IDENTITY, auth.actor.workspace),
@@ -1655,7 +1803,7 @@ async function route(
       if (path === "/api/recovery/cancel" && request.method === "POST") {
         demandFreshOwner(owner, Date.now());
         const input = parse(recoveryCancelSchema, await request.json());
-        await requireRecoveryPlan(env.IDENTITY, {
+        const plan = await requireRecoveryPlan(env.IDENTITY, {
           id: input.id,
           digest: input.digest,
           workspace: auth.actor.workspace,
@@ -1664,6 +1812,9 @@ async function route(
           allowExpiredPrepared: true,
         });
         await assertRecoveryCanResume(env.IDENTITY, auth.actor.workspace);
+        await internalValue(
+          await invoke(env, auth.actor, "", {}, "/recovery/resume"),
+        );
         const cancelled = await env.IDENTITY.prepare(
           "UPDATE workspace_recovery_plans SET state='cancelled',updated_at=? WHERE id=? AND workspace=? AND digest=? AND state='prepared'",
         )
@@ -1675,14 +1826,12 @@ async function route(
           "Recovery plan changed before cancellation completed.",
           409,
         );
-        await setWorkspaceQuarantine(
+        await releaseRecoveryGate(
           env.IDENTITY,
           auth.actor.workspace,
-          false,
+          plan.gate_nonce,
           "Prepared recovery cancelled by owner before restore.",
-        );
-        await internalValue(
-          await invoke(env, auth.actor, "", {}, "/recovery/resume"),
+          { id: plan.id, digest: plan.digest, state: "cancelled" },
         );
         return json({
           cancelled: true,
@@ -1715,6 +1864,17 @@ async function route(
         env,
         auth,
         oauthStart[1] as "x" | "threads" | "linkedin",
+        async (alias, hash, expires) => {
+          await internalValue(
+            await invoke(
+              env,
+              auth.actor,
+              "",
+              { alias, hash, expires },
+              "/oauth/reserve",
+            ),
+          );
+        },
       );
     }
     if (path === "/api/connections/oauth/status" && request.method === "GET") {
@@ -1794,13 +1954,6 @@ async function route(
         "/connect",
       );
       const value: any = await response.json();
-      if (response.ok && value?.provider && value.identity?.id && value.alias)
-        await registerProviderIdentity(env.IDENTITY, {
-          provider: value.provider,
-          identityId: value.identity.id,
-          workspace: auth.actor.workspace,
-          alias: value.alias,
-        });
       return json(value, response.status);
     }
     if (path === "/mcp")
@@ -1835,30 +1988,6 @@ async function route(
       const operation = path.slice("/api/operations/".length);
       const input = await request.json();
       const response = await invoke(env, auth.actor, operation, input);
-      if (
-        response.ok &&
-        operation === "account_disconnect" &&
-        typeof (input as { alias?: unknown }).alias === "string"
-      ) {
-        const alias = (input as { alias: string }).alias;
-        const accountsResponse = await invoke(
-          env,
-          auth.actor,
-          "accounts_list",
-          {},
-        );
-        const accounts = accountsResponse.ok
-          ? ((await accountsResponse.json()) as Account[])
-          : [];
-        const account = accounts.find((row) => row.alias === alias);
-        if (account)
-          await removeProviderIdentity(
-            env.IDENTITY,
-            account.provider,
-            auth.actor.workspace,
-            alias,
-          );
-      }
       return response;
     }
     return json(
