@@ -1,3 +1,4 @@
+import { fund } from "./funding-fixture.ts";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import test from "node:test";
@@ -42,6 +43,7 @@ async function seed(db: D1Database) {
       "test",
     )
     .run();
+  await fund(db, workspace, [["grant",await digest("relay-agent-token")],["runtime","33333333-3333-4333-8333-333333333333"]]);
   const agent = "relay-agent-token";
   await db
     .prepare("INSERT INTO grants VALUES (?,?,?,?,?,NULL)")

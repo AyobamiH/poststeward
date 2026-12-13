@@ -1,3 +1,4 @@
+import {enforced} from "./commercial.ts";
 import { z } from "zod";
 import { digest, Fault, requireValue, uid } from "./common.ts";
 import { credentialRoots, seal, unseal } from "./crypto.ts";
@@ -152,6 +153,7 @@ export interface PreparationOptions {
   }>;
   model?: ModelPort;
   send?: typeof fetch;
+  beforeModel?:()=>Promise<void>;
   standingCurrent?: (project: string, revision: number) => void;
   handoff: (input: {
     id: string;
@@ -183,6 +185,7 @@ export class Preparation {
       "Connect this workspace’s own OpenAI or Cloudflare model account first. PostSteward does not use a shared company key or a ChatGPT subscription.",
       409,
     );
+    requireValue(!enforced(this.env)||(value.maxDailyUsd!==null&&value.maxDailyUsd>0),"MODEL_BUDGET_REQUIRED","Set an explicit daily model budget before use.",409);
     return value;
   }
   private day() {
@@ -1007,6 +1010,8 @@ export class Preparation {
             );
             if (!(await remainsCurrent())) return;
             this.assertActor(job.actor, this.connection());
+            await this.options.beforeModel?.();
+            if (!(await remainsCurrent())) return;
             const attempt = this.beginAttempt(job, index, proof);
             try {
               result = await (
@@ -1044,13 +1049,16 @@ export class Preparation {
           const persisted = this.get(job.id);
           job.budget = persisted.budget;
           job.attempts = persisted.attempts;
-        } else
+        } else {
+          await this.options.beforeModel?.();
+          if (!(await remainsCurrent())) return;
           result = await (this.options.model || openAIModel())(
             key.apiKey,
             stage,
             material,
             schema,
           );
+        }
         requireValue(
           result,
           "MODEL_UNAVAILABLE",

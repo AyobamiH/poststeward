@@ -1,6 +1,6 @@
 # PostSteward agent operation reference
 
-Generated from src/operations/catalog.ts. Do not edit by hand.
+Generated from src/operations/catalog.ts. Do not edit by hand. The tier field is a legacy operation category. It grants no service entitlement. The free preview uses sample data. Professional covers reviewed publishing and explicit scheduling. Autonomous adds continuing operation. Live access requires an eligible workspace and provider authorisation. X usage needs separate customer funding.
 
 ## autonomy_request
 

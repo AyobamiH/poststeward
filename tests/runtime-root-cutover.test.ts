@@ -1,3 +1,4 @@
+import { fund } from "./funding-fixture.ts";
 import assert from "node:assert/strict";
 import test from "node:test";
 import { Response as RuntimeResponse } from "miniflare";
@@ -22,6 +23,7 @@ test("Workers cutover preserves account/OAuth/GitHub authority across redeployme
     X_OAUTH_CLIENT_ID: "x-client", X_OAUTH_CLIENT_SECRET: "client-secret" });
   let db = f.db;
   try {
+    await fund(db, workspace, [["owner"]]);
     await db.prepare("INSERT INTO workspace_registry(workspace) VALUES (?)").bind(workspace).run();
     const connect = async (alias: string) => {
       const ns = await f.mf.getDurableObjectNamespace("WORKSPACES");

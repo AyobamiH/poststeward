@@ -1,6 +1,6 @@
 # PostSteward agent guide
 
-Free includes direct reviewed publishing and explicit future scheduling. Advanced uses a configured GBP monthly workspace price when the deployed rollout policy enables it and adds bounded continuing operation around reviewed sources. Payment never grants posting authority by itself. Read `/help.json` and `/readiness.json` for the deployment's actual availability.
+The free preview uses sample data. Professional covers reviewed publishing and explicit scheduling. Autonomous adds continuing operation. Live access requires an eligible workspace and provider authorisation. X usage needs separate customer funding. Check `/help.json` and `/readiness.json` before requesting a quote. Payment alone grants no posting authority.
 
 ## Connect
 

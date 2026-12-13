@@ -103,7 +103,7 @@ test("production uses product copy while staging retains its environment indicat
   );
   assert.match(
     runtimeHeroNote(env({ DEPLOY_ENV: "production", SIGNUP_MODE: "public" })),
-    /Start free with Google/,
+    /Explore the free sample/,
   );
   assert.match(
     runtimeHeroNote(env({ ADVANCED_ENABLED: "true" })),

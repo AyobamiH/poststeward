@@ -197,6 +197,7 @@ export function buildCapacityObservation({ highWater, workerAnalytics, d1Analyti
   const model = pricing?.model || {};
   const pricingEnvelopeSatisfied =
     pricingObserved &&
+    projectedMonthlyRequests > 0 &&
     observedWorkerRequests > 0 &&
     Number.isFinite(Number(model.includedWorkerRequestsPerMonth)) &&
     Number.isFinite(Number(model.includedWorkerCpuMsPerMonth)) &&
@@ -208,6 +209,8 @@ export function buildCapacityObservation({ highWater, workerAnalytics, d1Analyti
     projectedUsage.d1RowsWritten <= Number(model.includedD1RowsWrittenPerMonth);
   const costEvidence = {
     cloudflareObserved: true,
+    pricingBasis: "infrastructure_projection_only",
+    commerciallyValidated: false,
     providerQuotaObserved,
     providerQuotaHeadroomSatisfied,
     alarmWebhookVolumeObserved: true,

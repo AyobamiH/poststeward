@@ -23,9 +23,11 @@ Staging is live at [poststeward-staging.woeinvests.workers.dev](https://poststew
 
 ## Free and Advanced
 
-Free includes verified account routing, immutable campaigns, publish-now dispatch, explicit schedules, cancellation/replacement, durable receipts, export, available on-demand metrics and all agent transports.
+Production registration remains invitation-only. This review branch requires independently funded X allowances, including for readback and local relay. See [commercial controls](docs/commercial-controls.md).
 
-Advanced is priced at USD 5 per workspace/month and adds continuing source monitoring, replenishment, rolling allocation, spacing controls and scheduled metrics. `ADVANCED_ENABLED` remains false until the Advanced product path itself has live source-to-allocation-to-provider/readback-to-metrics evidence and the chosen production controls are accepted. Stripe sandbox acceptance is already preserved and must not be repeated merely to unblock this product test. MPP remains a separate optional gate.
+The existing Free feature set includes verified account routing, immutable campaigns, publish-now dispatch, explicit schedules, cancellation/replacement, durable receipts, export, available on-demand metrics and all agent transports.
+
+The production monthly GBP price remains undecided. The historical USD 5 sandbox price is test data. Advanced adds continuing source monitoring, replenishment, rolling allocation, spacing controls and scheduled metrics. `ADVANCED_ENABLED` remains false until the Advanced product path itself has live source-to-allocation-to-provider/readback-to-metrics evidence and the chosen production controls are accepted. Stripe sandbox acceptance is already preserved and must not be repeated merely to unblock this product test. MPP remains a separate optional gate.
 
 ## Autonomous publishing
 

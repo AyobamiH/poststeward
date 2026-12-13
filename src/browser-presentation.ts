@@ -38,7 +38,7 @@ function safeOrigin(env: Env) {
 }
 export function runtimeHeroNote(env: Env) {
   if (env.DEPLOY_ENV === "production") return env.SIGNUP_MODE === "public"
-    ? "Start free with Google. Connect your accounts and approve what your agents publish."
+    ? "Explore the free sample. Sign in with Google to check workspace eligibility."
     : "Sign in with your approved Google account to open your workspace.";
   const environment = env.DEPLOY_ENV === "production" ? "PRODUCTION" : env.DEPLOY_ENV === "staging" ? "STAGING" : "ENVIRONMENT UNCONFIRMED";
   const access = env.SIGNUP_MODE === "public" ? "PUBLIC SIGNUP" : "OWNER ACCESS RESTRICTED";
@@ -120,7 +120,7 @@ async function presentHtml(request: Request, response: Response, env: Env) {
       e.setInnerContent(price.configured ? new Intl.NumberFormat("en-GB", {style:"currency",currency:price.currency.toUpperCase()}).format(price.amount! / 100) + " per workspace / month" : "GBP · monthly price to be confirmed");
     } });
     rewriter.on(".hero-note", { element(e) { e.setInnerContent(runtimeHeroNote(env)); } });
-    rewriter.on("#advanced-state", { element(e) { e.setInnerContent(env.ADVANCED_ENABLED === "true" ? billingPrice(env).configured ? "Advanced requires confirmed payment and your approval of each automation profile." : "Advanced automation is enabled for entitled workspaces. Purchases open when the GBP monthly price is confirmed." : "Advanced automation is unavailable here. Free publishing and scheduling are available."); } });
+    rewriter.on("#advanced-state", { element(e) { e.setInnerContent(env.ADVANCED_ENABLED === "true" ? billingPrice(env).configured ? "Autonomous requires confirmed payment and your approval of each automation profile." : "Autonomous scheduling is enabled for entitled workspaces. Purchases open when the GBP monthly price is confirmed." : "Autonomous scheduling is unavailable here. Try the free sample without connecting an account."); } });
   }
   if (!path.startsWith("/docs/")) {
     rewriter.on('a[href="/docs/agent-guide.md"]', { element(e) { e.setAttribute("href", "/docs/agent-guide"); } })

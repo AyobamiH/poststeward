@@ -5,7 +5,7 @@ import type {
   PublicationContext,
   Published,
 } from "./providers.ts";
-import type { Delivery, Identity, Provider } from "./types.ts";
+import type { Actor, Delivery, Identity, Provider } from "./types.ts";
 
 export type EffectStatus =
   "intent" | "uncertain" | "created" | "verified" | "unverified";
@@ -67,6 +67,13 @@ function knownNoEffect(error: unknown) {
   return (
     error instanceof Fault &&
     (error.code === "CONTAINER_REQUIRED" ||
+      [
+        "SERVICE_LIMIT",
+        "PROVIDER_FUNDING_REQUIRED",
+        "PROVIDER_FUNDING_UNAVAILABLE",
+        "PROVIDER_TARIFF_UNKNOWN",
+        "PROVIDER_AUTHORITY_INVALID",
+      ].includes(error.code) ||
       /^PROVIDER_HTTP_(400|401|403|404|422)$/.test(error.code))
   );
 }
@@ -198,8 +205,9 @@ export class EffectLedgerProviders implements ProviderAPI {
     provider: Provider,
     credential: Credential,
     actorUrn?: string,
+    initiator?: Actor,
   ): Promise<Identity> {
-    return this.inner.identity(provider, credential, actorUrn);
+    return this.inner.identity(provider, credential, actorUrn, initiator);
   }
   containerStatus(id: string, credential: Credential): Promise<string> {
     return this.inner.containerStatus(id, credential);

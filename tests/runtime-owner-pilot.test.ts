@@ -1,3 +1,4 @@
+import { fund } from "./funding-fixture.ts";
 import assert from "node:assert/strict";
 import test from "node:test";
 import { exportJWK, generateKeyPair, SignJWT } from "jose";
@@ -98,6 +99,7 @@ test("real Workers callback proof, owner approval, durable alarm and independent
   const f = await googleFixture();
   try {
     const auth = await f.signin();
+    await fund(f.db, auth.session.workspace, [["owner"],["background"]]);
     assert.equal(f.tokenExchanges(), 1);
     const status: any = await (await f.call(auth, "/api/pilot/status")).json();
     assert.equal(status.owner.issuer, "https://accounts.google.com"); assert.equal(status.owner.workspace, auth.session.workspace);

@@ -1,3 +1,5 @@
+import {enforced,recordPeriod,revokeCharge,type Plan} from "./commercial.ts";
+import {reconcileAllowance,refreshAllowances} from "./allowance.ts";
 import Stripe from "stripe";
 import { billingConfigured, billingPrice, sandboxBillingEnabled, stripeCredentialAllowed } from "./billing-mode.ts";
 import { Mppx, stripe as machineStripe } from "mppx/server";
@@ -5,6 +7,7 @@ import { addMonth, digest, Fault, json, requireValue, uid } from "./common.ts";
 import type { Actor, Entitlement, Env, Store } from "./types.ts";
 import type { BillingPort } from "./engine.ts";
 export interface Quote {
+  plan?:Plan;
   id: string;
   workspace: string;
   actor: string;
@@ -19,6 +22,8 @@ export interface Quote {
   autoRenew: boolean;
   // Persisted with new quotes so interrupted Checkout retries keep identical parameters.
   integrationIdentifier?: string;
+  // Persist the tax contract so a checkout retry never silently changes its parameters.
+  automaticTax?: true;
 }
 type Attempt = {
   quote: string;
@@ -122,6 +127,12 @@ export class Billing implements BillingPort {
       "BILLING_MAPPING_MISMATCH", "Billing customer mapping requires reconciliation before erasure.", 409);
     const entitlement = this.store.get<Entitlement>("entitlement");
     let checkoutSubscription: string | undefined;
+    if (enforced(this.env)) {
+      const pending = await this.env.IDENTITY.prepare(
+        "SELECT 1 FROM provider_orders WHERE workspace=? AND payment IS NULL AND closed IS NULL LIMIT 1",
+      ).bind(this.workspace).first();
+      requireValue(!pending,"BILLING_DELETE_PENDING","Allow the open usage checkout to expire or settle before erasure.",409);
+    }
     if (!attempt && !customer && !entitlement) return { cleared: true, subscriptions: 0 };
     requireValue(this.stripe && stripeCredentialAllowed(this.env),
       "BILLING_DELETE_PENDING", "Stripe verification is required before billing records can be erased.", 503);
@@ -265,6 +276,7 @@ export class Billing implements BillingPort {
       portalAvailable: Boolean(this.stripe && stripeCredentialAllowed(this.env) && this.store.get("billing:customer")),
       entitlement: this.store.get<Entitlement>("entitlement") || null,
       attempt: this.store.get<Attempt>("billing:attempt") || null,
+      professionalAvailable: Boolean(enforced(this.env)&&billingPrice(this.env).currency==="gbp"&&this.env.PROFESSIONAL_PRICE_ID&&this.env.PROFESSIONAL_PRICE_AMOUNT_PENCE),
       price: billingPrice(this.env),
       methods: {
         checkout: { available: this.available() && !this.recoveryRequired() },
@@ -300,20 +312,25 @@ export class Billing implements BillingPort {
       503,
     );
     const now = Date.now();
-    const price = billingPrice(this.env);
+    const professional=input.plan==="professional";
+    const price = professional?billingPrice({...this.env,STRIPE_PRICE_ID:this.env.PROFESSIONAL_PRICE_ID,ADVANCED_PRICE_AMOUNT_PENCE:this.env.PROFESSIONAL_PRICE_AMOUNT_PENCE}):billingPrice(this.env);
+    requireValue(!professional||(enforced(this.env)&&input.mode==="subscription"&&price.currency==="gbp"&&price.configured&&this.env.PROFESSIONAL_PRICE_ID!==this.env.STRIPE_PRICE_ID),"PLAN_UNAVAILABLE","Professional checkout is not configured.",409);
     const quote: Quote = {
       id: uid(),
       workspace: this.workspace,
       actor: actor.id,
       mode: input.mode,
+      ...(professional?{plan:"professional" as const}:{}),
       amount: price.amount!,
       currency: price.currency as Quote["currency"],
       version: price.currency === "gbp" ? "advanced-gbp-v1" : "advanced-v1",
-      priceId: this.env.STRIPE_PRICE_ID,
+      priceId: professional?this.env.PROFESSIONAL_PRICE_ID:this.env.STRIPE_PRICE_ID,
       start: now,
       end: addMonth(now),
       expires: now + 600000,
       autoRenew: input.mode === "subscription",
+      ...(input.mode === "subscription" && enforced(this.env) && price.currency === "gbp"
+        ? { automaticTax: true as const } : {}),
       ...(input.mode === "subscription"
         ? {
             integrationIdentifier:
@@ -327,7 +344,9 @@ export class Billing implements BillingPort {
     this.store.put("quote:" + quote.id, quote);
     return {
       ...quote,
-      tax: `Total ${quote.currency.toUpperCase()} ${(quote.amount / 100).toFixed(2)}; no additional PostSteward checkout tax or fees.`,
+      tax: quote.automaticTax
+        ? "Stripe calculates applicable tax within this total using your billing address. It saves this address for renewals."
+        : `Total ${quote.currency.toUpperCase()} ${(quote.amount / 100).toFixed(2)}; no additional PostSteward checkout tax or fees.`,
       paymentPath: input.mode === "pass" ? "/payments/" + quote.id : null,
     };
   }
@@ -398,6 +417,10 @@ export class Billing implements BillingPort {
         session: existing.session,
         status: existing.status,
       };
+    requireValue(
+      !enforced(this.env) || q.currency !== "gbp" || q.automaticTax,
+      "QUOTE_EXPIRED", "Request a new tax-inclusive quote.", 409,
+    );
     // All callers, including interrupted retries, use the same Stripe key and parameters.
     const price = await stripe.prices.retrieve(q.priceId || this.env.STRIPE_PRICE_ID!);
     requireValue(
@@ -433,7 +456,12 @@ export class Billing implements BillingPort {
           success_url: this.env.PUBLIC_ORIGIN + "/app?checkout=returned",
           cancel_url: this.env.PUBLIC_ORIGIN + "/app?checkout=cancelled",
           allow_promotion_codes: false,
-          automatic_tax: { enabled: false },
+          automatic_tax: { enabled: q.automaticTax === true },
+          ...(q.automaticTax ? {
+            adaptive_pricing: { enabled: false },
+            billing_address_collection: "required" as const,
+            ...(knownCustomer ? { customer_update: { address: "auto" as const } } : {}),
+          } : {}),
         },
         { idempotencyKey: "checkout:" + this.workspace + ":" + q.id },
       );
@@ -478,6 +506,10 @@ export class Billing implements BillingPort {
     return { url: session.url };
   }
   async reconcile() {
+    await this.reconcileService();
+    if (this.stripe && enforced(this.env)) await refreshAllowances(this.env,this.stripe,this.workspace);
+  }
+  private async reconcileService() {
     if (!this.stripe) return;
     requireValue(stripeCredentialAllowed(this.env), "BILLING_MODE_MISMATCH",
       "Stripe credentials do not match this deployment.", 409);
@@ -604,10 +636,29 @@ export class Billing implements BillingPort {
       !invalid &&
       ["active", "past_due", "canceled"].includes(sub.status)
     ) {
+      // The original USD 5 portal fixture never mints paid service capacity.
+      if (enforced(this.env) && sandboxBillingEnabled(this.env) && expected.currency === "usd") {
+        a.status = "paid";
+        this.store.put("billing:attempt", a);
+        return;
+      }
+      if(enforced(this.env)){
+        requireValue(quoted && sub.metadata.quote===quoted.id && session.customer===sub.customer && invoice.livemode===session.livemode && sub.livemode===session.livemode && session.mode==="subscription" && session.status==="complete" && session.payment_status==="paid","SERVICE_PAYMENT_UNVERIFIED","Lineage of paid workspace could not be confirmed.",409);
+        requireValue(
+          quoted.automaticTax && session.automatic_tax?.enabled === true &&
+          session.automatic_tax.status === "complete" &&
+          session.amount_total === quoted.amount && session.currency === quoted.currency &&
+          sub.automatic_tax?.enabled === true && invoice.automatic_tax?.enabled === true &&
+          invoice.automatic_tax.status === "complete" && invoice.total === quoted.amount,
+          "TAX_UNVERIFIED", "Subscription tax or the inclusive total needs reconciliation.", 409,
+        );
+        await recordPeriod(this.env.IDENTITY,this.workspace,quoted.plan??"autonomous",sub,sub.customer,item,paymentIntents,quoted.amount);
+      }
       const until = Number(item.current_period_end) * 1000;
       if (Number.isFinite(until))
         this.store.put("entitlement", {
           kind: "subscription",
+          ...(quoted?.plan?{plan:quoted.plan}:{}),
           until,
           reference: sub.id,
           customer:
@@ -616,6 +667,7 @@ export class Billing implements BillingPort {
       a.status = "paid";
       this.store.put("billing:attempt", a);
     } else if (invalid) {
+      if(enforced(this.env))for(const pi of paymentIntents)await revokeCharge(this.env.IDENTITY,pi.latest_charge.id);
       const e = this.store.get<Entitlement>("entitlement");
       if (e && e.reference === sub.id) {
         e.revoked = true;
@@ -816,6 +868,15 @@ export async function stripeWebhook(
     400,
   );
   const object = event.data.object as any;
+  // Persist charge reversals before any lookup, including delayed events for older periods.
+  if(enforced(env)&&["charge.refunded","charge.dispute.created","charge.dispute.funds_withdrawn","refund.created","refund.updated"].includes(event.type)){
+    const charge=object.object==="charge"?object.id:object.charge;
+    if(typeof charge==="string")await revokeCharge(env.IDENTITY,charge);
+  }
+  if(object.metadata?.usage_order && object.object==="checkout.session"){
+    await reconcileAllowance(env.IDENTITY,stripe,object.metadata.workspace,object.metadata.usage_order,event.livemode,object.id);
+    return json({received:true});
+  }
   let workspace = object.metadata?.workspace || object.client_reference_id;
   let customer = typeof object.customer === "string" ? object.customer : undefined;
   // Dispute/refund objects can carry only a charge ID, with no customer or workspace.

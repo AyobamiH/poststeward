@@ -672,6 +672,7 @@ export const catalog: Operation[] = [
     ["STATE_WRITE"],
     z.strictObject({
       mode: z.enum(["subscription", "pass"]),
+      plan: z.enum(["professional","autonomous"]).optional(),
       idempotencyKey: key,
     }),
     { mode: "subscription", idempotencyKey: "quote-001" },
@@ -756,6 +757,7 @@ export function describe(o: Operation) {
   const { schema, ...rest } = o;
   return {
     ...rest,
+    tierMeaning: "Legacy operation category only. Check billing_status and workspace permissions for access.",
     inputSchema: z.toJSONSchema(schema),
     annotations: {
       readOnlyHint: o.effects.every((x) => x === "READ_ONLY"),
@@ -773,6 +775,11 @@ export const plans = {
   currency: "gbp",
   free: {
     amount: 0,
+    features: ["sample_preview"],
+  },
+  professional: {
+    name: "Professional",
+    interval: "month",
     features: [
       "publishing",
       "explicit_scheduling",
@@ -783,6 +790,8 @@ export const plans = {
     ],
   },
   advanced: {
+    name: "Autonomous",
+    includes: "professional",
     amount: null,
     priceStatus: "not_configured",
     interval: "month",
@@ -795,6 +804,6 @@ export const plans = {
     ],
   },
   providerCharges:
-    "Provider API charges, where applicable, are separate. X uses the configured PostSteward OAuth application.",
+    "Provider API charges, where applicable, are separate. X requires separate customer funding for provider calls, including readback.",
   overages: "No automatic overage charges.",
 };
