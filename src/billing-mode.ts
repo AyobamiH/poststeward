@@ -47,8 +47,8 @@ export function approvedPublicLaunch(env: Env) {
   return env.DEPLOY_ENV === "production" && env.SIGNUP_MODE === "public" &&
     env.PUBLIC_ORIGIN === "https://app.poststeward.com" &&
     /^[a-f0-9]{40}$/.test(env.RELEASE_SHA || "") && env.PUBLIC_LAUNCH_RELEASE === env.RELEASE_SHA &&
-    env.COMMERCIAL_CONTROLS === "enforced" && env.PUBLIC_WORKSPACE_LIMIT === "100" &&
-    env.PUBLIC_SIGNUPS_PER_HOUR === "10" && env.OIDC_ISSUER === "https://accounts.google.com" &&
+    env.COMMERCIAL_CONTROLS === "enforced" && env.PUBLIC_WORKSPACE_LIMIT === "unlimited" &&
+    env.PUBLIC_SIGNUPS_PER_HOUR === "unlimited" && env.OIDC_ISSUER === "https://accounts.google.com" &&
     env.ADVANCED_ENABLED === "true" && env.ADVANCED_ROLLOUT_MODE === "global" &&
     env.STRIPE_SANDBOX_ENABLED === "false" && env.MPP_ENABLED === "false" &&
     !env.X_ALLOWANCE_PRICE_ID && billingConfigured(env) &&

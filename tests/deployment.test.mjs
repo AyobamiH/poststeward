@@ -154,7 +154,7 @@ test("deployment rejects hostile and ambiguous configuration before touching Clo
   unsafe.vars.MPP_ENABLED = "true";
   assert.throws(() => validateConfiguration(unsafe), /Purchases/);
 });
-test("public admission is production-only, custom-domain-only and fixed to first-100 bounds", () => {
+test("public admission is production-only, custom-domain-only and rejects mixed limits", () => {
   const publicProduction = buildConfiguration(base, {
     ...environment,
     DEPLOY_ENV: "production",
@@ -168,6 +168,16 @@ test("public admission is production-only, custom-domain-only and fixed to first
   assert.equal(publicProduction.vars.PUBLIC_WORKSPACE_LIMIT, "100");
   assert.equal(publicProduction.vars.PUBLIC_SIGNUPS_PER_HOUR, "10");
   assert.equal(publicProduction.workers_dev, false);
+  const open = {
+    ...environment, DEPLOY_ENV: "production", D1_ID: "22222222-2222-4222-8222-222222222222",
+    APP_ORIGIN: "https://app.poststeward.com", SIGNUP_MODE: "public",
+    PUBLIC_WORKSPACE_LIMIT: "unlimited", PUBLIC_SIGNUPS_PER_HOUR: "unlimited",
+  };
+  const uncapped = buildConfiguration(base,open);
+  assert.equal(uncapped.vars.PUBLIC_WORKSPACE_LIMIT, "unlimited");
+  assert.equal(uncapped.vars.PUBLIC_SIGNUPS_PER_HOUR, "unlimited");
+  assert.throws(()=>buildConfiguration(base,{...open,PUBLIC_SIGNUPS_PER_HOUR:"10"}),/unlimited/);
+  assert.throws(()=>buildConfiguration(base,{...open,PUBLIC_WORKSPACE_LIMIT:"100"}),/unlimited/);
 
   assert.throws(
     () =>

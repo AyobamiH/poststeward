@@ -10,7 +10,7 @@ const config = {
   DEPLOY_ENV: "production", PUBLIC_ORIGIN: "https://app.poststeward.com",
   RELEASE_SHA: "a".repeat(40), PUBLIC_LAUNCH_RELEASE: "a".repeat(40),
   COMMERCIAL_CONTROLS: "enforced", SIGNUP_MODE: "public",
-  PUBLIC_WORKSPACE_LIMIT: "100", PUBLIC_SIGNUPS_PER_HOUR: "10",
+  PUBLIC_WORKSPACE_LIMIT: "unlimited", PUBLIC_SIGNUPS_PER_HOUR: "unlimited",
   OIDC_ISSUER: "https://accounts.google.com",
   STRIPE_PRICE_ID: "price_A", PROFESSIONAL_PRICE_ID: "price_P",
   PROFESSIONAL_PRICE_AMOUNT_PENCE: "1200", ADVANCED_PRICE_AMOUNT_PENCE: "2900",
@@ -22,6 +22,7 @@ const config = {
 
 test("public launch needs the approved release and both exact live prices", () => {
   assert.equal(approvedPublicLaunch(config), true);
+  assert.equal(approvedPublicLaunch({...config,PUBLIC_WORKSPACE_LIMIT:"100",PUBLIC_SIGNUPS_PER_HOUR:"10"}),false);
   for (const [key,value] of Object.entries({
     DEPLOY_ENV:"staging", PUBLIC_ORIGIN:"https://other.invalid", RELEASE_SHA:"b".repeat(40),
     PUBLIC_LAUNCH_RELEASE:undefined, COMMERCIAL_CONTROLS:"off", SIGNUP_MODE:"restricted",
@@ -33,7 +34,7 @@ test("public launch needs the approved release and both exact live prices", () =
   })) assert.equal(approvedPublicLaunch({...config,[key]:value}),false,key);
 });
 
-test("D1 bounds new production admissions and preserves the original owner on hold", async t => {
+test("D1 admits more than 100 owners within an hour and preserves existing access on hold", async t => {
   const { db, mf } = await runtime();
   t.after(() => mf.dispose());
   const env = {...config, IDENTITY:db} as Env;
@@ -41,13 +42,14 @@ test("D1 bounds new production admissions and preserves the original owner on ho
   const denied = {...env,PUBLIC_LAUNCH_RELEASE:""};
   await assert.rejects(resolveOwnerPrincipal(denied,"owner",now),{code:"PUBLIC_ADMISSION_ON_HOLD"});
   const original = await resolveOwnerPrincipal(env,"owner",now);
+  await db.prepare("WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<100) INSERT INTO workspace_admissions(workspace,created_at,admission_mode) SELECT 'old-'||i,?,'public' FROM n").bind(now).run();
   const attempts = await Promise.allSettled(Array.from({length:12},(_,i)=>resolveOwnerPrincipal(env,"customer-"+i,now)));
-  assert.equal(attempts.filter(x=>x.status==="fulfilled").length,9);
-  assert.equal(await db.prepare("SELECT count(*) n FROM principals").first("n"),10);
+  assert.equal(attempts.filter(x=>x.status==="fulfilled").length,12);
+  assert.equal(await db.prepare("SELECT count(*) n FROM principals").first("n"),13);
   assert.deepEqual(await resolveOwnerPrincipal(denied,"owner",now),original);
-  await db.prepare("WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<90) INSERT INTO workspace_admissions(workspace,created_at,admission_mode) SELECT 'old-'||i,1,'public' FROM n").run();
-  await assert.rejects(resolveOwnerPrincipal(env,"overflow",now+7200000), {code:"PUBLIC_WORKSPACE_LIMIT_REACHED"});
-  assert.equal(await db.prepare("SELECT count(*) n FROM workspace_admissions").first("n"),100);
+  const repeated = await Promise.all(Array.from({length:5},()=>resolveOwnerPrincipal(env,"same",now)));
+  assert.equal(new Set(repeated.map(x=>x.workspace)).size,1);
+  assert.equal(await db.prepare("SELECT count(*) n FROM workspace_admissions WHERE admission_mode='public'").first("n"),114);
   assert.deepEqual(await resolveOwnerPrincipal(env,"owner",now+7200000),original);
 });
 

@@ -140,8 +140,8 @@ export async function preflightProductionDeploy(
     restrictedSignup: configuration.vars.SIGNUP_MODE === "restricted",
     publicSignup: configuration.vars.SIGNUP_MODE === "public",
     publicAdmission: {
-      workspaceLimit: Number(configuration.vars.PUBLIC_WORKSPACE_LIMIT),
-      signupsPerHour: Number(configuration.vars.PUBLIC_SIGNUPS_PER_HOUR),
+      workspaceLimit: configuration.vars.PUBLIC_WORKSPACE_LIMIT === "unlimited" ? null : Number(configuration.vars.PUBLIC_WORKSPACE_LIMIT),
+      signupsPerHour: configuration.vars.PUBLIC_SIGNUPS_PER_HOUR === "unlimited" ? null : Number(configuration.vars.PUBLIC_SIGNUPS_PER_HOUR),
     },
     advancedDisabled: configuration.vars.ADVANCED_ENABLED !== "true",
     advancedRolloutMode: configuration.vars.ADVANCED_ROLLOUT_MODE,

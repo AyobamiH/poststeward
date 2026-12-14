@@ -178,7 +178,13 @@ test("policy contradictions are visible instead of silently broadening claims", 
   assert.equal(readiness.gates.advanced_rollout.state, "production_ready");
 });
 
-test("public admission bounds fail closed when they drift from the reviewed first-100 policy", () => {
+test("readiness reports uncapped production signup and rejects incomplete configuration", () => {
+  const open = env({SIGNUP_MODE:"public", DEPLOY_ENV:"production", PUBLIC_WORKSPACE_LIMIT:"unlimited", PUBLIC_SIGNUPS_PER_HOUR:"unlimited"});
+  assert.deepEqual(releasePolicyViolations(open),[]);
+  const policy = runtimeCapabilitySnapshot(open).policies;
+  assert.equal(policy.publicWorkspaceLimit, null);
+  assert.equal(policy.publicSignupsPerHour, null);
+  assert.ok(releasePolicyViolations({...open,PUBLIC_WORKSPACE_LIMIT:"100"}).includes("public_admission_bounds_drift"));
   assert.deepEqual(
     releasePolicyViolations(
       env({

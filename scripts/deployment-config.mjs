@@ -308,11 +308,13 @@ export function validateConfiguration(c) {
   const publicWorkspaceLimit = Number(c.vars.PUBLIC_WORKSPACE_LIMIT);
   const publicSignupsPerHour = Number(c.vars.PUBLIC_SIGNUPS_PER_HOUR);
   demand(
-    Number.isInteger(publicWorkspaceLimit) &&
+    (c.vars.SIGNUP_MODE === "public" && environment === "production" &&
+      c.vars.PUBLIC_WORKSPACE_LIMIT === "unlimited" && c.vars.PUBLIC_SIGNUPS_PER_HOUR === "unlimited") ||
+    (Number.isInteger(publicWorkspaceLimit) &&
       publicWorkspaceLimit === 100 &&
       Number.isInteger(publicSignupsPerHour) &&
-      publicSignupsPerHour === 10,
-    "Public admission bounds must remain at the reviewed first-100 and 10-per-hour limits.",
+      publicSignupsPerHour === 10),
+    "Use unlimited production signup or the legacy first-100 and 10-per-hour configuration.",
   );
   if (c.vars.SIGNUP_MODE === "public")
     demand(
