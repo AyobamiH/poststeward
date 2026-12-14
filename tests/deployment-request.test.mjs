@@ -28,11 +28,11 @@ const secretNames = [
   "OPERATIONAL_ALERT_WEBHOOK_TOKEN",
 ];
 
-test("owner-reviewed production request opens bounded public admission through the protected caller", () => {
+test("owner-reviewed production request opens uncapped public admission through the protected caller", () => {
   assert.match(productionRequest, /SIGNUP_MODE: public/);
   assert.match(productionRequest, /signup_mode_request: public/);
-  assert.match(productionRequest, /PUBLIC_WORKSPACE_LIMIT: "100"/);
-  assert.match(productionRequest, /PUBLIC_SIGNUPS_PER_HOUR: "10"/);
+  assert.match(productionRequest, /PUBLIC_WORKSPACE_LIMIT: "unlimited"/);
+  assert.match(productionRequest, /PUBLIC_SIGNUPS_PER_HOUR: "unlimited"/);
   assert.match(productionRequest, /production_deploy_request: true/);
 });
 
