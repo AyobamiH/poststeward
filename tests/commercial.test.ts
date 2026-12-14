@@ -875,3 +875,174 @@ test("future X capacity binds both funded operations to the exact scheduler", as
   await assert.rejects(admission(),missing);
   assert.equal(await db.prepare("SELECT count(*) AS n FROM provider_reservations").first("n"),0);
 });
+
+async function invoiceSnapshot(db: D1Database) {
+  return {
+    period: await db
+      .prepare("SELECT * FROM service_periods WHERE invoice=?")
+      .bind(invoice.id)
+      .first(),
+    charges: (
+      await db
+        .prepare(
+          "SELECT charge,invoice FROM service_charges WHERE invoice=? ORDER BY charge",
+        )
+        .bind(invoice.id)
+        .all()
+    ).results,
+  };
+}
+const alternatePayment = {
+  ...intent,
+  id: "pi_alternate",
+  latest_charge: {
+    ...charge,
+    id: "ch_alternate",
+    payment_intent: "pi_alternate",
+  },
+};
+const alternatePeriod = (db: D1Database) =>
+  recordPeriod(
+    db,
+    w,
+    "professional",
+    sub,
+    charge.customer,
+    item,
+    [alternatePayment],
+    1200,
+  );
+
+for (const preblocked of [false, true]) {
+  test(`rejected alternate charge leaves invoice unchanged (preblocked=${preblocked})`, async (t) => {
+    const { db, mf } = await runtime();
+    t.after(() => mf.dispose());
+    await period(db);
+    await meter(env(db), w, "requests");
+    if (preblocked) await revokeCharge(db, "ch_alternate");
+    const original = await invoiceSnapshot(db);
+    for (let i = 0; i < 2; i++) {
+      await assert.rejects(alternatePeriod(db), {
+        code: "SERVICE_PAYMENT_BLOCKED",
+      });
+      assert.deepEqual(await invoiceSnapshot(db), original);
+    }
+    if (!preblocked) await revokeCharge(db, "ch_alternate");
+    await meter(env(db), w, "requests");
+    await period(db);
+    await revokeCharge(db, charge.id);
+    await assert.rejects(meter(env(db), w, "requests"), denied);
+  });
+}
+
+test("competing first charges leave exactly one valid invoice mapping", async (t) => {
+  const { db, mf } = await runtime();
+  t.after(() => mf.dispose());
+  const results = await Promise.allSettled([period(db), alternatePeriod(db)]);
+  assert.equal(results.filter((r) => r.status === "fulfilled").length, 1);
+  assert.equal(
+    results.filter(
+      (r) =>
+        r.status === "rejected" && r.reason.code === "SERVICE_PAYMENT_BLOCKED",
+    ).length,
+    1,
+  );
+  assert.equal((await invoiceSnapshot(db)).charges.length, 1);
+  await meter(env(db), w, "requests");
+  const first = await db
+    .prepare("SELECT charge FROM service_charges WHERE invoice=?")
+    .bind(invoice.id)
+    .first<{ charge: string }>();
+  await (first?.charge === charge.id ? period(db) : alternatePeriod(db));
+  assert.equal(
+    await db
+      .prepare(
+        "SELECT used FROM service_usage WHERE invoice=? AND meter='requests'",
+      )
+      .bind(invoice.id)
+      .first("used"),
+    1,
+  );
+});
+
+test("a preblocked original charge cannot create a service period", async (t) => {
+  const { db, mf } = await runtime();
+  t.after(() => mf.dispose());
+  await revokeCharge(db, charge.id);
+  await assert.rejects(period(db), { code: "SERVICE_PAYMENT_BLOCKED" });
+  assert.deepEqual(await invoiceSnapshot(db), { period: null, charges: [] });
+});
+
+test("transaction rolls back if a trigger ignores the invoice charge insertion", async (t) => {
+  const { db, mf } = await runtime();
+  t.after(() => mf.dispose());
+  await db
+    .prepare(
+      "CREATE TRIGGER ignore_charge_insert BEFORE INSERT ON service_charges WHEN NEW.charge IS NOT NULL BEGIN SELECT RAISE(IGNORE); END",
+    )
+    .run();
+  try {
+    await assert.rejects(period(db));
+    assert.deepEqual(await invoiceSnapshot(db), { period: null, charges: [] });
+    await assert.rejects(meter(env(db), w, "requests"), denied);
+  } finally {
+    await db.prepare("DROP TRIGGER ignore_charge_insert").run();
+  }
+});
+
+for (const duplicate of [false, true]) {
+  test(`historical ${duplicate ? "duplicate" : "orphan"} invoice linkage fails closed without mutation`, async (t) => {
+    const { db, mf } = await runtime();
+    t.after(() => mf.dispose());
+    await period(db);
+    if (duplicate)
+      await db
+        .prepare("INSERT INTO service_charges VALUES(?,?)")
+        .bind("ch_alternate", invoice.id)
+        .run();
+    else
+      await db
+        .prepare("DELETE FROM service_charges WHERE invoice=?")
+        .bind(invoice.id)
+        .run();
+    const before = await invoiceSnapshot(db);
+    if (duplicate)
+      await assert.rejects(period(db), { code: "SERVICE_PAYMENT_BLOCKED" });
+    else await assert.rejects(period(db));
+    await assert.rejects(meter(env(db), w, "requests"), denied);
+    assert.deepEqual(await invoiceSnapshot(db), before);
+    assert.equal(
+      await db
+        .prepare("SELECT count(*) AS n FROM service_usage WHERE invoice=?")
+        .bind(invoice.id)
+        .first("n"),
+      0,
+    );
+  });
+}
+
+test("invoice lineage lookup uses the additive non-unique index", async (t) => {
+  const { db, mf } = await runtime();
+  t.after(() => mf.dispose());
+  const indexes = (
+    await db
+      .prepare("PRAGMA index_list('service_charges')")
+      .all<{ name: string; unique: number }>()
+  ).results;
+  assert.ok(
+    indexes.some(
+      (i) => i.name === "service_charges_invoice_lookup" && i.unique === 0,
+    ),
+  );
+  const plan = (
+    await db
+      .prepare(
+        "EXPLAIN QUERY PLAN SELECT count(*) FROM service_charges WHERE invoice=?",
+      )
+      .bind(invoice.id)
+      .all<{ detail: string }>()
+  ).results;
+  assert.ok(
+    plan.some((r) => r.detail.includes("service_charges_invoice_lookup")),
+  );
+});

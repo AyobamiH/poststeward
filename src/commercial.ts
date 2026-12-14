@@ -29,6 +29,7 @@ export const currentPeriod = `SELECT p.* FROM service_periods p
  WHERE p.workspace=?1 AND p.starts<=${clock} AND p.ends>${clock} AND p.revoked IS NULL
  AND p.checked BETWEEN ${clock}-7200000 AND ${clock}+60000
  AND NOT EXISTS(SELECT 1 FROM workspace_deletions d WHERE d.workspace=p.workspace)
+ AND 1=(SELECT count(*) FROM service_charges sc WHERE sc.invoice=p.invoice)
  AND NOT EXISTS(SELECT 1 FROM service_charges sc JOIN payment_blocks b USING(charge) WHERE sc.invoice=p.invoice)
  ORDER BY p.starts DESC LIMIT 1`;
 
@@ -153,6 +154,7 @@ export async function recordPeriod(
         `INSERT INTO service_periods(invoice,workspace,subscription,customer,plan,starts,ends,checked)
  SELECT ?1,?2,?3,?4,?5,?6,?7,?8 WHERE NOT EXISTS(SELECT 1 FROM payment_blocks WHERE charge=?9)
  AND NOT EXISTS(SELECT 1 FROM service_charges WHERE charge=?9 AND invoice<>?1)
+ AND NOT EXISTS(SELECT 1 FROM service_charges WHERE invoice=?1 AND charge<>?9)
  AND NOT EXISTS(SELECT 1 FROM workspace_deletions WHERE workspace=?2)
  ON CONFLICT(invoice) DO UPDATE SET checked=excluded.checked WHERE revoked IS NULL
  AND workspace=excluded.workspace AND subscription=excluded.subscription AND customer=excluded.customer
@@ -172,13 +174,22 @@ export async function recordPeriod(
       ),
     db
       .prepare(
-        `INSERT INTO service_charges SELECT ?1,?2 WHERE EXISTS(SELECT 1 FROM service_periods WHERE invoice=?2 AND workspace=?3 AND revoked IS NULL)
+        `INSERT INTO service_charges SELECT ?1,?2 WHERE changes()=1
+ AND EXISTS(SELECT 1 FROM service_periods WHERE invoice=?2 AND workspace=?3 AND revoked IS NULL)
+ AND NOT EXISTS(SELECT 1 FROM payment_blocks WHERE charge=?1)
+ AND NOT EXISTS(SELECT 1 FROM workspace_deletions WHERE workspace=?3)
+ AND NOT EXISTS(SELECT 1 FROM service_charges WHERE invoice=?2 AND charge<>?1)
  ON CONFLICT(charge) DO NOTHING`,
       )
       .bind(charge, invoice.id, workspace),
+    // Transaction assertion: an orphaned period must cause an SQL constraint
+    // error before D1 commits. The NULL insert is unreachable for valid data.
+    db.prepare(
+      "INSERT INTO service_charges(charge,invoice) SELECT NULL,?1 WHERE EXISTS(SELECT 1 FROM service_periods WHERE invoice=?1) AND NOT EXISTS(SELECT 1 FROM service_charges WHERE invoice=?1)",
+    ).bind(invoice.id),
   ]);
   requireValue(
-    out[0].meta.changes === 1,
+    out.length === 3 && out.every(x => x.success) && out[0].meta.changes === 1 && out[2].meta.changes === 0,
     "SERVICE_PAYMENT_BLOCKED",
     "Payment is blocked or already assigned.",
     409,
