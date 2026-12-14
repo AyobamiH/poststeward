@@ -1,7 +1,7 @@
 import {enforced,recordPeriod,revokeCharge,type Plan} from "./commercial.ts";
 import {reconcileAllowance,refreshAllowances} from "./allowance.ts";
 import Stripe from "stripe";
-import { billingConfigured, billingPrice, sandboxBillingEnabled, stripeCredentialAllowed } from "./billing-mode.ts";
+import { billingConfigured, billingPrice, professionalPrice, sandboxBillingEnabled, stripeCredentialAllowed } from "./billing-mode.ts";
 import { Mppx, stripe as machineStripe } from "mppx/server";
 import { addMonth, digest, Fault, json, requireValue, uid } from "./common.ts";
 import type { Actor, Entitlement, Env, Store } from "./types.ts";
@@ -34,6 +34,7 @@ type Attempt = {
   url?: string;
   paymentIntent?: string;
   credentialHash?: string;
+  retried?: boolean;
 };
 export class Billing implements BillingPort {
   private stripe?: Stripe;
@@ -276,7 +277,8 @@ export class Billing implements BillingPort {
       portalAvailable: Boolean(this.stripe && stripeCredentialAllowed(this.env) && this.store.get("billing:customer")),
       entitlement: this.store.get<Entitlement>("entitlement") || null,
       attempt: this.store.get<Attempt>("billing:attempt") || null,
-      professionalAvailable: Boolean(enforced(this.env)&&billingPrice(this.env).currency==="gbp"&&this.env.PROFESSIONAL_PRICE_ID&&this.env.PROFESSIONAL_PRICE_AMOUNT_PENCE),
+      professionalAvailable: professionalPrice(this.env).configured,
+      professionalPrice: professionalPrice(this.env),
       price: billingPrice(this.env),
       methods: {
         checkout: { available: this.available() && !this.recoveryRequired() },
@@ -313,7 +315,7 @@ export class Billing implements BillingPort {
     );
     const now = Date.now();
     const professional=input.plan==="professional";
-    const price = professional?billingPrice({...this.env,STRIPE_PRICE_ID:this.env.PROFESSIONAL_PRICE_ID,ADVANCED_PRICE_AMOUNT_PENCE:this.env.PROFESSIONAL_PRICE_AMOUNT_PENCE}):billingPrice(this.env);
+    const price = professional ? professionalPrice(this.env) : billingPrice(this.env);
     requireValue(!professional||(enforced(this.env)&&input.mode==="subscription"&&price.currency==="gbp"&&price.configured&&this.env.PROFESSIONAL_PRICE_ID!==this.env.STRIPE_PRICE_ID),"PLAN_UNAVAILABLE","Professional checkout is not configured.",409);
     const quote: Quote = {
       id: uid(),
@@ -395,6 +397,16 @@ export class Billing implements BillingPort {
         "Another purchase is pending. Inspect billing status; do not pay again.",
         409,
       );
+      if (q.mode === "subscription") {
+        requireValue(!this.store.get("billing:history:" + q.id) &&
+          !(old?.quote === q.id && old.status === "failed"),
+          "QUOTE_EXPIRED", "Request a new subscription quote.", 409);
+        if (old?.quote === q.id) {
+          const retry = { ...old, retried: true };
+          this.store.put("billing:attempt", retry);
+          return retry;
+        }
+      }
       if (old?.quote === q.id) return old;
       if (old) this.store.put("billing:history:" + old.quote, old);
       const attempt: Attempt = {
@@ -436,6 +448,8 @@ export class Billing implements BillingPort {
       "Stripe Price must match the exact quoted currency and monthly total; GBP prices must include tax.",
       503,
     );
+    // A delayed price lookup must never start a purchase after the quote expires.
+    this.getQuote(q.id, actor, "subscription");
     const attempt = this.claim(q);
     const knownCustomer = this.store.get<string>("billing:customer");
     try {
@@ -473,7 +487,22 @@ export class Billing implements BillingPort {
       attempt.url = session.url || undefined;
       this.store.put("billing:attempt", attempt);
       return { url: session.url, status: "pending", quote: q };
-    } catch {
+    } catch (error) {
+      // Only a definitive first-request rejection can clear the purchase fence.
+      // Never interpret a transport error or a failed retry as evidence of no session.
+      if (error instanceof Stripe.errors.StripeInvalidRequestError &&
+          error.statusCode === 400 && error.requestId && !attempt.retried) {
+        const rejected = this.store.tx(() => {
+          const current = this.store.get<Attempt>("billing:attempt");
+          if (current?.quote !== q.id || current.status !== "pending" || current.retried ||
+              current.session || current.url || current.paymentIntent) return false;
+          this.store.put("billing:attempt", { ...current, status: "failed" });
+          return true;
+        });
+        if (rejected) throw new Fault(
+          "CHECKOUT_REJECTED", "Stripe rejected the checkout request. Contact support before requesting a new quote.", 502,
+        );
+      }
       throw new Fault(
         "CHECKOUT_PENDING_RECONCILIATION",
         "Checkout creation did not return a confirmed result. Inspect billing status before creating another purchase.",
@@ -505,6 +534,35 @@ export class Billing implements BillingPort {
     );
     return { url: session.url };
   }
+  private async reconcileUnsubmittedSandboxAttempt(a: Attempt) {
+    // Restricted test accounts only. Never release a live purchase on negative evidence.
+    if (!this.stripe || !sandboxBillingEnabled(this.env) || a.mode !== "subscription" ||
+        a.session || a.url || a.paymentIntent || !Number.isSafeInteger(a.startedAt)) return;
+    const q = this.store.get<Quote>("quote:" + a.quote);
+    const customer = this.store.get<string>("billing:customer");
+    if (!customer || !q || q.workspace !== this.workspace || q.id !== a.quote ||
+        q.mode !== a.mode || q.automaticTax !== true || !Number.isSafeInteger(q.expires) ||
+        !Number.isSafeInteger(q.start) || a.startedAt < q.start || a.startedAt >= q.expires ||
+        Date.now() < q.expires + 5 * 60_000) return;
+    const mapping = await this.env.IDENTITY.prepare(
+      "SELECT customer FROM stripe_customers WHERE workspace=?",
+    ).bind(this.workspace).first<{customer: string}>();
+    if (mapping?.customer !== customer) return;
+    const subscriptions = await this.stripe.subscriptions.list({ customer, status: "all", limit: 100 });
+    if (subscriptions.has_more !== false || subscriptions.data.some((sub) =>
+      sub.customer !== customer || sub.livemode !== false ||
+      !["canceled", "incomplete_expired"].includes(sub.status) ||
+      !Number.isSafeInteger(sub.created) || sub.created >= Math.floor(a.startedAt / 1000) - 60)) return;
+    this.store.tx(() => {
+      const current = this.store.get<Attempt>("billing:attempt");
+      if (current?.quote !== a.quote || current.status !== "pending" ||
+          current.startedAt !== a.startedAt || current.session || current.url || current.paymentIntent ||
+          this.store.get("billing:customer") !== customer || this.store.get("billing:renewing") ||
+          this.store.get("lifecycle:deleting") || this.recoveryRequired() || this.covered()) return;
+      this.store.put("billing:attempt", { ...current, status: "failed" });
+    });
+  }
+
   async reconcile() {
     await this.reconcileService();
     if (this.stripe && enforced(this.env)) await refreshAllowances(this.env,this.stripe,this.workspace);
@@ -542,7 +600,15 @@ export class Billing implements BillingPort {
           s.client_reference_id === this.workspace &&
           s.metadata?.quote === a.quote,
       );
-      if (!match) return;
+      if (!match) {
+        // A missing session on one page is not evidence of rejection.
+        if (a.status === "pending" && sessions.has_more === false &&
+            !sessions.data.some((s) => s.client_reference_id === this.workspace ||
+              s.metadata?.workspace === this.workspace || s.metadata?.quote === a.quote)) {
+          await this.reconcileUnsubmittedSandboxAttempt(a);
+        }
+        return;
+      }
       a.session = match.id;
       this.store.put("billing:attempt", a);
     }

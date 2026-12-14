@@ -1,5 +1,5 @@
 import { catalog, describe, plans } from "./operations/catalog.ts";
-import { billingPrice } from "./billing-mode.ts";
+import { billingPrice, professionalPrice } from "./billing-mode.ts";
 import type { Env } from "./types.ts";
 export function help(
   env: Pick<
@@ -13,6 +13,9 @@ export function help(
     | "DEPLOY_ENV"
     | "ADVANCED_PRICE_AMOUNT_PENCE"
     | "STRIPE_PRICE_ID"
+    | "COMMERCIAL_CONTROLS"
+    | "PROFESSIONAL_PRICE_ID"
+    | "PROFESSIONAL_PRICE_AMOUNT_PENCE"
   >,
   scope?: string,
 ) {
@@ -45,7 +48,10 @@ export function help(
       authority:
         "Commands bind the current installation/generation and original grant. Claimed commands are never automatically replayed.",
     },
-    plans: { ...plans, currency: billingPrice(env).currency, advanced: { ...plans.advanced, amount: billingPrice(env).amount, priceStatus: billingPrice(env).configured ? "configured" : "not_configured" } },
+    plans: { ...plans, currency: billingPrice(env).currency,
+      professional: { ...plans.professional, amount: professionalPrice(env).amount,
+        priceStatus: professionalPrice(env).configured ? "configured" : "not_configured" },
+      advanced: { ...plans.advanced, amount: billingPrice(env).amount, priceStatus: billingPrice(env).configured ? "configured" : "not_configured" } },
     operations: catalog
       .filter((o) => !scope || o.name.startsWith(scope))
       .map((o) => ({
