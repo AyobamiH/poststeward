@@ -1,22 +1,9 @@
 name: Deploy requested production revision
 run-name: Deploy production revision ${{ github.sha }}
-# Production deployment request: 2026-11-03-local-acceptance-followups
-# Stage and verify the same revision before the production preflight.
-# Footer revision 3d0e9ebaf961e3283217da5ec685f7db9aef3a88 passed exact-source CI.
-# Owner requested the public Tail Wagging credit, postcode and phone on every website.
-# This request preserves the existing admission, billing, provider and runtime configuration.
-# Reviewed 2026-10-08 public discovery release: staging workflow 37777670122 accepted at 377ec357.
-# This file is the only reviewed push-triggered production deployment request.
-# This request opens verified-email Google signup with the existing first-100 and
-# 10-new-signups-per-hour bounds, and removes internal labels from production UI.
-# LinkedIn remains fail-closed until the central Community Management app is approved and configured.
-# Public signup was explicitly requested by the owner on 30 September 2026.
-# Owner requested Advanced availability. GBP amount is undecided: checkout remains unavailable until a live exact Price is configured.
-# MPP and Stripe sandbox remain off; historical operator drill is accepted.
-# It performs a read-only protected-environment preflight before calling the shared deploy workflow.
-# Production uses its own D1, APP_ORIGIN and OIDC. PRODUCTION_CREDENTIAL_MODE may explicitly
-# record temporary reuse of staging credential values. No provider consent, token
-# refresh, publication, payment or recovery effect is requested by deployment.
+# Stage this revision under restricted access before production preflight.
+# Verified Google owners may sign up without workspace or hourly quotas.
+# Live subscriptions require the reviewed release and both inclusive GBP prices.
+# Provider permissions, X funding and machine payments remain unchanged.
 on:
   push:
     branches: [main]
@@ -66,8 +53,8 @@ jobs:
       D1_ID: ${{ vars.D1_ID }}
       APP_ORIGIN: ${{ vars.APP_ORIGIN }}
       SIGNUP_MODE: public
-      PUBLIC_WORKSPACE_LIMIT: "100"
-      PUBLIC_SIGNUPS_PER_HOUR: "10"
+      PUBLIC_WORKSPACE_LIMIT: "unlimited"
+      PUBLIC_SIGNUPS_PER_HOUR: "unlimited"
       OIDC_ISSUER: ${{ vars.OIDC_ISSUER }}
       OIDC_CLIENT_ID: ${{ vars.OIDC_CLIENT_ID }}
       GITHUB_APP_CLIENT_ID: ${{ vars.POSTSTEWARD_GITHUB_APP_CLIENT_ID }}
@@ -80,6 +67,8 @@ jobs:
       STRIPE_SANDBOX_ENABLED: ${{ vars.STRIPE_SANDBOX_ENABLED }}
       STRIPE_SANDBOX_PRICE_ID: ${{ vars.STRIPE_SANDBOX_PRICE_ID }}
       STRIPE_PRICE_ID: ${{ vars.STRIPE_PRICE_ID }}
+      PROFESSIONAL_PRICE_ID: ${{ vars.PROFESSIONAL_PRICE_ID }}
+      PROFESSIONAL_PRICE_AMOUNT_PENCE: ${{ vars.PROFESSIONAL_PRICE_AMOUNT_PENCE }}
       ADVANCED_PRICE_AMOUNT_PENCE: ${{ vars.ADVANCED_PRICE_AMOUNT_PENCE }}
       STRIPE_SECRET_KEY: ${{ secrets.STRIPE_SECRET_KEY }}
       STRIPE_WEBHOOK_SECRET: ${{ secrets.STRIPE_WEBHOOK_SECRET }}
