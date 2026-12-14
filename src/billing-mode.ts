@@ -40,3 +40,19 @@ export function billingConfigured(env: Env) {
   return billingPrice(env).configured && stripeCredentialAllowed(env) &&
     Boolean(env.STRIPE_SECRET_KEY && env.STRIPE_WEBHOOK_SECRET);
 }
+
+/** The protected production approval is bound to one reviewed release.
+ * The deployer separately retrieves both Prices from Stripe before uploading. */
+export function approvedPublicLaunch(env: Env) {
+  return env.DEPLOY_ENV === "production" && env.SIGNUP_MODE === "public" &&
+    env.PUBLIC_ORIGIN === "https://app.poststeward.com" &&
+    /^[a-f0-9]{40}$/.test(env.RELEASE_SHA || "") && env.PUBLIC_LAUNCH_RELEASE === env.RELEASE_SHA &&
+    env.COMMERCIAL_CONTROLS === "enforced" && env.PUBLIC_WORKSPACE_LIMIT === "unlimited" &&
+    env.PUBLIC_SIGNUPS_PER_HOUR === "unlimited" && env.OIDC_ISSUER === "https://accounts.google.com" &&
+    env.ADVANCED_ENABLED === "true" && env.ADVANCED_ROLLOUT_MODE === "global" &&
+    env.STRIPE_SANDBOX_ENABLED === "false" && env.MPP_ENABLED === "false" &&
+    !env.X_ALLOWANCE_PRICE_ID && billingConfigured(env) &&
+    /^whsec_[a-zA-Z0-9_]+$/.test(env.STRIPE_WEBHOOK_SECRET || "") &&
+    /^price_[a-zA-Z0-9_]+$/.test(env.STRIPE_PRICE_ID || "") &&
+    professionalPrice(env).amount === 1200 && billingPrice(env).amount === 2900;
+}

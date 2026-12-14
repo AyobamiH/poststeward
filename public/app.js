@@ -1017,6 +1017,11 @@ $("subscribe").onclick = () =>
         `${q.plan==="professional"?"Professional":"Autonomous"} · ${new Intl.NumberFormat("en-GB", { style: "currency", currency: q.currency.toUpperCase() }).format(q.amount / 100)} per workspace per month. Automatically renews. ${q.tax} Quote expires ${new Date(q.expires).toLocaleString("en-GB")}. `,
       ),
     );
+    if (q.merchantNotice) {
+      const notice = document.createElement("p");
+      notice.textContent = q.merchantNotice;
+      $("quote").append(notice);
+    }
     button($("quote"), "Continue to Stripe", async () => {
       const checkout = await invoke("billing_checkout", {
         quote: q.id,

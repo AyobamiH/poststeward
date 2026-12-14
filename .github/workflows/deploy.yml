@@ -145,8 +145,9 @@ jobs:
       WORKERS_SUBDOMAIN: ${{ vars.WORKERS_SUBDOMAIN }}
       APP_ORIGIN: ${{ vars.APP_ORIGIN }}
       SIGNUP_MODE: ${{ inputs.environment == 'production' && inputs.production_deploy_request == true && inputs.signup_mode_request == 'public' && 'public' || 'restricted' }}
-      PUBLIC_WORKSPACE_LIMIT: "100"
-      PUBLIC_SIGNUPS_PER_HOUR: "10"
+      PUBLIC_LAUNCH_RELEASE: ${{ vars.PUBLIC_LAUNCH_RELEASE }}
+      PUBLIC_WORKSPACE_LIMIT: ${{ inputs.environment == 'production' && inputs.production_deploy_request == true && inputs.signup_mode_request == 'public' && 'unlimited' || '100' }}
+      PUBLIC_SIGNUPS_PER_HOUR: ${{ inputs.environment == 'production' && inputs.production_deploy_request == true && inputs.signup_mode_request == 'public' && 'unlimited' || '10' }}
       OIDC_ISSUER: ${{ vars.OIDC_ISSUER }}
       OIDC_CLIENT_ID: ${{ vars.OIDC_CLIENT_ID }}
       GITHUB_APP_CLIENT_ID: ${{ vars.POSTSTEWARD_GITHUB_APP_CLIENT_ID }}

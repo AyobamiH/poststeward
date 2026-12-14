@@ -24,6 +24,7 @@ export interface Quote {
   integrationIdentifier?: string;
   // Persist the tax contract so a checkout retry never silently changes its parameters.
   automaticTax?: true;
+  merchantNotice?: string;
 }
 type Attempt = {
   quote: string;
@@ -331,6 +332,9 @@ export class Billing implements BillingPort {
       end: addMonth(now),
       expires: now + 600000,
       autoRenew: input.mode === "subscription",
+      // Freeze the customer-facing wording for Stripe idempotent retries.
+      ...(input.mode === "subscription" && this.env.DEPLOY_ENV === "production"
+        ? { merchantNotice: "Your Stripe receipt may show websites-design-factory-on-the-web.com. Your bank statement may show TAILWAGGINGWEBDESIGN." } : {}),
       ...(input.mode === "subscription" && enforced(this.env) && price.currency === "gbp"
         ? { automaticTax: true as const } : {}),
       ...(input.mode === "subscription"
@@ -461,11 +465,12 @@ export class Billing implements BillingPort {
             ? { integration_identifier: q.integrationIdentifier }
             : {}),
           line_items: [{ price: price.id, quantity: 1 }],
+          ...(q.merchantNotice ? { custom_text: { submit: { message: q.merchantNotice } } } : {}),
           ...(knownCustomer ? { customer: knownCustomer } : {}),
           client_reference_id: this.workspace,
-          metadata: { workspace: this.workspace, quote: q.id },
+          metadata: { workspace: this.workspace, quote: q.id, ...(q.merchantNotice ? {application:"poststeward"} : {}) },
           subscription_data: {
-            metadata: { workspace: this.workspace, quote: q.id },
+            metadata: { workspace: this.workspace, quote: q.id, ...(q.merchantNotice ? {application:"poststeward"} : {}) },
           },
           success_url: this.env.PUBLIC_ORIGIN + "/app?checkout=returned",
           cancel_url: this.env.PUBLIC_ORIGIN + "/app?checkout=cancelled",
@@ -889,6 +894,39 @@ export class Billing implements BillingPort {
     );
   }
 }
+// Stripe delivers account-wide events. A client_reference_id or generic
+// workspace field from another product is never a PostSteward identity.
+async function sharedMerchantWorkspace(env: Env, object: any, stripe: Stripe) {
+  if (object.object === "checkout.session" || object.object === "subscription") {
+    if (object.metadata?.application !== "poststeward" || !object.metadata.quote ||
+        !object.metadata.workspace || object.metadata.usage_order) return;
+    if (object.object === "checkout.session" &&
+        object.client_reference_id !== object.metadata.workspace) return;
+    return (await env.IDENTITY.prepare("SELECT workspace FROM principals WHERE workspace=?")
+      .bind(object.metadata.workspace).first<{workspace:string}>())?.workspace;
+  }
+  let customer = object.customer;
+  if (["charge","dispute","refund"].includes(object.object)) {
+    const charge = object.object === "charge" ? object.id : object.charge;
+    if (typeof charge !== "string") return;
+    // A later checkout may have replaced the current customer mapping.
+    const paid = await env.IDENTITY.prepare(
+      "SELECT workspace FROM service_charges JOIN service_periods USING(invoice) WHERE service_charges.charge=? UNION ALL SELECT workspace FROM provider_orders WHERE charge=? LIMIT 1"
+    ).bind(charge,charge).first<{workspace:string}>();
+    if (paid) return paid.workspace;
+    // Reversals can arrive before the period record is written.
+    if (!customer) {
+      const resolved = await stripe.charges.retrieve(charge);
+      requireValue(resolved.livemode && resolved.id === charge,
+        "BILLING_MODE_MISMATCH", "Wrong Stripe charge.", 400);
+      customer = resolved.customer;
+    }
+  } else if (object.object !== "invoice") return;
+  if (typeof customer !== "string") return;
+  return (await env.IDENTITY.prepare("SELECT workspace FROM stripe_customers WHERE customer=?")
+    .bind(customer).first<{workspace:string}>())?.workspace;
+}
+
 export async function stripeWebhook(
   request: Request,
   env: Env,
@@ -934,16 +972,19 @@ export async function stripeWebhook(
     400,
   );
   const object = event.data.object as any;
-  // Persist charge reversals before any lookup, including delayed events for older periods.
+  const shared = env.DEPLOY_ENV === "production";
+  const matched = shared ? await sharedMerchantWorkspace(env, object, stripe) : undefined;
+  if (shared && !matched) return json({ received: true, matched: false });
+  // Persist scoped reversals before reconciliation, including older periods.
   if(enforced(env)&&["charge.refunded","charge.dispute.created","charge.dispute.funds_withdrawn","refund.created","refund.updated"].includes(event.type)){
     const charge=object.object==="charge"?object.id:object.charge;
     if(typeof charge==="string")await revokeCharge(env.IDENTITY,charge);
   }
-  if(object.metadata?.usage_order && object.object==="checkout.session"){
+  if(!shared && object.metadata?.usage_order && object.object==="checkout.session"){
     await reconcileAllowance(env.IDENTITY,stripe,object.metadata.workspace,object.metadata.usage_order,event.livemode,object.id);
     return json({received:true});
   }
-  let workspace = object.metadata?.workspace || object.client_reference_id;
+  let workspace = shared ? matched : object.metadata?.workspace || object.client_reference_id;
   let customer = typeof object.customer === "string" ? object.customer : undefined;
   // Dispute/refund objects can carry only a charge ID, with no customer or workspace.
   // Resolve that signed reference before acknowledging; a failed lookup must be retried.

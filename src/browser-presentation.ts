@@ -1,4 +1,4 @@
-import { billingPrice } from "./billing-mode.ts";
+import { approvedPublicLaunch, billingPrice } from "./billing-mode.ts";
 import type { Env } from "./types.ts";
 import { socialPages, socialPreviewTags, socialImagePath } from "./social-previews.ts";
 
@@ -114,6 +114,17 @@ async function presentHtml(request: Request, response: Response, env: Env) {
     .on(".product-nav", { element(e) { e.setAttribute("aria-label", "Product navigation"); e.setInnerContent(productNavigation(path), { html: true }); } })
     .on(".product-menu-panel", { element(e) { e.setInnerContent(productNavigation(path, true), { html: true }); } })
     .on(".site-footer-links", { element(e) { e.setInnerContent('<a href="/docs/install">Install</a><a href="/docs/agent-guide">Agent guide</a><a href="/docs/operations">Operations</a><a href="/help.json">Machine help</a><a href="/privacy">Privacy</a><a href="/terms">Terms</a><a href="/security">Security</a><a href="/support">Support</a><a href="/status">Status</a>', { html: true }); } });
+  if (approvedPublicLaunch(env)) {
+    const copy = (text: string) => ({ element(e: Element) { e.setInnerContent(text); } });
+    rewriter
+      .on("#registration-status", copy("Sign in with Google to open a workspace. You pay for your own AI account and computer. X actions require separate funding and are unavailable for new purchases. Agents share your workspace limits."))
+      .on("#professional-limits", copy("Review posts, schedule them and inspect delivery receipts. Includes three destinations, 100 publishing attempts and 5,000 workspace actions per month."))
+      .on("#autonomous-limits", copy("Add automatic scheduling, replenishment and scheduled metrics. Includes five destinations, 300 publishing attempts and 15,000 workspace actions per month."))
+      .on("#subscription-label", copy("MONTHLY WORKSPACE PLANS"))
+      .on("#professional-plan", copy("Professional · £12 per month"))
+      .on("#autonomous-plan", copy("Autonomous · £29 per month"))
+      .on("#subscription-terms", copy("Professional costs £12 and Autonomous costs £29 per workspace per month. Both renew monthly until cancelled. Prices include applicable tax calculated by Stripe. Manage renewal in Advanced & billing."));
+  }
   if (home) {
     rewriter.on('[data-plan="advanced"] .plan-price', { element(e) {
       const price = billingPrice(env);

@@ -1,4 +1,5 @@
 import * as oauth from "oauth4webapi";
+import { approvedPublicLaunch } from "./billing-mode.ts";
 import { digest, Fault, json, requireValue, uid } from "./common.ts";
 import { activeOwnerSession, ownerProofStatement } from "./owner-proof.ts";
 import { loginFailure, type LoginStage } from "./login-failure.ts";
@@ -217,21 +218,23 @@ export async function resolveOwnerPrincipal(
   }
 
   requireValue(
-    env.DEPLOY_ENV !== "production" || env.SIGNUP_MODE === "restricted",
+    env.DEPLOY_ENV !== "production" || env.SIGNUP_MODE === "restricted" || approvedPublicLaunch(env),
     "PUBLIC_ADMISSION_ON_HOLD",
-    "New public workspaces are on hold pending commercial approval.",
+    "New workspaces are temporarily unavailable. Please try again later.",
     403,
   );
   const workspace = uid();
-  if (env.SIGNUP_MODE !== "public") {
+  // Approved production signups need no table scan or shared quota.
+  const unlimited = approvedPublicLaunch(env);
+  if (env.SIGNUP_MODE !== "public" || unlimited) {
     await env.IDENTITY.batch([
       env.IDENTITY.prepare(
         "INSERT INTO principals(subject,workspace,created_at) VALUES (?,?,?) ON CONFLICT(subject) DO NOTHING",
       ).bind(subject, workspace, now),
       env.IDENTITY.prepare(
         `INSERT OR IGNORE INTO workspace_admissions(workspace,created_at,admission_mode)
-         SELECT workspace,created_at,'restricted' FROM principals WHERE subject=?`,
-      ).bind(subject),
+         SELECT workspace,created_at,? FROM principals WHERE subject=?`,
+      ).bind(unlimited ? 'public' : 'restricted', subject),
     ]);
   } else {
     const workspaceLimit = publicAdmissionLimit(
@@ -273,7 +276,7 @@ export async function resolveOwnerPrincipal(
     .first<{ workspace: string }>();
   if (principal) return principal;
 
-  if (env.SIGNUP_MODE === "public") {
+  if (env.SIGNUP_MODE === "public" && !unlimited) {
     const workspaceLimit = publicAdmissionLimit(
       env.PUBLIC_WORKSPACE_LIMIT,
       "PUBLIC_WORKSPACE_LIMIT",

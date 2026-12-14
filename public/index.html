@@ -339,7 +339,7 @@ Authorization: Bearer &lt;scoped-agent-token&gt;
             <p class="eyebrow">PREVIEW AND WORKSPACE PLANS</p>
             <h2 id="plans-title">Choose how much to automate</h2>
           </div>
-          <p>Registration is restricted while we validate operating costs. You pay for your own AI account and local computer. X actions require separately funded permissions. Agents share your workspace limits.</p>
+          <p id="registration-status">Registration is restricted while we validate operating costs. You pay for your own AI account and local computer. X actions require separately funded permissions. Agents share your workspace limits.</p>
         </div>
         <div class="plans organised">
           <article data-plan="free">
@@ -351,11 +351,11 @@ Authorization: Bearer &lt;scoped-agent-token&gt;
             <details><summary>3. Read the sample receipt</summary><p>Illustration only · SAMPLE-01 · provider text matches approved copy. If the result were uncertain, the next step would be to check the original attempt before sending anything else.</p></details>
           </article>
           <article data-plan="advanced">
-            <span class="plan-chip">PAID WORKSPACES · UNDER REVIEW</span>
-            <h2>Professional</h2>
-            <p class="plan-copy">Review content, schedule it explicitly and inspect receipts. Proposed limits include three destinations, 100 publishing attempts and 5,000 workspace actions per month.</p>
-            <h2>Autonomous</h2>
-            <p class="plan-copy">Add automatic scheduling, stock replenishment and scheduled metrics. Proposed limits include five destinations, 300 publishing attempts, 15,000 workspace actions and two monitored sources checked at most every four hours.</p>
+            <span id="subscription-label" class="plan-chip">PAID WORKSPACES · UNDER REVIEW</span>
+            <h2 id="professional-plan">Professional</h2>
+            <p id="professional-limits" class="plan-copy">Review content, schedule it explicitly and inspect receipts. Proposed limits include three destinations, 100 publishing attempts and 5,000 workspace actions per month.</p>
+            <h2 id="autonomous-plan">Autonomous</h2>
+            <p id="autonomous-limits" class="plan-copy">Add automatic scheduling, stock replenishment and scheduled metrics. Proposed limits include five destinations, 300 publishing attempts, 15,000 workspace actions and two monitored sources checked at most every four hours.</p>
             <p id="advanced-state" class="muted">Monthly GBP prices are awaiting validation. No automatic usage top-ups.</p>
             <a href="/app#advanced">Manage an existing workspace →</a>
           </article>

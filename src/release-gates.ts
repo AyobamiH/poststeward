@@ -215,7 +215,7 @@ export const releaseGateDefinitions: readonly ReleaseGateDefinition[] = [
     scope: "public_launch",
     blocking: false,
     summary:
-      "Owner-authorized public Google signup is approved with verified-email admission, a first-100 workspace cap and 10 new signups per hour. Existing production infrastructure and operator-drill evidence is accepted; distributed-runtime provider acceptance remains separate.",
+      "Public Google signup requires a verified email. The approved production release has no workspace or hourly signup cap. Check the running release for current availability.",
     evidence: [
       "docs/public-launch-2026-09-30.md",
       "actions/35440165248",
@@ -345,8 +345,8 @@ export function runtimeCapabilitySnapshot(env: Env) {
     ),
     policies: {
       signupMode: env.SIGNUP_MODE,
-      publicWorkspaceLimit: Number(env.PUBLIC_WORKSPACE_LIMIT || "0"),
-      publicSignupsPerHour: Number(env.PUBLIC_SIGNUPS_PER_HOUR || "0"),
+      publicWorkspaceLimit: env.PUBLIC_WORKSPACE_LIMIT === "unlimited" ? null : Number(env.PUBLIC_WORKSPACE_LIMIT || "0"),
+      publicSignupsPerHour: env.PUBLIC_SIGNUPS_PER_HOUR === "unlimited" ? null : Number(env.PUBLIC_SIGNUPS_PER_HOUR || "0"),
       advancedEnabled: env.ADVANCED_ENABLED === "true",
       advancedRolloutMode: rolloutMode(env),
       advancedCanaryBps: rolloutBps(env),
@@ -375,6 +375,7 @@ export function releasePolicyViolations(env: Env) {
     violations.push("public_signup_environment_invalid");
   if (
     runtime.policies.signupMode === "public" &&
+    !(env.PUBLIC_WORKSPACE_LIMIT === "unlimited" && env.PUBLIC_SIGNUPS_PER_HOUR === "unlimited") &&
     (runtime.policies.publicWorkspaceLimit !== 100 ||
       runtime.policies.publicSignupsPerHour !== 10)
   )
