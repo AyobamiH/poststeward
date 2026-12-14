@@ -716,6 +716,8 @@ test("both live plans disclose the invoice name and card descriptor before payme
     const restarted = new Billing(h.store,h.env,owner.workspace,h.client);
     await restarted.checkout({quote:q.id},owner);
     assert.equal(h.calls[0].p.custom_text.submit.message,q.merchantNotice);
+    assert.equal(h.calls[0].p.metadata.application,"poststeward");
+    assert.deepEqual(h.calls[0].p.subscription_data.metadata,h.calls[0].p.metadata);
     assert.equal(h.calls[0].p.automatic_tax.enabled,true);
     assert.deepEqual(h.calls[1],h.calls[0]);
   }

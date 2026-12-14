@@ -68,3 +68,44 @@ test("the public Worker renders both GBP prices and keeps the restricted offer s
   await reconfigure({SIGNUP_MODE:"restricted"});
   assert.match(await page("/"),/Registration is restricted/);
 });
+
+import { createHmac } from "node:crypto";
+import { stripeWebhook } from "../src/billing.ts";
+
+test("shared live merchant ignores other products and reconciles only PostSteward workspaces", async t => {
+  const { db, mf } = await runtime();
+  t.after(() => mf.dispose());
+  const workspace = crypto.randomUUID();
+  await db.prepare("INSERT INTO principals(subject,workspace,created_at) VALUES(?,?,1)").bind("owner",workspace).run();
+  await db.prepare("INSERT INTO stripe_customers(customer,workspace) VALUES(?,?)").bind("cus_here",workspace).run();
+  const calls:string[] = [];
+  const env = {...config,IDENTITY:db,WORKSPACES:{
+    idFromName:(id:string)=>id, get:(id:string)=>({fetch:async()=>{calls.push(id);return new Response("ok");}})
+  }} as unknown as Env;
+  async function deliver(id:string,type:string,object:unknown) {
+    const now = Math.floor(Date.now()/1000);
+    const body = JSON.stringify({id,type,livemode:true,data:{object}});
+    const signature = createHmac("sha256",config.STRIPE_WEBHOOK_SECRET!).update(now+"."+body).digest("hex");
+    const result = await stripeWebhook(new Request("https://app.poststeward.com/webhooks/stripe",{
+      method:"POST",body,headers:{"stripe-signature":"t="+now+",v1="+signature}
+    }),env);
+    return await result.json() as {matched?:boolean, duplicate?:boolean};
+  }
+  const checkout={object:"checkout.session",client_reference_id:workspace,metadata:{workspace,quote:"q"}};
+  const tag={...checkout.metadata,application:"poststeward"};
+  const completed="checkout.session.completed";
+  assert.equal((await deliver("evt_other",completed,checkout)).matched,false);
+  assert.equal((await deliver("evt_order",completed,{...checkout,metadata:{...tag,usage_order:"other"}})).matched,false);
+  assert.equal((await deliver("evt_unbound",completed,{...checkout,metadata:tag,client_reference_id:"other"})).matched,false);
+  assert.equal((await deliver("evt_foreign","invoice.paid",{object:"invoice",customer:"cus_other",metadata:{workspace}})).matched,false);
+  assert.equal((await deliver("evt_unpaid","charge.refunded",{object:"charge",id:"ch_other",customer:"cus_other"})).matched,false);
+  assert.equal(await db.prepare("SELECT count(*) n FROM payment_blocks").first("n"),0);
+  assert.equal(await db.prepare("SELECT count(*) n FROM stripe_events").first("n"),0);
+  assert.equal(calls.length,0);
+  await deliver("evt_ours",completed,{...checkout,metadata:tag});
+  assert.equal((await deliver("evt_ours",completed,{...checkout,metadata:tag})).duplicate,true);
+  await deliver("evt_renew","invoice.paid",{object:"invoice",customer:"cus_here"});
+  await deliver("evt_refund","charge.refunded",{object:"charge",id:"ch_here",customer:"cus_here"});
+  assert.deepEqual(calls,[workspace,workspace,workspace]);
+  assert.equal(await db.prepare("SELECT charge FROM payment_blocks").first("charge"),"ch_here");
+});
