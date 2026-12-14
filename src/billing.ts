@@ -24,6 +24,7 @@ export interface Quote {
   integrationIdentifier?: string;
   // Persist the tax contract so a checkout retry never silently changes its parameters.
   automaticTax?: true;
+  merchantNotice?: string;
 }
 type Attempt = {
   quote: string;
@@ -331,6 +332,9 @@ export class Billing implements BillingPort {
       end: addMonth(now),
       expires: now + 600000,
       autoRenew: input.mode === "subscription",
+      // Freeze the customer-facing wording for Stripe idempotent retries.
+      ...(input.mode === "subscription" && this.env.DEPLOY_ENV === "production"
+        ? { merchantNotice: "Your Stripe receipt may show websites-design-factory-on-the-web.com. Your bank statement may show TAILWAGGINGWEBDESIGN." } : {}),
       ...(input.mode === "subscription" && enforced(this.env) && price.currency === "gbp"
         ? { automaticTax: true as const } : {}),
       ...(input.mode === "subscription"
@@ -461,6 +465,7 @@ export class Billing implements BillingPort {
             ? { integration_identifier: q.integrationIdentifier }
             : {}),
           line_items: [{ price: price.id, quantity: 1 }],
+          ...(q.merchantNotice ? { custom_text: { submit: { message: q.merchantNotice } } } : {}),
           ...(knownCustomer ? { customer: knownCustomer } : {}),
           client_reference_id: this.workspace,
           metadata: { workspace: this.workspace, quote: q.id },

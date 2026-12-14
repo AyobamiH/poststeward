@@ -391,6 +391,7 @@ test("pre-upgrade quotes keep their original Checkout parameters on retry", asyn
   await h.billing.checkout({ quote: q.id }, owner);
   assert.equal(h.calls.length, 1);
   assert.equal(Object.hasOwn(h.calls[0].p, "integration_identifier"), false);
+  assert.equal(Object.hasOwn(h.calls[0].p, "custom_text"), false);
   assert.equal(h.calls[0].o.idempotencyKey, "checkout:" + owner.workspace + ":" + q.id);
 });
 
@@ -690,4 +691,32 @@ test("an ambiguous first submission remains pending through an invalid-request r
   };
   await assert.rejects(h.billing.checkout({quote:q.id},owner),{code:"CHECKOUT_PENDING_RECONCILIATION"});
   assert.equal(h.store.get<any>("billing:attempt").status,"pending");
+});
+
+test("both live plans disclose the invoice name and card descriptor before payment and across retries", async () => {
+  for (const plan of ["professional","autonomous"]) {
+    const h = setup();
+    Object.assign(h.env, {
+      DEPLOY_ENV:"production", COMMERCIAL_CONTROLS:"enforced", MPP_ENABLED:"false",
+      STRIPE_SECRET_KEY:["rk","live","fixture"].join("_"), STRIPE_SANDBOX_ENABLED:"false",
+      PROFESSIONAL_PRICE_AMOUNT_PENCE:"1200", PROFESSIONAL_PRICE_ID:"price_professional",
+      ADVANCED_PRICE_AMOUNT_PENCE:"2900",
+    });
+    const q = await h.billing.quote({mode:"subscription",plan},owner);
+    assert.match(q.merchantNotice!,/websites-design-factory-on-the-web\.com/);
+    assert.match(q.merchantNotice!,/TAILWAGGINGWEBDESIGN/);
+    h.client.prices.retrieve = async () => ({ id:q.priceId, active:true, livemode:true,
+      currency:"gbp", unit_amount:q.amount, tax_behavior:"inclusive", recurring:{interval:"month",interval_count:1} });
+    h.client.checkout.sessions.create = async (p:any,o:any) => {
+      h.calls.push({p,o});
+      if (h.calls.length === 1) throw new Error("Simulated lost Stripe response");
+      return {livemode:true,id:"session",url:"https://checkout.stripe.com/example"};
+    };
+    await assert.rejects(h.billing.checkout({quote:q.id},owner),{code:"CHECKOUT_PENDING_RECONCILIATION"});
+    const restarted = new Billing(h.store,h.env,owner.workspace,h.client);
+    await restarted.checkout({quote:q.id},owner);
+    assert.equal(h.calls[0].p.custom_text.submit.message,q.merchantNotice);
+    assert.equal(h.calls[0].p.automatic_tax.enabled,true);
+    assert.deepEqual(h.calls[1],h.calls[0]);
+  }
 });
