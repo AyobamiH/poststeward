@@ -196,6 +196,8 @@ export function buildConfiguration(base, env) {
         : env.DEPLOY_ENV === "production" ? env.STRIPE_PRICE_ID || "" : "",
     ADVANCED_PRICE_AMOUNT_PENCE: env.ADVANCED_PRICE_AMOUNT_PENCE || "",
     COMMERCIAL_CONTROLS: "enforced",
+    PUBLIC_LAUNCH_RELEASE: env.DEPLOY_ENV === "production" && env.SIGNUP_MODE === "public"
+      ? env.PUBLIC_LAUNCH_RELEASE || "" : "",
     PROFESSIONAL_PRICE_AMOUNT_PENCE: env.PROFESSIONAL_PRICE_AMOUNT_PENCE || "",
     PROFESSIONAL_PRICE_ID: env.PROFESSIONAL_PRICE_ID || "",
     X_ALLOWANCE_PRICE_ID: env.X_ALLOWANCE_PRICE_ID || "",

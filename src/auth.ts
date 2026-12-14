@@ -1,4 +1,5 @@
 import * as oauth from "oauth4webapi";
+import { approvedPublicLaunch } from "./billing-mode.ts";
 import { digest, Fault, json, requireValue, uid } from "./common.ts";
 import { activeOwnerSession, ownerProofStatement } from "./owner-proof.ts";
 import { loginFailure, type LoginStage } from "./login-failure.ts";
@@ -217,9 +218,9 @@ export async function resolveOwnerPrincipal(
   }
 
   requireValue(
-    env.DEPLOY_ENV !== "production" || env.SIGNUP_MODE === "restricted",
+    env.DEPLOY_ENV !== "production" || env.SIGNUP_MODE === "restricted" || approvedPublicLaunch(env),
     "PUBLIC_ADMISSION_ON_HOLD",
-    "New public workspaces are on hold pending commercial approval.",
+    "New workspaces are temporarily unavailable. Please try again later.",
     403,
   );
   const workspace = uid();

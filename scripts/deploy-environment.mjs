@@ -2,6 +2,7 @@ import { readFileSync, mkdtempSync, writeFileSync, rmSync, appendFileSync } from
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { spawnSync, execFileSync } from "node:child_process";
+import { approvedPublicLaunch } from "../src/billing-mode.ts";
 import { assertReleaseAdmission } from "./release-admission.mjs";
 import { createHash } from "node:crypto";
 import { assertRetainedRoots } from "./root-cutover.mjs";
@@ -17,10 +18,7 @@ import {
 
 const c = JSON.parse(readFileSync("wrangler.jsonc", "utf8"));
 validateConfiguration(c);
-demand(
-  (process.env.DEPLOY_ENV === "staging" && c.vars.DEPLOY_ENV === "staging") || c.vars.SIGNUP_MODE === "restricted",
-  "Commercial review pending. Production registration must remain restricted.",
-);
+demand(process.env.DEPLOY_ENV === c.vars.DEPLOY_ENV, "Mismatched deployment environment.");
 demand(
   process.env.GITHUB_REF === "refs/heads/main" &&
     process.env.GITHUB_REPOSITORY === "AyobamiH/poststeward" &&
@@ -36,6 +34,12 @@ const secrets = {
   ...deploymentSecrets(process.env),
   ...operationalAlertSecrets(process.env),
 };
+if (c.vars.SIGNUP_MODE !== "restricted") {
+  demand(process.env.GITHUB_EVENT_NAME === "push" &&
+    process.env.GITHUB_WORKFLOW_REF === "AyobamiH/poststeward/.github/workflows/deploy-production-request.yml@refs/heads/main" &&
+    approvedPublicLaunch({ ...c.vars, ...secrets }),
+    "Public signup requires a reviewed production request, approved release and both live GBP plans.");
+}
 const rootHash = value => createHash("sha256").update(Buffer.from(value, "base64")).digest("hex");
 c.vars.ENCRYPTION_LEGACY_ROOT_ID = rootHash(secrets.ENCRYPTION_KEY);
 if (secrets.ENCRYPTION_KEY_NEXT) c.vars.ENCRYPTION_NEXT_ROOT_ID = rootHash(secrets.ENCRYPTION_KEY_NEXT);

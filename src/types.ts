@@ -153,6 +153,7 @@ export interface Store {
 }
 export interface Env {
   COMMERCIAL_CONTROLS?: string;
+  PUBLIC_LAUNCH_RELEASE?: string;
   PROFESSIONAL_PRICE_AMOUNT_PENCE?: string;
   PROFESSIONAL_PRICE_ID?: string;
   X_ALLOWANCE_PRICE_ID?: string;

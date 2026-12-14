@@ -17,7 +17,7 @@ export function builtWorkerScriptPath(
 }
 
 /** Actual Workers/D1/SQLite runtime. Outbound identity/provider responses are test fixtures, never live evidence. */
-export async function runtime(outboundService?: (request: Request) => Promise<any>, bindings: Record<string, string> = {}, loginLimit = 10) {
+export async function runtime(outboundService?: (request: Request) => Promise<any>, bindings: Record<string, string> = {}, loginLimit = 10, asset?: (path: string) => string) {
   const options = {
     modules: true, scriptPath: builtWorkerScriptPath(), compatibilityDate: "2026-09-09", compatibilityFlags: ["nodejs_compat"],
     bindings: {
@@ -31,7 +31,7 @@ export async function runtime(outboundService?: (request: Request) => Promise<an
     },
     d1Databases: { IDENTITY: "security-test" },
     durableObjects: { WORKSPACES: { className: "Workspace", useSQLite: true } },
-    serviceBindings: { ASSETS: async () => new RuntimeResponse("asset") },
+    serviceBindings: { ASSETS: async (request: Request) => asset ? new RuntimeResponse(asset(new URL(request.url).pathname), { headers: { "Content-Type": "text/html; charset=utf-8" } }) : new RuntimeResponse("asset") },
     outboundService: outboundService || (async () => { throw new Error("Unexpected network access"); }),
   } satisfies Parameters<typeof convertV4MiniflareOptions>[0];
   const mf = new Miniflare(convertV4MiniflareOptions(options));
