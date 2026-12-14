@@ -430,6 +430,21 @@ export function deploymentSecrets(env) {
       ),
     "Set ALLOWED_OWNER_EMAILS to verified, invited owner addresses.",
   );
+  // Preserve existing invitations, including owners unknown to the caller.
+  if (env.DEPLOY_ENV === "staging" && env.STAGING_ADDITIONAL_OWNER_EMAILS) {
+    const owners = values.ALLOWED_OWNER_EMAILS.split(",");
+    const known = new Set(owners.map((email) => email.trim().toLowerCase()));
+    for (const entry of env.STAGING_ADDITIONAL_OWNER_EMAILS.split(",")) {
+      const email = entry.trim().toLowerCase();
+      demand(
+        /^[^\s@,]+@[^\s@,]+\.[^\s@,]+$/.test(email),
+        "Invalid additional staging owner address.",
+      );
+      if (!known.has(email)) owners.push(email);
+      known.add(email);
+    }
+    values.ALLOWED_OWNER_EMAILS = owners.join(",");
+  }
   const github = githubAppPublic(env.GITHUB_APP_CLIENT_ID, env.GITHUB_APP_SLUG);
   const githubSecret = env.GITHUB_APP_CLIENT_SECRET || "";
   demand(
