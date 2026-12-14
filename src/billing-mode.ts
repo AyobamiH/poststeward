@@ -24,6 +24,18 @@ export function billingPrice(env: Pick<Env, "STRIPE_SANDBOX_ENABLED" | "STRIPE_S
   const amount = sandbox ? 500 : /^[1-9][0-9]{0,6}$/.test(raw) ? Number(raw) : null;
   return { amount, currency: sandbox ? "usd" : "gbp", interval: "month", configured: amount !== null && Boolean(env.STRIPE_PRICE_ID) };
 }
+export function professionalPrice(env: Parameters<typeof billingPrice>[0] &
+  Pick<Env, "PROFESSIONAL_PRICE_ID" | "PROFESSIONAL_PRICE_AMOUNT_PENCE" | "COMMERCIAL_CONTROLS">) {
+  const base = billingPrice(env);
+  const price = billingPrice({ ...env, STRIPE_PRICE_ID: env.PROFESSIONAL_PRICE_ID,
+    ADVANCED_PRICE_AMOUNT_PENCE: env.PROFESSIONAL_PRICE_AMOUNT_PENCE });
+  const configured = (env.DEPLOY_ENV === "production" || env.COMMERCIAL_CONTROLS === "enforced") &&
+    base.configured && price.configured && price.currency === "gbp" &&
+    /^price_[A-Za-z0-9_]+$/.test(env.PROFESSIONAL_PRICE_ID || "") &&
+    env.PROFESSIONAL_PRICE_ID !== env.STRIPE_PRICE_ID;
+  return { ...price, configured, amount: configured ? price.amount : null };
+}
+
 export function billingConfigured(env: Env) {
   return billingPrice(env).configured && stripeCredentialAllowed(env) &&
     Boolean(env.STRIPE_SECRET_KEY && env.STRIPE_WEBHOOK_SECRET);

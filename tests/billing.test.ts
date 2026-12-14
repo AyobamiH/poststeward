@@ -1,3 +1,5 @@
+import Stripe from "stripe";
+import { help } from "../src/discovery.ts";
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { Billing, stripeWebhook } from "../src/billing.ts";
@@ -591,4 +593,101 @@ test("GBP machine payment uses a non-default immutable total with expanded charg
   const header=Credential.serialize({challenge,payload:{spt:"spt_synthetic",externalId:q.id}});
   const response=await h.billing.machinePayment(new Request(url,{method:"POST",headers:{"Payment-Authorization":header}}),owner,q.id);
   assert.equal(response.status,200);assert.equal(charges,1);assert.equal(h.store.get<Entitlement>("entitlement")?.until,q.end);
+});
+
+
+function staleSandbox() {
+  const h = setup();
+  const customer = "cus_example";
+  Object.assign(h.env, {
+    DEPLOY_ENV: "staging", SIGNUP_MODE: "restricted", ADVANCED_ENABLED: "false",
+    STRIPE_SANDBOX_ENABLED: "true", STRIPE_SANDBOX_GBP: "true", MPP_ENABLED: "false",
+    IDENTITY: { prepare: () => ({ bind: () => ({ first: async () => ({customer}) }) }) },
+  });
+  const now = Date.now();
+  h.store.put("billing:customer", customer);
+  h.store.put("billing:attempt", { mode: "subscription", status: "pending", quote: "old", startedAt: now - 1100000 });
+  h.store.put("quote:old", { mode: "subscription", workspace: owner.workspace, actor: owner.id,
+    id: "old", start: now - 1200000, expires: now - 600000, automaticTax: true });
+  h.client.checkout.sessions.list = async () => ({ data: [], has_more: false });
+  h.client.subscriptions = { list: async () => ({ data: [], has_more: false }) };
+  return h;
+}
+test("expired sandbox quote with complete negative inventory unlocks a new quote without making a purchase", async () => {
+  const h = staleSandbox();
+  await h.billing.reconcile();
+  assert.equal(h.store.get<any>("billing:attempt").status, "failed");
+  assert.equal(h.calls.length, 0);
+  await assert.rejects(h.billing.checkout({quote:"old"},owner),{code:"QUOTE_EXPIRED"});
+  const q = await h.billing.quote({ mode:"subscription" },owner);
+  await h.billing.checkout({quote:q.id},owner);
+  assert.equal(h.calls.length, 1);
+  assert.equal(h.store.get<any>("billing:history:old").status,"failed");
+});
+test("live, truncated, inconsistent, or unresolved purchases stay fenced", async () => {
+  for (const change of [
+    (h:any) => {h.env.STRIPE_SANDBOX_ENABLED = "false";},
+    (h:any) => {h.client.checkout.sessions.list = async () => ({data:[],has_more:true});},
+    (h:any) => {h.client.checkout.sessions.list = async () => ({data:[{client_reference_id:owner.workspace}],has_more:false});},
+    (h:any) => {h.client.subscriptions.list = async () => ({data:[],has_more:true});},
+    (h:any) => {h.client.subscriptions.list = async () => ({data:[{status:"active",customer:"cus_example",livemode:false}],has_more:false});},
+    (h:any) => {h.store.put("billing:customer","cus_wrong");},
+    (h:any) => {h.store.put("billing:renewing",true);},
+    (h:any) => {h.store.put("quote:old",{...h.store.get("quote:old"),expires:Date.now()+10000});},
+    (h:any) => {h.store.delete("quote:old");},
+    (h:any) => {h.client.subscriptions.list = async () => {
+      h.store.put("billing:attempt",{...h.store.get("billing:attempt"),session:"cs_concurrent"});
+      return {data:[],has_more:false};
+    };},
+  ]) {
+    const h = staleSandbox();
+    change(h);
+    await h.billing.reconcile();
+    assert.equal(h.store.get<any>("billing:attempt").status,"pending");
+    assert.equal(h.calls.length,0);
+  }
+});
+test("Professional discovery, status and checkout agree about the configured price", async () => {
+  for (const [amount, id, valid] of [
+    ["1200","price_pro",true], ["0","price_pro",false], ["12000000","price_pro",false],
+    ["1200","price_test",false], ["1200","malformed",false], [" 1200","price_pro",false],
+  ] as const) {
+    const h=setup();
+    Object.assign(h.env,{COMMERCIAL_CONTROLS:"enforced", PROFESSIONAL_PRICE_ID:id, PROFESSIONAL_PRICE_AMOUNT_PENCE:amount});
+    const status=await h.billing.status();
+    assert.equal(status.professionalAvailable,valid);
+    assert.equal(help(h.env).plans.professional.amount, valid ? 1200 : null);
+    const q=h.billing.quote({mode:"subscription",plan:"professional"},owner);
+    if(valid) assert.equal((await q).amount,1200);
+    else await assert.rejects(q,{code:"PLAN_UNAVAILABLE"});
+  }
+});
+
+test("a confirmed first Stripe rejection retires the quote, never another outstanding purchase", async () => {
+  const h = setup();
+  const q = await h.billing.quote({mode:"subscription"}, owner);
+  h.client.checkout.sessions.create = async () => {
+    throw new Stripe.errors.StripeInvalidRequestError({
+      type:"invalid_request_error", statusCode:400, requestId:"req_fixture", message:"invalid configuration",
+    });
+  };
+  await assert.rejects(h.billing.checkout({quote:q.id},owner),{code:"CHECKOUT_REJECTED"});
+  assert.equal(h.store.get<any>("billing:attempt").status,"failed");
+  await assert.rejects(h.billing.checkout({quote:q.id},owner),{code:"QUOTE_EXPIRED"});
+  const next = await h.billing.quote({mode:"subscription"},owner);
+  await assert.rejects(h.billing.checkout({quote:next.id},owner),{code:"CHECKOUT_REJECTED"});
+  await assert.rejects(h.billing.checkout({quote:q.id},owner),{code:"QUOTE_EXPIRED"});
+});
+test("an ambiguous first submission remains pending through an invalid-request retry",async () => {
+  const h=setup();
+  const q=await h.billing.quote({mode:"subscription"},owner);
+  h.client.checkout.sessions.create = async () => {throw new Error("timeout");};
+  await assert.rejects(h.billing.checkout({quote:q.id},owner),{code:"CHECKOUT_PENDING_RECONCILIATION"});
+  h.client.checkout.sessions.create = async () => {
+    throw new Stripe.errors.StripeInvalidRequestError({
+      type:"invalid_request_error", statusCode:400, requestId:"req_fixture", message:"invalid configuration",
+    });
+  };
+  await assert.rejects(h.billing.checkout({quote:q.id},owner),{code:"CHECKOUT_PENDING_RECONCILIATION"});
+  assert.equal(h.store.get<any>("billing:attempt").status,"pending");
 });

@@ -582,40 +582,56 @@ async function refresh() {
       "Stripe sandbox only. Test payments do not enable Advanced automation.",
     );
   const priceHeading = $("advanced-heading");
-  if (priceHeading)
-    priceHeading.textContent =
-      "Autonomous · " +
-      (billing.price.amount === null
-        ? "GBP price to be confirmed"
-        : new Intl.NumberFormat("en-GB", {
-            style: "currency",
-            currency: billing.price.currency.toUpperCase(),
-          }).format(billing.price.amount / 100) + " per month");
+  const choice = $("plan-choice");
+  function renderPrice() {
+    if (!priceHeading) return;
+    const professional = billing.professionalAvailable && choice?.value === "professional";
+    const price = professional ? billing.professionalPrice : billing.price;
+    priceHeading.textContent = (professional ? "Professional" : "Autonomous") + " · " +
+      (price?.amount == null ? "GBP price to be confirmed" :
+        new Intl.NumberFormat("en-GB", { style: "currency", currency: price.currency.toUpperCase() })
+          .format(price.amount / 100) + " per month");
+    const description = priceHeading.nextElementSibling;
+    if (description?.tagName === "P") {
+      description.textContent = professional
+        ? "Review content, schedule approved posts and inspect receipts. Payment never grants posting authority by itself."
+        : "Add reviewed source monitoring, inventory replenishment and spaced future delivery. Payment never grants posting authority by itself.";
+    }
+  }
+  if (choice) {
+    if (!billing.professionalAvailable) choice.value = "autonomous";
+    else if (status.plan === "professional") choice.value = "professional";
+    choice.onchange = () => {
+      $("quote").hidden = true;
+      $("quote").replaceChildren();
+      renderPrice();
+    };
+  }
+  renderPrice();
   const entitlement = billing.entitlement;
   const covered =
     !!entitlement && !entitlement.revoked && entitlement.until > Date.now();
   const paymentState = billing.attempt?.status;
   const summary = document.createElement("p");
-  summary.textContent = billing.recoveryPending
-    ? "Billing recovery is pending. Refresh to reconcile existing Stripe records before another purchase."
-    : entitlement?.revoked
-      ? "Access revoked. Manage the existing subscription before purchasing again."
-      : covered
-        ? (billing.sandbox
-            ? "Confirmed test access until "
-            : "Confirmed access until ") +
-          new Date(entitlement.until).toLocaleString()
-        : paymentState === "pending"
-          ? "Payment pending verification. Do not start another purchase."
-          : paymentState === "failed"
-            ? "Payment was not completed. Inspect the existing payment before retrying."
-            : entitlement
-              ? "The confirmed access period has ended."
-              : paymentState === "paid"
-                ? "Payment recorded. No current access period is confirmed."
-                : billing.methods.checkout.available
-                  ? "No payment recorded. Subscription checkout is available."
-                  : "GBP price to be confirmed. New purchases are unavailable.";
+  if (billing.recoveryPending)
+    summary.textContent = "Billing recovery is pending. Refresh to reconcile existing Stripe records before another purchase.";
+  else if (paymentState === "pending")
+    summary.textContent = "Payment pending verification. Do not start another purchase.";
+  else if (covered)
+    summary.textContent = (billing.sandbox ? "Confirmed test access until " : "Confirmed access until ") +
+      new Date(entitlement.until).toLocaleString();
+  else if (paymentState === "failed")
+    summary.textContent = "Payment was not completed. Inspect the existing payment before retrying.";
+  else if (entitlement?.revoked)
+    summary.textContent = "Access revoked. Manage the existing subscription before purchasing again.";
+  else if (entitlement)
+    summary.textContent = "The confirmed access period has ended.";
+  else if (paymentState === "paid")
+    summary.textContent = "Payment recorded. No current access period is confirmed.";
+  else
+    summary.textContent = billing.methods.checkout.available
+      ? "No payment recorded. Subscription checkout is available."
+      : "GBP price to be confirmed. New purchases are unavailable.";
   billingRoot.append(summary);
   if (billing.attempt || entitlement || billing.recoveryPending) {
     const receipt = {
@@ -986,11 +1002,15 @@ $("export").onclick = () =>
   });
 $("subscribe").onclick = () =>
   action(async () => {
+    const selected = $("plan-choice")?.value;
+    $("quote").hidden = true;
+    $("quote").replaceChildren();
     const q = await invoke("billing_quote", {
       mode: "subscription",
       ...($("plan-choice")?.value==="professional" ? {plan:"professional"}:{}),
       idempotencyKey: key(),
     });
+    if (selected !== $("plan-choice")?.value) return;
     $("quote").hidden = false;
     $("quote").replaceChildren(
       document.createTextNode(
@@ -1025,6 +1045,7 @@ $("webmcp-status").textContent = document.modelContext?.registerTool
   ? "This browser exposes WebMCP. Sign in to register and check workspace tools."
   : "Native WebMCP is not available in this browser.";
 function signInNotice(prefix = "") {
+  $("signout").hidden = true;
   $("session-notice").replaceChildren(document.createTextNode(prefix));
   const a = document.createElement("a");
   const returnPath = runtimePairingParams()
@@ -1039,6 +1060,7 @@ async function openWorkspace() {
     $("session-notice").textContent = "Loading workspace…";
     session = await api("/api/session");
     sessionExpired = false;
+    $("signout").hidden = false;
     $("session-notice").textContent = "Workspace " + session.workspace;
     await prepareRuntimePairing();
     const help = await api("/help.json");
