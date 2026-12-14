@@ -414,3 +414,35 @@ test("live GBP deployment verifies exact tax-inclusive monthly Price before any 
  }
  assert.deepEqual(await verifyProductionPrice({...env,STRIPE_PRICE_ID:""},send),{enabled:false,reason:"GBP price not configured"});
 });
+
+test("staging adds invited owners once and keeps the protected base list", () => {
+  const input = {
+    DEPLOY_ENV: "staging",
+    ENCRYPTION_KEY: Buffer.alloc(32, 7).toString("base64"),
+    OIDC_CLIENT_SECRET: "synthetic-test-only",
+    ALLOWED_OWNER_EMAILS: "First@example.com,other@example.org",
+    STAGING_ADDITIONAL_OWNER_EMAILS: "first@example.com, New@example.net,NEW@example.net",
+  };
+  const result = deploymentSecrets(input);
+  assert.equal(result.ALLOWED_OWNER_EMAILS, "First@example.com,other@example.org,new@example.net");
+  assert.equal(input.ALLOWED_OWNER_EMAILS, "First@example.com,other@example.org");
+  assert.equal("STAGING_ADDITIONAL_OWNER_EMAILS" in result, false);
+  for (const DEPLOY_ENV of ["production", undefined]) {
+    assert.equal(deploymentSecrets({ ...input, DEPLOY_ENV }).ALLOWED_OWNER_EMAILS, input.ALLOWED_OWNER_EMAILS);
+  }
+  assert.equal(deploymentSecrets({ ...input, STAGING_ADDITIONAL_OWNER_EMAILS: "" }).ALLOWED_OWNER_EMAILS, input.ALLOWED_OWNER_EMAILS);
+  assert.throws(() => deploymentSecrets({ ...input, ALLOWED_OWNER_EMAILS: "" }), /invited/);
+  for (const invalid of ["*", "a@example.com,", "wrong", "a@example.com b@example.com"]) {
+    assert.throws(() => deploymentSecrets({ ...input, STAGING_ADDITIONAL_OWNER_EMAILS: invalid }), /Invalid additional/);
+  }
+});
+
+test("only staging deploy and rollback steps can receive extra invitations", () => {
+  const workflow = readFileSync(".github/workflows/deploy.yml", "utf8");
+  const entry = "STAGING_ADDITIONAL_OWNER_EMAILS: ${{ inputs.environment == 'staging' && secrets.STAGING_ADDITIONAL_OWNER_EMAILS || '' }}";
+  const steps = workflow.split("\n      - name: ").filter((step) => step.includes("secrets.STAGING_ADDITIONAL_OWNER_EMAILS"));
+  assert.equal(steps.length, 2);
+  assert.ok(steps[0].includes("id: deploy_attempt"));
+  assert.ok(steps[1].includes("id: recovery_deploy"));
+  for (const step of steps) assert.ok(step.includes(entry));
+});
