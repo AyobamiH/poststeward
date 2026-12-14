@@ -11,8 +11,19 @@ export async function verifyReleaseControl(
   },
   expectedSignup = "restricted",
   expectedEnvironment,
+  expectedLimits,
 ) {
   const checks = [];
+  // Readiness uses explicit nulls for unlimited admission. Missing fields must fail.
+  const matchesLimits = (policy) =>
+    (expectedLimits?.workspaces === "unlimited" &&
+      expectedLimits?.hourly === "unlimited" &&
+      policy?.publicWorkspaceLimit === null &&
+      policy?.publicSignupsPerHour === null) ||
+    (expectedLimits?.workspaces === "100" &&
+      expectedLimits?.hourly === "10" &&
+      policy?.publicWorkspaceLimit === 100 &&
+      policy?.publicSignupsPerHour === 10);
   const admissionGate = (gate) =>
     gate?.scope === "public_launch" &&
     ((gate.state === "disabled_policy" &&
@@ -83,8 +94,7 @@ export async function verifyReleaseControl(
       (expectedSignup !== "public" ||
         (value.environment === "production" &&
           value.access?.publicSignup === true &&
-          value.runtimeCapabilities?.policies?.publicWorkspaceLimit === 100 &&
-          value.runtimeCapabilities?.policies?.publicSignupsPerHour === 10)) &&
+          matchesLimits(value.runtimeCapabilities?.policies))) &&
       Array.isArray(value.evidenceStillExternal) &&
       !value.evidenceStillExternal.includes("private_github_authority") &&
       !value.evidenceStillExternal.includes("exact_recovery_checkpoints") &&

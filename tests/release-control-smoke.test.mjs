@@ -79,10 +79,10 @@ test("hosted release control accepts matching healthy runtime and reviewed gate 
   assert.equal(report.checks.length, 2);
 });
 
-test("public production smoke requires reviewed admission and exact bounded runtime mode", async () => {
+test("public production smoke requires reviewed admission and exact configured limits", async () => {
   const state = readiness();
   state.environment = "production";
-  state.access = { publicSignup: true };
+  state.access = { signupMode: "public", publicSignup: true };
   state.gates.public_signup = {
     state: "production_ready",
     scope: "public_launch",
@@ -104,25 +104,30 @@ test("public production smoke requires reviewed admission and exact bounded runt
       new URL(url).pathname === "/readiness.json" ? state : ledger,
       { headers: secureHeaders },
     );
-  assert.equal(
-    (await verifyReleaseControl(origin, release, send, undefined, "public"))
-      .passed,
-    true,
-  );
-  state.runtimeCapabilities.policies.publicWorkspaceLimit = 101;
-  assert.equal(
-    (await verifyReleaseControl(origin, release, send, undefined, "public"))
-      .passed,
-    false,
-  );
-  state.runtimeCapabilities.policies.publicWorkspaceLimit = 100;
+  const bounded = { workspaces: "100", hourly: "10" };
+  const unlimited = { workspaces: "unlimited", hourly: "unlimited" };
+  const check = async (limits) =>
+    (await verifyReleaseControl(
+      origin, release, send, undefined, "public", "production", limits,
+    )).passed;
+  const policy = state.runtimeCapabilities.policies;
+  assert.equal(await check(bounded), true);
+  assert.equal(await check(unlimited), false);
+  policy.publicWorkspaceLimit = 101;
+  assert.equal(await check(bounded), false);
+  policy.publicWorkspaceLimit = null;
+  assert.equal(await check(unlimited), false);
+  policy.publicSignupsPerHour = null;
+  assert.equal(await check(unlimited), true);
+  assert.equal(await check(bounded), false);
+  assert.equal(await check(undefined), false);
+  assert.equal(await check({ ...unlimited, hourly: "10" }), false);
+  delete policy.publicSignupsPerHour;
+  assert.equal(await check(unlimited), false);
+  policy.publicSignupsPerHour = null;
   state.gates.public_signup.state = "disabled_policy";
   state.gates.public_signup.blocking = true;
-  assert.equal(
-    (await verifyReleaseControl(origin, release, send, undefined, "public"))
-      .passed,
-    false,
-  );
+  assert.equal(await check(unlimited), false);
 });
 
 test("hosted release control accepts the exact bounded canary requested by deployment", async () => {
