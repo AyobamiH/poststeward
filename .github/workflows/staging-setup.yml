@@ -14,8 +14,8 @@ concurrency:
   cancel-in-progress: false
 jobs:
   inspect:
-    if: github.ref == 'refs/heads/main' && github.repository == 'AyobamiH/poststeward'
-    runs-on: ubuntu-latest
+    if: github.ref == 'refs/heads/main' && github.repository == 'AyobamiH/poststeward' && github.actor == 'AyobamiH'
+    runs-on: poststeward-release
     timeout-minutes: 5
     environment: staging
     steps:
