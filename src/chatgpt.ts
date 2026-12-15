@@ -1,0 +1,277 @@
+import { authenticate } from "./auth.ts";
+import { digest, json, requireValue, uid } from "./common.ts";
+import { assertWorkspaceNotDeleted } from "./lifecycle.ts";
+import { ownerAuthority } from "./owner-proof.ts";
+import type { Env } from "./types.ts";
+
+// Pin the public ChatGPT client and its exact issuer-aware callback. Never
+// resolve request-controlled client URLs or accept arbitrary redirect targets.
+const client = "https://chatgpt.com/oauth/client.json";
+const callback = "https://chatgpt.com/connector_platform_oauth_redirect";
+const supported = ["poststeward.agent", "offline_access"];
+const delegated = ["read", "campaign:write", "publish", "schedule"];
+const secret = () => uid().replaceAll("-", "") + uid().replaceAll("-", "");
+const invalid = (error = "invalid_request") => json({ error }, 400);
+const unique = (p: URLSearchParams) =>
+  Array.from(p.keys()).every((k) => p.getAll(k).length === 1);
+function requestedScope(p: URLSearchParams) {
+  const scopes = (p.get("scope") ?? supported[0]).split(" ");
+  return scopes.includes(supported[0]) &&
+    scopes.every((s) => supported.includes(s))
+    ? [...new Set(scopes)].sort().join(" ")
+    : "";
+}
+function valid(p: URLSearchParams, resource: string) {
+  return (
+    unique(p) &&
+    p.get("client_id") === client &&
+    p.get("redirect_uri") === callback &&
+    p.get("response_type") === "code" &&
+    p.get("resource") === resource &&
+    (!p.has("response_mode") || p.get("response_mode") === "query") &&
+    !p.has("request") &&
+    !p.has("request_uri") &&
+    p.get("code_challenge_method") === "S256" &&
+    /^[A-Za-z0-9_-]{43}$/.test(p.get("code_challenge") || "") &&
+    !!p.get("state") &&
+    p.get("state")!.length <= 2048 &&
+    !!requestedScope(p)
+  );
+}
+
+async function consent(request: Request, env: Env, resource: string) {
+  const auth = await authenticate(request, env);
+  await ownerAuthority(request, env, auth);
+  const workspace = auth.actor.workspace;
+  await assertWorkspaceNotDeleted(env.IDENTITY, workspace);
+  if (!request.headers.get("content-type")?.startsWith("application/json"))
+    return invalid();
+  const input: any = await request.json().catch(() => null);
+  if (
+    typeof input?.query !== "string" ||
+    typeof input.allow !== "boolean" ||
+    input.workspace !== workspace
+  )
+    return invalid();
+  const p = new URLSearchParams(input.query);
+  if (!valid(p, resource)) return invalid();
+  const target = new URL(callback);
+  target.searchParams.set("iss", env.PUBLIC_ORIGIN);
+  target.searchParams.set("state", p.get("state")!);
+  if (!input.allow) target.searchParams.set("error", "access_denied");
+  else {
+    const grant = await digest(secret()),
+      code = secret(),
+      now = Date.now(),
+      until = now + 180000;
+    const db = env.IDENTITY;
+    // Unredeemed consent takes one slot for at most three minutes.
+    const [insert] = await db.batch([
+      db
+        .prepare(
+          "INSERT INTO grants SELECT ?,?,?,?,?,NULL WHERE (SELECT count(*) FROM grants WHERE workspace=? AND revoked_at IS NULL AND expires_at>?) < 50",
+        )
+        .bind(
+          grant,
+          workspace,
+          "ChatGPT-" + uid(),
+          JSON.stringify(delegated),
+          until,
+          workspace,
+          now,
+        ),
+      db
+        .prepare(
+          "INSERT INTO chatgpt_oauth(grant_id,resource,scope,code_hash,challenge,code_until) SELECT token_hash,?,?,?,?,? FROM grants WHERE token_hash=?",
+        )
+        .bind(
+          resource,
+          requestedScope(p),
+          await digest(code),
+          p.get("code_challenge"),
+          until,
+          grant,
+        ),
+    ]);
+    requireValue(
+      insert.meta.changes === 1,
+      "GRANT_LIMIT",
+      "Revoke an unused agent grant and try again.",
+      409,
+    );
+    target.searchParams.set("code", code);
+  }
+  return json({ redirect: target.href });
+}
+
+async function s256(verifier: string) {
+  const bytes = await crypto.subtle.digest(
+    "SHA-256",
+    new TextEncoder().encode(verifier),
+  );
+  return btoa(String.fromCharCode(...new Uint8Array(bytes)))
+    .replaceAll("+", "-")
+    .replaceAll("/", "_")
+    .replace(/=+$/, "");
+}
+async function exchange(request: Request, env: Env, resource: string) {
+  if (
+    !/^application\/x-www-form-urlencoded(?:\s*;|$)/i.test(
+      request.headers.get("content-type") || "",
+    )
+  )
+    return invalid();
+  const p = new URLSearchParams(await request.text());
+  if (
+    !unique(p) ||
+    request.headers.has("authorization") ||
+    p.has("client_secret") ||
+    p.has("client_assertion") ||
+    p.get("client_id") !== client
+  )
+    return invalid("invalid_client");
+  const refresh = p.get("grant_type") === "refresh_token";
+  if (!refresh && p.get("grant_type") !== "authorization_code")
+    return invalid("unsupported_grant_type");
+  if (p.get("resource") !== resource && !(refresh && !p.has("resource")))
+    return invalid("invalid_target");
+  const verifier = p.get("code_verifier") || "";
+  if (
+    !refresh &&
+    (p.get("redirect_uri") !== callback ||
+      !/^[A-Za-z0-9_.~-]{43,128}$/.test(verifier))
+  )
+    return invalid("invalid_grant");
+  const credential = p.get(refresh ? "refresh_token" : "code");
+  if (
+    !credential ||
+    credential.length > 256 ||
+    (p.has("scope") && !requestedScope(p))
+  )
+    return invalid();
+  const hash = await digest(credential),
+    access = "pst_mcp_" + secret(),
+    renewal = secret();
+  const accessHash = await digest(access),
+    now = Date.now(),
+    db = env.IDENTITY;
+  const filter = refresh
+    ? "refresh_hash=?"
+    : "code_hash=? AND code_until>? AND challenge=?";
+  const args = refresh ? [hash] : [hash, now, await s256(verifier)];
+  // Atomic compare-and-swap. The database archives the previous refresh
+  // hash in the same transaction. Reuse revokes the entire grant family.
+  const statements = [
+    db
+      .prepare(
+        "UPDATE chatgpt_oauth SET code_hash=NULL,access_hash=?,access_until=?,refresh_hash=? WHERE " +
+          filter +
+          " AND resource=? AND (? IS NULL OR scope=?) AND EXISTS (SELECT 1 FROM grants WHERE token_hash=grant_id AND revoked_at IS NULL AND expires_at>?) RETURNING scope",
+      )
+      .bind(
+        accessHash,
+        now + 3600000,
+        await digest(renewal),
+        ...args,
+        resource,
+        p.get("scope"),
+        requestedScope(p),
+        now,
+      ),
+  ];
+  if (!refresh)
+    statements.push(
+      db
+        .prepare(
+          "UPDATE grants SET expires_at=? WHERE token_hash=(SELECT grant_id FROM chatgpt_oauth WHERE access_hash=?)",
+        )
+        .bind(now + 30 * 86400000, accessHash),
+    );
+  else
+    statements.unshift(
+      db
+        .prepare(
+          "UPDATE grants SET revoked_at=? WHERE token_hash=(SELECT grant_id FROM chatgpt_used_refresh WHERE token_hash=?) AND revoked_at IS NULL",
+        )
+        .bind(now, hash),
+    );
+  if (refresh)
+    statements.push(
+      db
+        .prepare(
+          "INSERT INTO chatgpt_used_refresh(token_hash,grant_id) SELECT ?,grant_id FROM chatgpt_oauth WHERE access_hash=?",
+        )
+        .bind(hash, accessHash),
+    );
+  const result = await db.batch<{ scope: string }>(statements);
+  const row = result[refresh ? 1 : 0].results[0];
+  if (!row) return invalid("invalid_grant");
+  return json(
+    {
+      access_token: access,
+      token_type: "Bearer",
+      expires_in: 3600,
+      scope: row.scope,
+      resource,
+      refresh_token: renewal,
+    },
+    200,
+    { Pragma: "no-cache" },
+  );
+}
+
+export async function chatGPTAuth(request: Request, env: Env, url: URL) {
+  const origin = env.PUBLIC_ORIGIN,
+    resource = origin + "/mcp",
+    path = url.pathname;
+  if (request.method === "GET") {
+    if (
+      path === "/.well-known/oauth-protected-resource/mcp" ||
+      path === "/.well-known/oauth-protected-resource"
+    )
+      return json({
+        resource,
+        authorization_servers: [origin],
+        scopes_supported: supported,
+        bearer_methods_supported: ["header"],
+        resource_name: "PostSteward",
+      });
+    if (path === "/.well-known/oauth-authorization-server")
+      return json({
+        issuer: origin,
+        authorization_endpoint: origin + "/oauth/authorize",
+        token_endpoint: origin + "/oauth/token",
+        authorization_response_iss_parameter_supported: true,
+        client_id_metadata_document_supported: true,
+        token_endpoint_auth_methods_supported: ["none"],
+        response_types_supported: ["code"],
+        grant_types_supported: ["authorization_code", "refresh_token"],
+        code_challenge_methods_supported: ["S256"],
+        scopes_supported: supported,
+      });
+    if (path === "/oauth/authorize") {
+      if (!valid(url.searchParams, resource)) return invalid();
+      return new Response(consentPage, {
+        headers: {
+          "Content-Type": "text/html; charset=utf-8",
+          "Cache-Control": "no-store",
+        },
+      });
+    }
+  }
+  if (request.method === "POST") {
+    if (path === "/oauth/consent") return consent(request, env, resource);
+    if (path === "/oauth/token") return exchange(request, env, resource);
+  }
+}
+const consentPage = `<!doctype html><html lang="en-GB"><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Connect ChatGPT to PostSteward</title><link rel="stylesheet" href="/chatgpt.css">
+<main><p>PostSteward</p><h1>Connect ChatGPT</h1>
+<p id="identity" role="status">Checking your workspace…</p>
+<p>For 30 days, ChatGPT can read workspace projects, connected account details, private source material, drafts and publication receipts. It can request work, submit exact posts and recheck delivery.</p>
+<p>Only projects where you select this connection as the external producer can publish its submissions automatically. Existing plan, destination and funding limits apply. Publishing can use prepaid credits. This does not permit purchases or account administration.</p>
+<p>Revoke the grant in PostSteward at any time. Connect only if you started this request in ChatGPT.</p>
+<a id="login" href="/auth/login" target="_blank" rel="noopener" hidden>Sign in to PostSteward, then return here</a>
+<div id="actions" hidden><button id="allow">Allow access</button> <button id="deny">Cancel</button></div>
+</main><script src="/chatgpt.js"></script></html>`;

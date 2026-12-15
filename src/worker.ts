@@ -1,3 +1,4 @@
+import { chatGPTAuth } from "./chatgpt.ts";
 import { ownerTest, trialActive, testActor } from "./owner-test.ts";
 import { DurableObject } from "cloudflare:workers";
 import { z } from "zod";
@@ -1223,6 +1224,8 @@ async function route(
     request,
     path === "/webhooks/stripe" ? 262144 : 32768,
   );
+  const oauthResponse = await chatGPTAuth(request, env, url);
+  if (oauthResponse) return oauthResponse;
   if (path === "/health" && request.method === "GET")
     return json({
       status: "ok",
@@ -2117,7 +2120,7 @@ export default {
       "default-src 'self'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'",
     );
     if (response.status === 401)
-      headers.set("WWW-Authenticate", 'Bearer realm="poststeward"');
+      headers.set("WWW-Authenticate", new URL(request.url).pathname === "/mcp" ? `Bearer resource_metadata="${env.PUBLIC_ORIGIN}/.well-known/oauth-protected-resource/mcp", scope="poststeward.agent"` : 'Bearer realm="poststeward"');
     return new Response(response.body, { status: response.status, headers });
   },
 } satisfies ExportedHandler<Env>;

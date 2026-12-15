@@ -75,7 +75,14 @@ export async function authenticate(
       401,
     );
     const hash = await digest(authorization.slice(7));
-    const row = await env.IDENTITY.prepare(
+    const native = authorization.startsWith("Bearer pst_mcp_");
+    const url = new URL(request.url);
+    requireValue(!native || (url.origin === env.PUBLIC_ORIGIN && url.pathname === "/mcp"),
+      "UNAUTHENTICATED", "This access token is only valid at the MCP resource.", 401);
+    const now = Date.now();
+    const row = native ? await env.IDENTITY.prepare(
+      "SELECT g.* FROM grants g JOIN chatgpt_oauth c ON c.grant_id=g.token_hash WHERE c.access_hash=? AND c.resource=? AND c.access_until>? AND g.revoked_at IS NULL AND g.expires_at>?",
+    ).bind(hash, env.PUBLIC_ORIGIN + "/mcp", now, now).first<any>() : await env.IDENTITY.prepare(
       "SELECT * FROM grants WHERE token_hash=? AND revoked_at IS NULL AND expires_at>?",
     )
       .bind(hash, Date.now())
@@ -91,7 +98,7 @@ export async function authenticate(
         workspace: row.workspace,
         id: row.actor,
         scopes: JSON.parse(row.scopes),
-        grant: hash,
+        grant: native ? row.token_hash : hash,
       },
       browser: false,
     };

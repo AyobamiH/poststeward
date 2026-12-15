@@ -27,7 +27,7 @@ export function help(
       owner: "/auth/login",
       agent: "Owner-issued scoped Bearer token; create it in /app.",
       browser: "HttpOnly session with CSRF protection.",
-      mcpOAuth: "Not yet implemented; use a client supporting Bearer headers.",
+      mcpOAuth: "ChatGPT via OAuth 2.1 with PKCE and CIMD. See /chatgpt-setup.",
     },
     transports: {
       http: "/api/operations/{name}",

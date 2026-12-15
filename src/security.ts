@@ -66,6 +66,7 @@ export async function limitEdge(request: Request, env: Env) {
   if (!(
     path.startsWith("/api/") ||
     path.startsWith("/auth/") ||
+    path.startsWith("/oauth/") ||
     path.startsWith("/connections/oauth/") ||
     path.startsWith("/payments/") ||
     path === "/mcp" ||
