@@ -9,14 +9,15 @@ import { SocialProviders } from "./providers.ts";
 import type { Account, Actor, Delivery, Env, Store } from "./types.ts";
 
 export const testActor = "owner-threads-acceptance-20261215";
+export const nativeTestActor = "ChatGPT-Threads-acceptance-20261215";
 const sunset = Date.parse("2026-12-16T12:00:00Z");
 const duration = 3 * 60 * 60 * 1000;
 const workspacePin =
   "9187719f7bc5ecf2260b7fbf7d615c363d1dcc553c8c33132901f31a7b62b28f";
-const prefix = testActor + ":";
+
 const alias = "poststeward";
 const project = "owner_threads_test";
-const operations = new Set([
+export const trialOperations = new Set([
   "autonomy_list",
   "autonomy_request",
   "autonomy_submit",
@@ -106,7 +107,8 @@ export function mayResumeGuide(store: Store) {
     !jobs[0].submittedDigest
   );
 }
-export function trialStore(root: Store): Store {
+export function trialStore(root: Store, native = false): Store {
+  const prefix = (native ? nativeTestActor : testActor) + ":";
   return {
     get: <T>(key: string) =>
       root.get<T>(
@@ -149,7 +151,7 @@ export function testCapacity(
   );
 }
 export function testOperation(name: string, input: any) {
-  demand(operations.has(name));
+  demand(trialOperations.has(name));
   if (name === "autonomy_submit") {
     const draft = input?.drafts?.[0];
     demand(
@@ -161,7 +163,8 @@ export function testOperation(name: string, input: any) {
     );
   }
 }
-export function trialActive(root: Store) {
+export function trialActive(root: Store, native = false) {
+  const prefix = (native ? nativeTestActor : testActor) + ":";
   const saved = root.get<Approval>(prefix + "approval");
   return (
     !!saved &&
@@ -169,19 +172,51 @@ export function trialActive(root: Store) {
     !root.get(prefix + "stopped")
   );
 }
+// Narrow an already redeemed ChatGPT grant in place. One slot per pinned
+// workspace, including stopped or expired grants. Refresh cannot extend it.
+export async function narrowChatGPTGrant(
+  env: Pick<Env, "IDENTITY" | "PUBLIC_ORIGIN">,
+  workspace: string,
+  hash: string,
+  until: number,
+  now = Date.now(),
+) {
+  demand(until > now && until <= now + duration && until < sunset);
+  return env.IDENTITY.prepare(
+    "UPDATE grants SET actor=?,scopes='[]',expires_at=? WHERE workspace=? AND token_hash=? AND actor GLOB 'ChatGPT-????????-????-????-????-????????????' AND expires_at>? AND revoked_at IS NULL " +
+      "AND EXISTS(SELECT 1 FROM chatgpt_oauth WHERE grant_id=? AND resource=? AND code_hash IS NULL AND access_until>?) " +
+      "AND NOT EXISTS(SELECT 1 FROM grants WHERE workspace=? AND actor=?)",
+  )
+    .bind(
+      nativeTestActor,
+      until,
+      workspace,
+      hash,
+      until,
+      hash,
+      env.PUBLIC_ORIGIN + "/mcp",
+      now,
+      workspace,
+      nativeTestActor,
+    )
+    .run();
+}
+
 export async function ownerTest(
   root: Store,
   env: Env,
   workspace: string,
   options: Pick<EngineOptions, "billing" | "wake">,
   call?: { actor: Actor; name: string; input: any },
+  native = false,
 ) {
   demand(
     env.DEPLOY_ENV === "production" &&
       env.PUBLIC_ORIGIN === "https://app.poststeward.com" &&
       (await digest(workspace)) === workspacePin,
   );
-  const store = trialStore(root);
+  const principal = native ? nativeTestActor : testActor;
+  const store = trialStore(root, native);
   let saved = store.get<Approval>("approval");
   if (call && !call.actor.grant) {
     demand(
@@ -194,7 +229,7 @@ export async function ownerTest(
       await env.IDENTITY.prepare(
         "UPDATE grants SET revoked_at=? WHERE workspace=? AND actor=? AND revoked_at IS NULL",
       )
-        .bind(Date.now(), workspace, testActor)
+        .bind(Date.now(), workspace, principal)
         .run();
       return { stopped: true };
     }
@@ -210,7 +245,7 @@ export async function ownerTest(
   } else if (call) {
     demand(
       call.actor.workspace === workspace &&
-        call.actor.id === testActor &&
+        call.actor.id === principal &&
         call.actor.grant === saved?.hash,
     );
     testOperation(call.name, call.input);
@@ -237,11 +272,13 @@ export async function ownerTest(
     const hash = call.input.hash,
       until = Date.now() + duration;
     // Empty ordinary scopes. D1 survives an object rollback; no replacement or renewal.
-    const result = await env.IDENTITY.prepare(
-      "INSERT INTO grants (token_hash,workspace,actor,scopes,expires_at,revoked_at) SELECT ?,?,?,'[]',?,NULL WHERE NOT EXISTS (SELECT 1 FROM grants WHERE workspace=? AND actor=?)",
-    )
-      .bind(hash, workspace, testActor, until, workspace, testActor)
-      .run();
+    const result = native
+      ? await narrowChatGPTGrant(env, workspace, hash, until)
+      : await env.IDENTITY.prepare(
+          "INSERT INTO grants (token_hash,workspace,actor,scopes,expires_at,revoked_at) SELECT ?,?,?,'[]',?,NULL WHERE NOT EXISTS (SELECT 1 FROM grants WHERE workspace=? AND actor=?)",
+        )
+          .bind(hash, workspace, principal, until, workspace, principal)
+          .run();
     demand(result.meta.changes === 1);
     saved = {
       hash,
@@ -277,7 +314,7 @@ export async function ownerTest(
     await deployedGuide(env);
     demand(
       await isAuthorized(
-        { workspace, id: testActor, grant: saved.hash, scopes: [] },
+        { workspace, id: principal, grant: saved.hash, scopes: [] },
         env,
       ),
     );
@@ -288,7 +325,7 @@ export async function ownerTest(
   const approval = saved;
   const producer: Actor = {
     workspace,
-    id: testActor,
+    id: principal,
     grant: approval.hash,
     scopes: ["read", "campaign:write", "publish", "schedule"],
   };
@@ -378,7 +415,7 @@ export async function ownerTest(
       authorized: async (actor) =>
         actor.workspace === workspace &&
         (actor.grant
-          ? actor.grant === producer.grant && actor.id === testActor
+          ? actor.grant === producer.grant && actor.id === principal
           : actor.id === approval.owner.id) &&
         (await authorised()),
       resolveProducerGrant: async (hash, ws) =>
@@ -443,7 +480,7 @@ export async function ownerTest(
           stockFloor: 1,
           maxDailyDeliveries: 2,
           producer: { kind: "external_agent", grant: approval.hash },
-          idempotencyKey: testActor,
+          idempotencyKey: principal,
         },
         approval.owner,
       );

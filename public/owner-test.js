@@ -1,5 +1,5 @@
 const output = document.querySelector("output");
-async function submitOwnerTest(action) {
+async function submitOwnerTest(action, native = false) {
   output.textContent = "Checking owner session…";
   try {
     const session = await (
@@ -14,7 +14,8 @@ async function submitOwnerTest(action) {
       },
       body: JSON.stringify({
         action,
-        hash: document.querySelector("input").value,
+        native,
+        hash: native ? select.value : document.querySelector("input").value,
       }),
     });
     const body = await response.json();
@@ -28,3 +29,30 @@ document.querySelector("form").onsubmit = (e) => {
   submitOwnerTest("approve");
 };
 document.querySelector("#stop").onclick = () => submitOwnerTest("stop");
+
+const select = document.querySelector("#native");
+const grantButton = document.querySelector("#approve-native");
+select.onchange = () => {
+  grantButton.disabled = !select.value;
+};
+grantButton.onclick = async () => {
+  grantButton.disabled = true;
+  await submitOwnerTest("approve", true);
+};
+document.querySelector("#stop-native").onclick = () =>
+  submitOwnerTest("stop", true);
+async function connections() {
+  const response = await fetch("/api/grants", { cache: "no-store" });
+  if (!response.ok) return;
+  for (const grant of await response.json()) {
+    if (
+      /^ChatGPT-[0-9a-f-]{36}$/.test(grant.actor) &&
+      !grant.revoked_at &&
+      grant.expires_at > Date.now() + 10800000
+    )
+      select.add(new Option(grant.actor, grant.id));
+  }
+}
+connections().catch(() => {
+  output.textContent = "Unable to load grants.";
+});

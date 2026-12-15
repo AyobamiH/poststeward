@@ -1,5 +1,5 @@
 import { chatGPTAuth } from "./chatgpt.ts";
-import { ownerTest, trialActive, testActor } from "./owner-test.ts";
+import { ownerTest, trialActive, testActor, nativeTestActor } from "./owner-test.ts";
 import { DurableObject } from "cloudflare:workers";
 import { z } from "zod";
 import {
@@ -813,9 +813,9 @@ export class Workspace extends DurableObject<Env> {
         data.workspace,
         data.actor,
       );
-      if (path === "/owner-test") {
+      if (path === "/owner-test" || path === "/native-test") {
         return json(await ownerTest(this.store, this.env, data.workspace,
-          { billing, wake: (at) => this.wake(at) }, data));
+          { billing, wake: (at) => this.wake(at) }, data, path === "/native-test"));
       }
       let result: unknown;
       if (path.startsWith("/pilot/")) {
@@ -1020,12 +1020,12 @@ export class Workspace extends DurableObject<Env> {
     } finally {
       await this.ctx.storage.deleteAlarm();
       await this.schedule(engine, oauth);
-      if (trialActive(this.store)) {
+      for (const native of [false,true]) if (trialActive(this.store,native)) {
         try {
-          await ownerTest(this.store, this.env, workspace, { billing, wake: (at) => this.wake(at) });
+          await ownerTest(this.store, this.env, workspace, { billing, wake: (at) => this.wake(at) },undefined,native);
         } catch (error) {
           console.warn("owner_test_held", error instanceof Fault ? error.code : "unavailable");
-          if (trialActive(this.store)) await this.wake(Date.now() + 60000);
+          if (trialActive(this.store,native)) await this.wake(Date.now() + 60000);
         }
       }
       if (this.store.get("billing:attempt"))
@@ -1480,8 +1480,8 @@ async function route(
     }
     if (path === "/api/owner-test" && request.method === "POST") {
       await ownerAuthority(request, env, auth);
-      const body = await request.json() as { action: string; hash?: string };
-      return invoke(env, auth.actor, body.action, body, "/owner-test");
+      const body = await request.json() as { action: string; hash?: string; native?:boolean };
+      return invoke(env, auth.actor, body.action, body, body.native === true ? "/native-test" : "/owner-test");
     }
     if (path === "/api/spending"||path==="/api/spending/checkout"){
       requireValue(auth.browser&&!auth.actor.grant&&auth.actor.scopes.includes("admin"),"OWNER_SESSION_REQUIRED","The workspace owner must approve spending.",403);
@@ -2031,7 +2031,7 @@ async function route(
     }
     if (path === "/mcp")
       return mcp(request, env, auth.actor, async (name, input) => {
-        const response = await invoke(env, auth.actor, name, input);
+        const response = await invoke(env, auth.actor, name, input, auth.actor.id === nativeTestActor ? "/native-test" : "/operation");
         const value: any = await response.json();
         if (!response.ok)
           throw new Fault(
