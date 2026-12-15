@@ -16,6 +16,24 @@
         readback of the first. Authority lasts three hours and ends on
         revocation. No payment or subscription change.
       </p>
+      <h2>ChatGPT connection</h2>
+      <p>
+        Select a dedicated, newly connected ChatGPT grant. This replaces its
+        normal workspace access with the seven acceptance operations and
+        shortens its expiry to three hours. It cannot be restored or reused for
+        another test.
+      </p>
+      <label
+        >ChatGPT grant
+        <select id="native">
+          <option value="">Choose a connection</option>
+        </select></label
+      >
+      <button id="approve-native" disabled>
+        Restrict ChatGPT to two posts
+      </button>
+      <button id="stop-native">Revoke ChatGPT test</button>
+      <h2>Original agent</h2>
       <form>
         <label
           >Agent key fingerprint (SHA-256)

@@ -1,0 +1,41 @@
+body {
+  margin: 0;
+  background: #f5f7fa;
+  color: #16253a;
+  font:
+    1.1rem/1.55 system-ui,
+    sans-serif;
+}
+main {
+  max-width: 36rem;
+  margin: 6vh auto;
+  padding: clamp(1rem, 5vw, 3rem);
+  background: white;
+  border-radius: 1rem;
+}
+h1 {
+  line-height: 1.12;
+  margin-top: 0.5rem;
+}
+main > p:first-child {
+  color: #00635e;
+  font-weight: bold;
+  margin: 0;
+}
+#identity {
+  overflow-wrap: anywhere;
+}
+button {
+  background: #00635e;
+  color: white;
+  font: inherit;
+  border: 2px solid #00635e;
+  padding: 0.6rem 1rem;
+  border-radius: 0.5rem;
+  cursor: pointer;
+  margin: 0.35rem 0.25rem 0.35rem 0;
+}
+#deny {
+  background: white;
+  color: #00635e;
+}

@@ -420,6 +420,9 @@ export class Autonomy {
       409,
     );
     const policy = this.assertCurrent(project, current.revision);
+    if (actor.id.startsWith("ChatGPT-"))
+      requireValue(policy.producer?.kind === "external_agent", "AUTONOMY_PRODUCER_REQUIRED",
+        "Select this ChatGPT grant as the external producer before requesting work.", 403);
     if (refreshSource) return this.refreshSource(policy, refreshSource, actor);
     requireValue(
       !policy.error,

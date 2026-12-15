@@ -7,8 +7,10 @@ import { fund } from "./funding-fixture.ts";
 import { digest } from "../src/common.ts";
 import { owner } from "./helpers.ts";
 
-test(
-  "real Workers HTTP/MCP admits external content through database-backed standing authority without model calls or copy approval",
+import { connectChatGPT } from "./chatgpt-fixture.ts";
+
+for (const native of [false,true]) test(
+  (native ? "ChatGPT OAuth" : "Bearer") + " real Workers HTTP/MCP admits external content through database-backed standing authority without model calls or copy approval",
   { timeout: 45_000 },
   async (t) => {
     const secondWorkspace = "00000000-0000-4000-8000-000000000002";
@@ -175,6 +177,7 @@ test(
         );
       },
       {
+        OIDC_ISSUER:"https://accounts.google.com",
         DEPLOY_ENV: "staging",
         ADVANCED_ENABLED: "true",
         ADVANCED_ROLLOUT_MODE: "global",
@@ -266,7 +269,9 @@ test(
       hours: 1,
     });
     assert.equal(grantResponse.status, 201);
-    const grant = (await grantResponse.json()) as any;
+    const setupGrant = (await grantResponse.json()) as any;
+    const chat = native ? await connectChatGPT({mf,db}) : undefined;
+    const grant = chat || setupGrant;
     const secondToken = "external-other-tenant";
     await db
       .prepare("INSERT INTO grants VALUES (?,?,?,?,?,NULL)")
@@ -303,7 +308,7 @@ test(
     const call = async (
       name: string,
       input: unknown = {},
-      token = grant.token,
+      token = setupGrant.token,
     ) =>
       parsed(
         await mf.dispatchFetch(
@@ -397,6 +402,14 @@ test(
         idempotencyKey: "external-configure-001",
       }),
     );
+    let requestNumber = 100;
+    const inspect = (name:string,input:unknown={}) => native ? mcp(name,input,++requestNumber) : call(name,input);
+    if(chat){
+      const status=await inspect("workspace_status");
+      assert.equal(status.connection.grant,chat.id);
+      assert.equal(status.connection.executor,"hosted");
+      assert.ok(!("entitlement" in status));
+    }
     const initialOwnerMutations = ownerMutations;
     await mcp(
       "autonomy_request",
@@ -405,9 +418,9 @@ test(
     );
     let preparation: any;
     for (let attempt = 0; attempt < 40; attempt++) {
-      const policy = (await call("autonomy_list"))[0];
+      const policy = (await inspect("autonomy_list"))[0];
       if (policy.job)
-        preparation = (await call("preparation_export", { id: policy.job }))
+        preparation = (await inspect("preparation_export", { id: policy.job }))
           .preparation;
       if (preparation?.status === "awaiting_submission") break;
       await new Promise((resolve) => setTimeout(resolve, 100));
@@ -455,6 +468,7 @@ test(
       ],
       idempotencyKey: "external-submit-001",
     };
+    await chat?.refresh();
     await mcp("autonomy_submit", submission, 2);
     await mcp("autonomy_submit", submission, 3);
     const otherTenantRead = await mf.dispatchFetch(
@@ -471,7 +485,7 @@ test(
     assert.equal(otherTenantRead.status, 404);
     let receipts: any[] = [];
     for (let attempt = 0; attempt < 40; attempt++) {
-      receipts = await call("receipts_list");
+      receipts = await inspect("receipts_list");
       if (receipts.some((receipt) => receipt.status === "published_verified"))
         break;
       await new Promise((resolve) => setTimeout(resolve, 100));
@@ -481,8 +495,8 @@ test(
       1,
       JSON.stringify({
         receipts,
-        policies: await call("autonomy_list"),
-        preparation: await call("preparation_export", { id: preparation.id }),
+        policies: await inspect("autonomy_list"),
+        preparation: await inspect("preparation_export", { id: preparation.id }),
         outbound,
       }),
     );
@@ -503,7 +517,48 @@ test(
       !outbound.some((url) => /openai|cloudflare.*\/ai\//.test(url)),
       "No inference provider should be called",
     );
+    if (chat) {
+      const verified = await inspect("receipt_get", {delivery:receipts[0].id});
+      assert.equal(verified.status,"published_verified");
+      assert.equal(verified.postId,posts[0].id);
+      assert.ok(outbound.includes("https://api.x.com/2/tweets/"+verified.postId));
+      assert.equal((await inspect("autonomy_list"))[0].stock[0].deficit,1);
+      const next = await inspect("autonomy_request",{project:config.project,idempotencyKey:"native-second-request"});
+      assert.notEqual(next.preparation,preparation.id);
+      let refill:any;
+      for (let i=0;i<70;i++) {
+        refill=(await inspect("preparation_export",{id:next.preparation})).preparation;
+        if(refill.status==="awaiting_submission") break;
+        await new Promise(resolve=>setTimeout(resolve,125));
+      }
+      assert.ok(refill.priorPublications.includes(copy));
+      assert.equal(refill.status,"awaiting_submission");
+      const replacement = {...submission, preparation:refill.id,revision:refill.revision,sourceDigest:refill.sourceDigest,
+        drafts:[{...submission.drafts[0],text:"Investigating a failed delivery? Check the diagnostic timeline for the recorded recovery steps before deciding what to do next."}],
+        idempotencyKey:"native-replenish-002"};
+      await inspect("autonomy_submit",replacement);
+      let stock:any;
+      for(let i=0;i<70;i++){
+        stock=(await inspect("autonomy_list"))[0];
+        if(stock.stock[0].available===1) break;
+        await new Promise(resolve=>setTimeout(resolve,125));
+      }
+      assert.equal(stock.stock[0].deficit,0,JSON.stringify(stock));
+      const replenished = await inspect("receipts_list");
+      assert.equal(replenished.length,2);
+      assert.equal(replenished[0].status,"scheduled");
+      assert.equal(posts.length,1,"Respect the 15-minute destination interval");
+      assert.equal(ownerMutations,initialOwnerMutations);
+    }
     const models = await call("model_status");
     assert.equal(models.configured, false);
+    if(chat){
+      const revoked=await mf.dispatchFetch("https://publish.example/api/grants",{
+        method:"DELETE",headers:{Cookie:"__Host-session=external-owner-session",Origin:"https://publish.example","X-CSRF-Token":"external-owner-csrf","Content-Type":"application/json"},
+        body:JSON.stringify({id:chat.id})
+      });
+      assert.equal(revoked.status,200);
+      await chat.verifyRevoked();
+    }
   },
 );

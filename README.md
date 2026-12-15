@@ -8,6 +8,14 @@ Check the deployed service’s `/readiness.json` and workspace status for curren
 
 Staging is live at [poststeward-staging.woeinvests.workers.dev](https://poststeward-staging.woeinvests.workers.dev). The current authoritative generated ledger is [current release gates](docs/current-readiness.md). The dated [live external gates](docs/live-external-gates-2026-09-13.md) and other historical receipts remain useful evidence, but must not be used to repeat already accepted external effects.
 
+## ChatGPT connection
+
+Add the production MCP URL `https://app.poststeward.com/mcp` in a supported ChatGPT web workspace using OAuth and CIMD. See [connection and consent](public/chatgpt-setup.html). Only the pinned ChatGPT client and exact callback are supported by this OAuth server. Existing bearer clients keep their own transport.
+
+The connection offers a limited hosted producer toolset. Check `workspace_status` for grant identity, expiry, executor and plan. Select the matching external producer under the project policy. A connection alone grants no standing authority. PostSteward schedules admitted work independently. The client must run again to research and supply new material. Host confirmations can still apply.
+
+Apply additive migration 0029 separately before deploying. An older Worker ignores these tables. Parent grant expiry, revocation and workspace deletion govern the OAuth records. Replayed refresh tokens revoke the family.
+
 ## What runs
 
 - TypeScript Cloudflare Worker, D1 identity and one SQLite-backed Durable Object per workspace.
