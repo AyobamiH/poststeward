@@ -5,6 +5,7 @@ run-name: Deploy production revision ${{ github.sha }}
 # Live subscriptions require the reviewed release and both inclusive GBP prices.
 # Provider permissions, X funding and machine payments remain unchanged.
 # Deployment request: 2026-12-15-external-producer-standing-authority
+# Deployment request: 2026-12-15-owner-threads-acceptance
 on:
   push:
     branches: [main]

@@ -48,6 +48,8 @@ export interface BillingPort {
   portal(input: any, actor: Actor): Promise<unknown>;
 }
 export interface EngineOptions {
+  /** Isolated one-time owner acceptance, never a paid entitlement. */
+  ownerTest?: { active: () => boolean; capacity: (at: number, aliases: string[]) => void };
   /** Optional, explicitly authorised GET-only engagement transport. */
   engagementReader?: ReadReplies;
   now?: () => number;
@@ -149,7 +151,7 @@ export class Engine {
             scopes: scopes as Actor["scopes"],
           };
         }),
-      paid: () => this.paid(),
+      paid: () => this.paid() || this.options.ownerTest?.active() === true,
       paused: () => this.paused(),
       reserve: (campaign, at, actor, admission) =>
         this.reserve(campaign, at, "UTC", actor, true, undefined, admission),
@@ -812,7 +814,8 @@ export class Engine {
         parsed.error.issues.map((i) => ({ path: i.path, message: i.message })),
       );
     requireValue(
-      operation.tier === "free" || this.paid(),
+      operation.tier === "free" || this.paid() ||
+        (["autonomy_configure", "autonomy_list", "autonomy_request", "autonomy_submit", "preparation_export"].includes(name) && this.options.ownerTest?.active() === true),
       "ADVANCED_REQUIRED",
       "This operation requires active Autonomous access. Check the workspace plan before publishing.",
       402,
@@ -1090,7 +1093,9 @@ export class Engine {
   ): Promise<Delivery[]> {
     await this.validate(c);
     if (standing) await this.autonomy.assertAdmission(c, standing);
-    if (automatic || at > this.now()) {
+    if (standing && this.options.ownerTest) {
+      this.options.ownerTest.capacity(at, aliases);
+    } else if (automatic || at > this.now()) {
       await checkScheduleCapacity(
         this.env,
         actor,

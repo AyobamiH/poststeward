@@ -1,0 +1,35 @@
+<!doctype html>
+<html lang="en-GB">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width,initial-scale=1" />
+    <meta name="robots" content="noindex,nofollow" />
+    <title>PostSteward owner acceptance</title>
+    <script src="/owner-test.js" defer></script>
+  </head>
+  <body>
+    <main>
+      <h1>Owner acceptance for @poststeward on Threads</h1>
+      <p>
+        The selected agent can prepare and publish up to two single posts from
+        the public PostSteward agent guide. The second requires verified
+        readback of the first. Authority lasts three hours and ends on
+        revocation. No payment or subscription change.
+      </p>
+      <form>
+        <label
+          >Agent key fingerprint (SHA-256)
+          <input
+            name="hash"
+            required
+            pattern="[0-9a-f]{64}"
+            size="64"
+            autocomplete="off"
+        /></label>
+        <button>Authorise two posts</button>
+      </form>
+      <p><button id="stop">Revoke test grant</button></p>
+      <output aria-live="polite"></output>
+    </main>
+  </body>
+</html>
