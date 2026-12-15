@@ -31,6 +31,7 @@ export const hostedRuntimeOperations = new Set([
   "receipts_list",
   "autonomy_configure",
   "autonomy_request",
+  "autonomy_submit",
   "automation_configure",
   "automation_inspect",
   "automation_preview",
@@ -141,8 +142,13 @@ export async function bridgeOperation(
     409,
   );
   if (name === "runtime_schedule_create") {
-    await checkScheduleCapacity(env, actor, explicitTime(String(input.at)),
-      [input.provider as Provider], executor.activeInstallationId!);
+    await checkScheduleCapacity(
+      env,
+      actor,
+      explicitTime(String(input.at)),
+      [input.provider as Provider],
+      executor.activeInstallationId!,
+    );
   }
   const now = Date.now();
   await env.IDENTITY.prepare(
@@ -205,7 +211,13 @@ export async function claimCommand(
   const row = await env.IDENTITY.prepare(
     "SELECT * FROM runtime_commands WHERE workspace=? AND installation_id=? AND generation=? AND status='queued' AND expires_at>? AND (?=0 OR operation='runtime_schedule_cancel') ORDER BY created_at,id LIMIT 1",
   )
-    .bind(auth.workspace, auth.installationId, generation, Date.now(), cancelOnly ? 1 : 0)
+    .bind(
+      auth.workspace,
+      auth.installationId,
+      generation,
+      Date.now(),
+      cancelOnly ? 1 : 0,
+    )
     .first<CommandRow>();
   if (!row) return { command: null };
   if (!(await isAuthorized(commandActor(row), env))) {
@@ -262,7 +274,13 @@ export async function authorizeCommand(
   );
   if (row.operation === "runtime_schedule_create") {
     const input = JSON.parse(row.input);
-    await checkScheduleCapacity(env, commandActor(row), explicitTime(input.at), [input.provider], auth.installationId);
+    await checkScheduleCapacity(
+      env,
+      commandActor(row),
+      explicitTime(input.at),
+      [input.provider],
+      auth.installationId,
+    );
   }
   return { authorized: true };
 }

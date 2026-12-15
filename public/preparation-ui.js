@@ -72,6 +72,26 @@ export function mountPreparation({ invoke, action, show, onHandoff }) {
       ].map((name) => [name, String(fd.get(name) || "")]),
     );
   };
+  let grantInventory = [];
+  const eligibleProducerGrant = (grant) => {
+    let scopes;
+    try {
+      scopes = Array.isArray(grant.scopes)
+        ? grant.scopes
+        : JSON.parse(grant.scopes);
+    } catch {
+      return false;
+    }
+    return (
+      !grant.revoked_at &&
+      typeof grant.expires_at === "number" &&
+      grant.expires_at > Date.now() &&
+      Array.isArray(scopes) &&
+      ["read", "campaign:write", "publish", "schedule"].every((scope) =>
+        scopes.includes(scope),
+      )
+    );
+  };
   const modelForm = $("preparation-model");
   const supported = {
     openai: ["gpt-4.1-mini-2025-04-14"],
@@ -158,6 +178,45 @@ export function mountPreparation({ invoke, action, show, onHandoff }) {
           `${policy.project}: ${policy.enabled ? (policy.error ? "held: " + policy.error : policy.deferred ? "waiting for daily budget reset" : "running") : "paused"} · stock target ${policy.stockFloor} · spacing ${policy.intervalMinutes} minutes · daily maximum ${policy.maxDailyDeliveries} per destination`,
         ),
       );
+      const external = policy.producer?.kind === "external_agent";
+      const grant = external
+        ? grantInventory.find((entry) => entry.id === policy.producer.grant)
+        : undefined;
+      row.append(
+        element(
+          "p",
+          external
+            ? "Content producer: delegated agent" +
+                (grant ? " " + grant.actor : "")
+            : "Content producer: connected workspace model",
+        ),
+      );
+      const preparationId = policy.request?.preparation || policy.job;
+      const current = jobs.find((job) => job.id === preparationId);
+      const requestStatus = policy.request?.status || current?.status;
+      if (preparationId)
+        row.append(
+          element(
+            "p",
+            `Current supply request: ${preparationId} · ${requestStatus ? requestStatus.replaceAll("_", " ") : "load preparations to inspect"}`,
+          ),
+        );
+      for (const stock of policy.stock || [])
+        row.append(
+          element(
+            "p",
+            `${stock.alias}: ${stock.available} scheduled or in progress · ${stock.deficit} more needed`,
+          ),
+        );
+      if (external)
+        row.append(
+          element(
+            "p",
+            requestStatus === "awaiting_submission"
+              ? "Waiting for the selected agent to submit copy for the pinned sources and destinations. The source request is available in this preparation's private export."
+              : "The selected agent retrieves source requests and supplies copy within this project's standing authority.",
+          ),
+        );
       if (policy.enabled)
         control(row, "Pause " + policy.project, () =>
           mutate("autonomy_pause", { project: policy.project }),
@@ -282,20 +341,28 @@ export function mountPreparation({ invoke, action, show, onHandoff }) {
       if (selection) focused.setSelectionRange(...selection);
     }
     clearTimeout(timer);
-    hasPending = jobs.some((job) => ["queued", "running"].includes(job.status));
+    hasPending = jobs.some((job) =>
+      ["queued", "running", "awaiting_submission"].includes(job.status),
+    );
+    const processing = jobs.some((job) =>
+      ["queued", "running"].includes(job.status),
+    );
     if (hasPending)
-      timer = setTimeout(async () => {
-        if (polling || document.hidden) return;
-        polling = true;
-        try {
-          await refresh();
-        } catch {
-          $("preparation-model-status").textContent =
-            "Preparation status could not be refreshed. Use Load settings to inspect existing jobs before retrying.";
-        } finally {
-          polling = false;
-        }
-      }, 6000);
+      timer = setTimeout(
+        async () => {
+          if (polling || document.hidden) return;
+          polling = true;
+          try {
+            await refresh();
+          } catch {
+            $("preparation-model-status").textContent =
+              "Preparation status could not be refreshed. Use Load settings to inspect existing jobs before retrying.";
+          } finally {
+            polling = false;
+          }
+        },
+        processing ? 6000 : 30000,
+      );
   }
   async function mutate(name, input) {
     const result = await invoke(name, { ...input, idempotencyKey: key() });
@@ -305,6 +372,20 @@ export function mountPreparation({ invoke, action, show, onHandoff }) {
       if (node.dataset.jobId === input.id) delete node.dataset.dirty;
     await refresh();
     return result;
+  }
+  async function downloadPreparation(id) {
+    const exported = await invoke("preparation_export", { id });
+    const url = URL.createObjectURL(
+      new Blob([JSON.stringify(exported, null, 2)], {
+        type: "application/json",
+      }),
+    );
+    const link = element("a");
+    link.href = url;
+    link.download = "poststeward-preparation-" + id + ".json";
+    link.click();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+    return exported;
   }
   function preparationSummary(job, unsavedRevision) {
     const summary = element(
@@ -376,6 +457,88 @@ export function mountPreparation({ invoke, action, show, onHandoff }) {
         `State: ${job.error?.code === "PREPARATION_CONTEXT_REQUIRED" ? "Needs more context" : job.status.replaceAll("_", " ")} · revision ${job.revision} · ${job.stage} · ${job.usage.length} model calls completed`,
       ),
     );
+    if (job.producer === "external_agent") {
+      article.append(
+        element(
+          "p",
+          job.status === "awaiting_submission"
+            ? "Waiting for the selected agent to submit copy against this pinned source request. Accepted supply proceeds under the project's standing authority without per-post owner approval."
+            : "External agent supply runs under the project's saved standing authority. Inspect its current state and pinned request here.",
+        ),
+        element(
+          "p",
+          "Requested destinations: " +
+            (job.channels || [])
+              .map((channel) => `${channel.alias} (${channel.provider})`)
+              .join(", "),
+        ),
+      );
+      if (job.error) article.append(element("p", job.error.message));
+      if (job.sourceDigest) {
+        const pinned = element(
+          "pre",
+          `Pinned commit: ${job.sha}\nSource request digest: ${job.sourceDigest}`,
+        );
+        pinned.className = "source-evidence";
+        pinned.tabIndex = 0;
+        pinned.setAttribute("aria-label", "Pinned source identifiers");
+        article.append(pinned);
+      }
+      const sources = element("details");
+      sources.append(element("summary", "Pinned sources and instructions"));
+      if (job.coverage) sources.append(element("p", job.coverage));
+      for (const gap of job.gaps || [])
+        sources.append(element("p", "Source coverage: " + gap));
+      for (const [name, label] of [
+        ["audience", "Audience"],
+        ["objective", "Objective"],
+        ["productContext", "Approved product context"],
+        ["brandVoice", "Brand voice"],
+        ["exclusions", "Exclusions"],
+        ["callToAction", "Call to action"],
+      ]) {
+        if (job.context?.[name])
+          sources.append(element("h4", label), element("p", job.context[name]));
+      }
+      for (const item of job.evidence || []) {
+        sources.append(
+          element("h4", `${item.id} · ${item.kind.replaceAll("_", " ")}`),
+        );
+        const quote = element("pre", item.text);
+        quote.className = "source-evidence";
+        quote.tabIndex = 0;
+        quote.setAttribute("aria-label", "Source evidence " + item.id);
+        sources.append(quote);
+      }
+      article.append(sources);
+      for (const draft of job.drafts || []) {
+        const variant = element("section");
+        variant.className = "preparation-variant";
+        variant.append(element("h4", draft.alias));
+        field(variant, "Submitted channel text", draft.text, 6).readOnly = true;
+        article.append(variant);
+      }
+      if (job.checkMethod === "deterministic_external")
+        article.append(
+          element(
+            "p",
+            "Validation: deterministic source references, destinations and format. Editorial judgement is supplied by the delegated producer.",
+          ),
+        );
+      if (job.campaign)
+        article.append(
+          element(
+            "p",
+            "Admitted campaign: " +
+              job.campaign +
+              ". Scheduling and publication outcomes appear in the existing delivery receipts.",
+          ),
+        );
+      control(article, "Download private source request and preparation", () =>
+        downloadPreparation(job.id),
+      );
+      return compactPreparation(article, job);
+    }
     const funding = element("details");
     funding.className = "preparation-funding";
     funding.append(
@@ -763,17 +926,7 @@ export function mountPreparation({ invoke, action, show, onHandoff }) {
           throw new Error(
             "Save or discard unsaved edits before exporting the saved preparation.",
           );
-        exported = await invoke("preparation_export", { id: job.id });
-        const url = URL.createObjectURL(
-          new Blob([JSON.stringify(exported, null, 2)], {
-            type: "application/json",
-          }),
-        );
-        const link = element("a");
-        link.href = url;
-        link.download = "poststeward-preparation-" + job.id + ".json";
-        link.click();
-        setTimeout(() => URL.revokeObjectURL(url), 1000);
+        exported = await downloadPreparation(job.id);
         confirmed.disabled = false;
       });
     }
@@ -872,6 +1025,31 @@ export function mountPreparation({ invoke, action, show, onHandoff }) {
     action(() => mutate("model_disconnect", {}));
   const sourceForm = $("preparation-create");
   const sourceKind = sourceForm.elements.sourceKind;
+  const producerKind = sourceForm.elements.producerKind;
+  const producerFields = () => {
+    const external = producerKind.value === "external_agent";
+    $("autonomy-agent-setup").hidden = !external;
+    sourceForm.elements.producerGrant.disabled = !external;
+    $("autonomy-producer-notice").textContent = external
+      ? "The selected agent retrieves pinned source requests and supplies its own copy. No workspace model connection or model-generation spending consent is needed. PostSteward checks submissions before scheduling within the saved limits."
+      : "PostSteward uses your connected model within its saved limits to produce and check supply.";
+    $("autonomy-standing-consent").textContent = external
+      ? "I authorise the selected agent to produce supply from these sources and instructions, and automatic publishing to this project's accounts after source, destination and format checks. Individual posts will not wait for my approval."
+      : "I authorise ongoing model use within my saved budget and automatic publishing to this project's accounts after source and editorial checks. Individual posts will not wait for my approval.";
+    const eligible = grantInventory.filter(eligibleProducerGrant);
+    $("autonomy-agent-notice").textContent = eligible.length
+      ? "Only current agents with Inspect, Create campaigns and routes, Publish now, and Schedule and cancel permissions are listed. Revoke or renew their access in Agent access."
+      : "No eligible agent is available. Use Agent access to manage a current grant with Inspect, Create campaigns and routes, Publish now, and Schedule and cancel permissions.";
+    $("autonomy-start").disabled = external && !eligible.length;
+  };
+  producerKind.onchange = () => {
+    sourceForm.elements.standingConsent.checked = false;
+    producerFields();
+  };
+  sourceForm.elements.producerGrant.onchange = () => {
+    sourceForm.elements.standingConsent.checked = false;
+  };
+  producerFields();
   const sourceFields = () => {
     const repository = sourceKind.value === "repository";
     const docs = sourceForm.elements.documentationPaths;
@@ -894,12 +1072,37 @@ export function mountPreparation({ invoke, action, show, onHandoff }) {
   sourceFields();
   $("preparation-create").onsubmit = (event) => {
     event.preventDefault();
-    const fd = new FormData(event.currentTarget);
+    const form = event.currentTarget;
     const autonomous = event.submitter?.value === "autonomous";
+    const external = autonomous && producerKind.value === "external_agent";
+    const spend = form.elements.spendConsent;
+    const previouslyDisabled = spend.disabled;
+    let valid;
+    try {
+      // External supply uses its own producer; validate every shared input
+      // without requiring consent to a workspace model request.
+      if (external) spend.disabled = true;
+      valid = form.reportValidity();
+    } finally {
+      spend.disabled = previouslyDisabled;
+    }
+    if (!valid) return;
+    const fd = new FormData(form);
     action(async () => {
       if (autonomous && !fd.has("standingConsent"))
         throw new Error(
-          "Confirm standing model and publishing authority before starting.",
+          "Confirm standing content production and publishing authority before starting.",
+        );
+      if (
+        external &&
+        !grantInventory.some(
+          (grant) =>
+            grant.id === fd.get("producerGrant") &&
+            eligibleProducerGrant(grant),
+        )
+      )
+        throw new Error(
+          "Select a current delegated agent with the required publishing permissions.",
         );
       await mutate(autonomous ? "autonomy_configure" : "preparation_create", {
         project: fd.get("project"),
@@ -921,6 +1124,9 @@ export function mountPreparation({ invoke, action, show, onHandoff }) {
         ...(autonomous
           ? {
               enabled: true,
+              producer: external
+                ? { kind: "external_agent", grant: fd.get("producerGrant") }
+                : { kind: "workspace_model" },
               intervalMinutes: Number(fd.get("intervalMinutes")),
               stockFloor: Number(fd.get("stockFloor")),
               maxDailyDeliveries: Number(fd.get("maxDailyDeliveries")),
@@ -929,12 +1135,34 @@ export function mountPreparation({ invoke, action, show, onHandoff }) {
       });
       show(
         autonomous
-          ? "Autonomous publishing started. Checked, distinct supply will be scheduled within your account cadence and model budget. Inspect stock or pause under Autonomous projects."
+          ? external
+            ? "External agent authority saved. The selected agent can request pinned sources and submit supply. Accepted copy will be scheduled within your account limits. Inspect requests or pause under Autonomous projects."
+            : "Autonomous publishing started. Checked, distinct supply will be scheduled within your account cadence and model budget. Inspect stock or pause under Autonomous projects."
           : "Preparation queued. Inspect strategy, evidence and drafts here; no publication or schedule was created.",
       );
     });
   };
   return {
+    setGrants(grants) {
+      grantInventory = grants;
+      const select = sourceForm.elements.producerGrant;
+      const previous = select.value;
+      select.replaceChildren();
+      const prompt = element("option", "Select an eligible agent");
+      prompt.value = "";
+      select.append(prompt);
+      for (const grant of grants.filter(eligibleProducerGrant)) {
+        const option = element(
+          "option",
+          `Agent ${grant.actor} · expires ${new Date(grant.expires_at).toLocaleString("en-GB", { timeZoneName: "short" })}`,
+        );
+        option.value = grant.id;
+        select.append(option);
+      }
+      if ([...select.options].some((option) => option.value === previous))
+        select.value = previous;
+      producerFields();
+    },
     setExecutor(mode) {
       $("autonomy-setup").hidden = mode === "local";
     },

@@ -168,6 +168,7 @@ test("real Workers runtime serves discovery, isolates tenants and runs HTTP/MCP 
     for (const name of [
       "autonomy_configure",
       "autonomy_request",
+      "autonomy_submit",
       "autonomy_pause",
       "autonomy_list",
     ])

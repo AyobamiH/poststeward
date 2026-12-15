@@ -32,7 +32,7 @@ export async function readPreparationEvidence(
   requireValue(
     !link?.private || selection.allowPrivate,
     "PRIVATE_SOURCE_REVIEW_REQUIRED",
-    "Approve disclosure of this selected private release to the workspace model provider first.",
+    "Approve disclosure of this selected private source to the configured producer first.",
     403,
   );
   let token: string | undefined;

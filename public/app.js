@@ -486,6 +486,7 @@ async function refresh() {
     line(r, p.accounts.join(", "));
   });
   preparationUI.setProjects(projects);
+  preparationUI.setGrants(grants);
   preparationUI.setExecutor(local ? "local" : "hosted");
   for (const id of ["project-select", "profile-project"]) {
     const previous = $(id).value;

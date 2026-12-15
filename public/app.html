@@ -694,14 +694,16 @@
                       <label
                         ><input name="allowPrivate" type="checkbox" /> I approve
                         disclosure of this selected private release, bounded
-                        patches and documentation to my connected model
-                        provider. The repository must already be linked to this
-                        workspace.</label
+                        patches and documentation to my workspace model for
+                        model generation, or to my selected agent for external
+                        autonomous publishing. The repository must already be
+                        linked to this workspace.</label
                       >
                       <label
                         ><input name="allowUnreleased" type="checkbox" /> I
                         approve disclosure of selected unreleased details to my
-                        connected model provider.</label
+                        workspace model for model generation, or to my selected
+                        agent for external autonomous publishing.</label
                       >
                       <p id="preparation-spend-notice" class="muted">
                         Generation is a paid API operation against the selected
@@ -710,18 +712,50 @@
                       </p>
                       <label
                         ><input name="spendConsent" type="checkbox" required />
-                        I authorize this bounded generation request against the
-                        selected model account.</label
+                        For model generation, I authorise this bounded request
+                        against the selected model account.</label
                       ><button>Prepare strategy and original drafts</button>
                       <details id="autonomy-setup">
                         <summary>Run this project autonomously</summary>
                         <p>
                           Hosted PostSteward keeps useful, distinct supply
                           flowing from these sources and editorial instructions.
-                          Connect accounts and your model first. Advanced access
-                          is required. The hosted service runs without a local
-                          installation.
+                          Choose who produces the content, then authorise this
+                          project's sources, instructions and publishing limits
+                          once. Advanced access and connected destinations are
+                          required.
                         </p>
+                        <label
+                          >Autonomous content producer<select
+                            name="producerKind"
+                            id="autonomy-producer"
+                            aria-describedby="autonomy-producer-notice"
+                          >
+                            <option value="workspace_model">
+                              Connected workspace model
+                            </option>
+                            <option value="external_agent">
+                              Existing delegated agent
+                            </option>
+                          </select></label
+                        >
+                        <p id="autonomy-producer-notice" class="muted">
+                          PostSteward uses your connected model within its saved
+                          limits to produce and check supply.
+                        </p>
+                        <div id="autonomy-agent-setup" hidden>
+                          <label
+                            >Delegated agent<select
+                              name="producerGrant"
+                              id="autonomy-agent"
+                              aria-describedby="autonomy-agent-notice"
+                              disabled
+                            >
+                              <option value="">Select an eligible agent</option>
+                            </select></label
+                          >
+                          <p id="autonomy-agent-notice" class="muted"></p>
+                        </div>
                         <label
                           >Spacing in minutes<input
                             name="intervalMinutes"
@@ -747,13 +781,21 @@
                             value="3"
                         /></label>
                         <label
-                          ><input name="standingConsent" type="checkbox" />I
-                          authorise ongoing model use within my saved budget and
-                          automatic publishing to this project's accounts after
-                          source and editorial checks. Individual posts will not
-                          wait for my approval.</label
+                          ><input name="standingConsent" type="checkbox" />
+                          <span id="autonomy-standing-consent"
+                            >I authorise ongoing model use within my saved
+                            budget and automatic publishing to this project's
+                            accounts after source and editorial checks.
+                            Individual posts will not wait for my
+                            approval.</span
+                          ></label
                         >
-                        <button name="intent" value="autonomous">
+                        <button
+                          id="autonomy-start"
+                          name="intent"
+                          value="autonomous"
+                          formnovalidate
+                        >
                           Start autonomous publishing
                         </button>
                       </details>
@@ -878,11 +920,12 @@
                   <p class="muted">
                     Issue the smallest useful grant. Tokens are scoped, expiring
                     and revocable; owner-only controls are not delegated here.
-                    Direct agent copy waits for owner review. For ongoing work,
-                    configure autonomous publishing with sources, context and
-                    account limits once. Your agent can request supply through
-                    autonomy_request; checked supply then runs within that
-                    standing authority.
+                    For ongoing work, select an existing agent as the autonomous
+                    content producer, then save sources, context and account
+                    limits once. That agent can retrieve pinned source requests
+                    and submit its own copy. Accepted supply runs within the
+                    standing authority without per-post owner approval. Direct
+                    copy outside that authority still uses owner review.
                   </p>
                   <form id="grant">
                     <fieldset>

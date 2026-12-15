@@ -1,8 +1,10 @@
 # PostSteward
 
-Reliable social publishing for humans and AI agents, with a Cloudflare-hosted control plane and an installable Post-Once-derived local runtime. PostSteward turns approved content into publication, explicit schedules and inspectable receipts. Advanced adds continuing campaign management for USD 5 per workspace/month.
+PostSteward lets people and AI agents publish to connected social accounts, schedule posts and inspect delivery receipts. Use the Cloudflare-hosted service or pair an installable local runtime derived from Post-Once.
 
-**Status: restricted admission on staging and production. Live-accepted evidence includes owner Google sign-in, one controlled Threads publication with independent provider readback, a real Threads OAuth callback/code exchange with a current healthy long-lived owner connection, Inspect-only HTTP/remote-MCP grant plus post-revocation denial, the Stripe sandbox lifecycle, protected encryption-root cutover, selected-private-repository GitHub authority, production edge/main-protection/alert/capacity controls and hosted cross-tenant isolation. X application credentials are configured but no owner X connection is accepted. LinkedIn application credentials and owner connection are absent; the verified PostSteward Page identity is not OAuth authority. Native WebMCP execution, approximate-time PITR, Advanced, MPP and public signup remain open or disabled.**
+Professional costs £12 per month. Autonomous costs £29 per month and lets an owner delegate recurring publishing to a named agent within a project policy. The [agent guide](public/docs/agent-guide.md#external-producer-cycle) explains how to supply exact copy, recover requests and check publication.
+
+Check the deployed service’s `/readiness.json` and workspace status for current signup, billing, provider and automation availability. Staging and production have separate controls.
 
 Staging is live at [poststeward-staging.woeinvests.workers.dev](https://poststeward-staging.woeinvests.workers.dev). The current authoritative generated ledger is [current release gates](docs/current-readiness.md). The dated [live external gates](docs/live-external-gates-2026-09-13.md) and other historical receipts remain useful evidence, but must not be used to repeat already accepted external effects.
 
@@ -21,25 +23,35 @@ Staging is live at [poststeward-staging.woeinvests.workers.dev](https://poststew
 - Stripe recurring Checkout, Portal and signed-webhook reconciliation plus a separately disabled MPP foundation. The staging sandbox lifecycle is accepted; that does not by itself enable paid production automation.
 - Protected mixed-root credential reads and bounded rewrap/cutover support. The active staging writer is `next`; the legacy root is deliberately retained for recovery and must not be retired merely for another receipt.
 
-## Free and Advanced
+## Professional and Autonomous
 
-Production registration remains invitation-only. This review branch requires independently funded X allowances, including for readback and local relay. See [commercial controls](docs/commercial-controls.md).
+Professional is £12 per month and Autonomous is £29 per month. The free preview uses sample data; live destinations and publishing require a paid workspace. Provider access and customer-funded model generation have separate permissions and allowances. See [commercial controls](docs/commercial-controls.md).
 
-The existing Free feature set includes verified account routing, immutable campaigns, publish-now dispatch, explicit schedules, cancellation/replacement, durable receipts, export, available on-demand metrics and all agent transports.
+Both plans support scoped agent access, verified account routing, immutable campaigns, explicit publishing and scheduling, cancellation, durable receipts, export and available on-demand metrics. Direct agent-created deliveries use the owner-review route. Autonomous additionally supports standing-authority production, replenishment, paced allocation and the supported scheduled observation paths.
 
-The production monthly GBP price remains undecided. The historical USD 5 sandbox price is test data. Advanced adds continuing source monitoring, replenishment, rolling allocation, spacing controls and scheduled metrics. `ADVANCED_ENABLED` remains false until the Advanced product path itself has live source-to-allocation-to-provider/readback-to-metrics evidence and the chosen production controls are accepted. Stripe sandbox acceptance is already preserved and must not be repeated merely to unblock this product test. MPP remains a separate optional gate.
+Signup and Autonomous rollout are environment-specific. Inspect `/readiness.json` and the authenticated workspace status for current availability, entitlement, executor and provider permissions. The internal `advanced` tier names Autonomous; it is separate from funding and standing publishing authority. MPP remains optional.
 
 ## Autonomous publishing
 
-Hosted PostSteward can run without installing the local runtime. Connect destinations
-and your own bounded model account, then choose **Run this project autonomously**
-under AI preparation. Set sources, audience, voice, exclusions and cadence once.
-The controller fills account-specific stock, checks evidence and editorial issues,
-admits immutable copy, schedules it through the existing publisher, records receipts
-and replenishes after consumption. Routine copy does not wait for owner approval.
-Advanced access is required; model spending remains a separate owner-set allowance.
-Agents use `autonomy_list` and `autonomy_request` through HTTP or MCP. Direct,
-unadmitted agent copy retains the manual review path.
+Hosted PostSteward can run without installing the local runtime. Connect destinations,
+then choose a producer under **Run this project autonomously**: a bounded workspace
+model or an existing delegated external agent. Set sources, audience, voice,
+exclusions and cadence once. The selected external agent needs read, campaign-write,
+publish and schedule scopes; its content does not require a workspace model key.
+
+Agents inspect stock with `autonomy_list` and request an actual deficit with
+`autonomy_request`. For an external producer, `preparation_export` returns the pinned
+evidence, context, destination bindings, request revision and source digest. The
+agent supplies its own strategy, exact channel text and evidence references through
+`autonomy_submit`. Server checks bind the immutable contribution to current standing
+authority before the existing publisher schedules it. The agent can disconnect,
+inspect receipts later and fulfil subsequent stock requests without per-copy owner
+review. Revoking the grant or pausing the policy fences further writes.
+
+Autonomous access is required. The workspace-model producer retains its independent
+model connection and spending controls. Ordinary direct, unadmitted agent submissions
+retain their existing review route. See the [agent guide](public/docs/agent-guide.md)
+for the external submission and retry contract.
 
 Both hosted delivery and the local runtime remain supported. The local runtime
 adopts Post-Once's bounded rolling supply recovery and post-consumption refill

@@ -1,6 +1,11 @@
 import { Fault, requireValue, uid } from "./common.ts";
 import type { Context, Selection } from "./preparation-contracts.ts";
-import type { Preparation, PreparationJob } from "./preparation.ts";
+import type {
+  ExternalPreparationSubmission,
+  ExternalSourceRefresh,
+  Preparation,
+  PreparationJob,
+} from "./preparation.ts";
 import type {
   Account,
   Actor,
@@ -10,8 +15,13 @@ import type {
   Store,
 } from "./types.ts";
 
+export type StandingProducer =
+  { kind: "workspace_model" } | { kind: "external_agent"; grant: string };
+
 export interface StandingAuthority {
   project: string;
+  producer?: StandingProducer;
+  producerAuthority?: Actor;
   revision: number;
   enabled: boolean;
   selection: Selection;
@@ -41,6 +51,10 @@ export class Autonomy {
       now: () => number;
       wake: (at: number) => Promise<void>;
       authorized: (actor: Actor) => Promise<boolean>;
+      resolveProducerGrant?: (
+        grant: string,
+        workspace: string,
+      ) => Promise<Actor | undefined>;
       paid: () => boolean;
       paused: () => boolean;
       reserve: (
@@ -55,9 +69,41 @@ export class Autonomy {
   private policies() {
     return this.store.list<StandingAuthority>("autonomy:");
   }
+  private stock(policy: StandingAuthority) {
+    const active = this.store
+      .list<Delivery>("delivery:")
+      .filter(
+        (delivery) =>
+          delivery.project === policy.project &&
+          ["scheduled", "executing", "waiting_container"].includes(
+            delivery.status,
+          ),
+      );
+    return policy.accounts.map(({ alias }) => {
+      const available = active.filter(
+        (delivery) => delivery.account === alias,
+      ).length;
+      return {
+        alias,
+        available,
+        deficit: Math.max(0, policy.stockFloor - available),
+      };
+    });
+  }
   private public(policy: StandingAuthority) {
-    const { authority, ...value } = policy;
-    return value;
+    const { authority, producerAuthority, ...value } = policy;
+    return {
+      ...value,
+      stock: this.stock(policy),
+      request: policy.job
+        ? {
+            preparation: policy.job,
+            status:
+              this.store.get<PreparationJob>("preparation:" + policy.job)
+                ?.status || "missing",
+          }
+        : null,
+    };
   }
   list() {
     return this.policies().map((policy) => this.public(policy));
@@ -70,7 +116,70 @@ export class Autonomy {
       403,
     );
   }
-  configure(input: any, actor: Actor) {
+  private async resolveProducer(grant: string, workspace: string) {
+    requireValue(
+      this.options.resolveProducerGrant,
+      "AUTONOMY_PRODUCER_UNAVAILABLE",
+      "External producer grant verification is unavailable.",
+      503,
+    );
+    const actor = await this.options.resolveProducerGrant(grant, workspace);
+    requireValue(
+      actor?.grant === grant &&
+        actor.workspace === workspace &&
+        !!actor.id &&
+        !actor.scopes.includes("admin") &&
+        (["read", "campaign:write", "publish", "schedule"] as const).every(
+          (scope) => actor.scopes.includes(scope),
+        ),
+      "AUTONOMY_PRODUCER_REQUIRED",
+      "Choose an active grant in this workspace with read, campaign:write, publish and schedule authority.",
+      403,
+    );
+    requireValue(
+      await this.options.authorized(actor),
+      "AUTONOMY_PRODUCER_REQUIRED",
+      "The external producer grant expired or was revoked.",
+      403,
+    );
+    return actor;
+  }
+  private async assertProducer(policy: StandingAuthority, actor?: Actor) {
+    requireValue(
+      policy.producer?.kind === "external_agent" && policy.producerAuthority,
+      "AUTONOMY_PRODUCER_REQUIRED",
+      "This project has no external producer authority.",
+      403,
+    );
+    const current = await this.resolveProducer(
+      policy.producer.grant,
+      policy.authority.workspace,
+    );
+    requireValue(
+      current.id === policy.producerAuthority.id &&
+        current.grant === policy.producerAuthority.grant &&
+        (!actor ||
+          (actor.workspace === current.workspace &&
+            actor.id === current.id &&
+            actor.grant === current.grant &&
+            (["read", "campaign:write", "publish", "schedule"] as const).every(
+              (scope) => actor.scopes.includes(scope),
+            ))),
+      "AUTONOMY_PRODUCER_REQUIRED",
+      "Only the owner-selected external producer can supply this project.",
+      403,
+    );
+    return current;
+  }
+  private runnable(policy: StandingAuthority) {
+    return (
+      policy.producer?.kind !== "external_agent" ||
+      (policy.job &&
+        this.store.get<PreparationJob>("preparation:" + policy.job)?.status !==
+          "awaiting_submission")
+    );
+  }
+  async configure(input: any, actor: Actor) {
     this.owner(actor);
     requireValue(
       input.selection.sourceKind !== "repository" ||
@@ -87,12 +196,20 @@ export class Autonomy {
       "Choose a project with one to three connected destinations.",
       409,
     );
-    requireValue(
-      this.preparation.status().configured,
-      "MODEL_NOT_CONNECTED",
-      "Connect your bounded workspace model account first.",
-      409,
-    );
+    const producer: StandingProducer = input.producer || {
+      kind: "workspace_model",
+    };
+    const producerAuthority =
+      producer.kind === "external_agent"
+        ? await this.resolveProducer(producer.grant, actor.workspace)
+        : undefined;
+    if (producer.kind === "workspace_model")
+      requireValue(
+        this.preparation.status().configured,
+        "MODEL_NOT_CONNECTED",
+        "Connect your bounded workspace model account first.",
+        409,
+      );
     const accounts = project.accounts.map((alias) => {
       const account = this.store.get<Account>("account:" + alias);
       requireValue(
@@ -108,6 +225,8 @@ export class Autonomy {
     );
     const policy: StandingAuthority = {
       project: project.id,
+      producer,
+      ...(producerAuthority ? { producerAuthority } : {}),
       revision: (previous?.revision || 0) + 1,
       enabled: input.enabled,
       selection: input.selection,
@@ -175,6 +294,9 @@ export class Autonomy {
       403,
     );
     this.assertCurrent(campaign.project, admission.revision);
+    if (policy.producer?.kind === "external_agent")
+      await this.assertProducer(policy);
+    this.assertCurrent(campaign.project, admission.revision);
     const job = this.store.get<PreparationJob>(
       "preparation:" + admission.preparation,
     );
@@ -182,7 +304,13 @@ export class Autonomy {
       job?.campaign === campaign.id &&
         job.digest === admission.digest &&
         job.standingRevision === admission.revision &&
-        job.status === "handed_off",
+        job.status === "handed_off" &&
+        (policy.producer?.kind === "external_agent"
+          ? job.producer === "external_agent" &&
+            job.actor.grant === policy.producer.grant &&
+            job.actor.id === policy.producerAuthority?.id &&
+            job.actor.workspace === policy.authority.workspace
+          : job.producer !== "external_agent"),
       "STANDING_ADMISSION_REQUIRED",
       "Only checked, immutable editorial supply admitted under this project policy can publish autonomously.",
       409,
@@ -201,7 +329,9 @@ export class Autonomy {
     await this.assertAdmission(campaign, admission);
   }
   async scheduleNext() {
-    const policies = this.policies().filter((p) => p.enabled && !p.error);
+    const policies = this.policies().filter(
+      (p) => p.enabled && !p.error && this.runnable(p),
+    );
     if (policies.length && this.options.paid() && !this.options.paused())
       await this.options.wake(
         Math.max(
@@ -226,25 +356,47 @@ export class Autonomy {
     } else policy.error = code;
     this.store.put("autonomy:" + policy.project, policy);
   }
-  private async beginRequest(policy: StandingAuthority, actor: Actor) {
-    this.preparation.assertRequestAuthority(actor, policy.selection);
-    policy.job = uid();
-    policy.deferred = undefined;
-    policy.nextRun = this.options.now() + 1000;
-    // Reserve the durable request before any awaited work; concurrent requests reuse it.
-    this.store.put("autonomy:" + policy.project, policy);
+  private async beginRequest(
+    policy: StandingAuthority,
+    actor: Actor,
+  ): Promise<{ id: string; reused?: boolean }> {
+    if (policy.producer?.kind === "external_agent")
+      await this.assertProducer(policy, actor);
+    else this.preparation.assertRequestAuthority(actor, policy.selection);
+    policy = this.assertCurrent(policy.project, policy.revision);
+    if (policy.job) return { id: policy.job, reused: true };
+    const id = uid();
+    const input = {
+      id,
+      project: policy.project,
+      selection: policy.selection,
+      context: policy.context,
+    };
     this.preparation.trimConsumedStandingHistory();
-    try {
-      return await this.preparation.create(
-        {
-          id: policy.job,
-          project: policy.project,
-          selection: policy.selection,
-          context: policy.context,
-        },
+    if (policy.producer?.kind === "external_agent") {
+      const job = await this.preparation.createExternal(
+        input,
         actor,
         policy.revision,
+        () => {
+          const current = this.assertCurrent(policy.project, policy.revision);
+          if (current.job) return current.job;
+          current.job = id;
+          current.deferred = undefined;
+          current.nextRun = this.options.now() + 1000;
+          this.store.put("autonomy:" + current.project, current);
+          return id;
+        },
       );
+      return { id: job.id, reused: job.reused };
+    }
+    policy.job = id;
+    policy.deferred = undefined;
+    policy.nextRun = this.options.now() + 1000;
+    this.store.put("autonomy:" + policy.project, policy);
+    try {
+      const job = await this.preparation.create(input, actor, policy.revision);
+      return { id: job.id };
     } catch (error) {
       if (
         this.store.get<StandingAuthority>("autonomy:" + policy.project)
@@ -255,7 +407,11 @@ export class Autonomy {
       throw error;
     }
   }
-  async request(project: string, actor: Actor) {
+  async request(
+    project: string,
+    actor: Actor,
+    refreshSource?: ExternalSourceRefresh,
+  ) {
     const current = this.store.get<StandingAuthority>("autonomy:" + project);
     requireValue(
       current,
@@ -264,6 +420,7 @@ export class Autonomy {
       409,
     );
     const policy = this.assertCurrent(project, current.revision);
+    if (refreshSource) return this.refreshSource(policy, refreshSource, actor);
     requireValue(
       !policy.error,
       "AUTONOMY_EDITORIAL_HOLD",
@@ -277,36 +434,120 @@ export class Autonomy {
       403,
     );
     this.assertCurrent(project, current.revision);
+    if (policy.producer?.kind === "external_agent")
+      await this.assertProducer(policy, actor);
+    this.assertCurrent(project, current.revision);
     const latest = this.store.get<StandingAuthority>("autonomy:" + project)!;
     if (latest.deferred && latest.nextRun > this.options.now())
       return { project, status: "budget_deferred", nextRun: latest.nextRun };
     if (latest.job) return { project, preparation: latest.job, reused: true };
-    const active = this.store
-      .list<Delivery>("delivery:")
-      .filter(
-        (d) =>
-          d.project === project &&
-          ["scheduled", "executing", "waiting_container"].includes(d.status),
-      );
-    if (
-      latest.accounts.every(
-        (a) =>
-          active.filter((d) => d.account === a.alias).length >=
-          latest.stockFloor,
-      )
-    )
+    if (this.stock(latest).every((target) => target.deficit === 0))
       return { project, status: "stock_adequate" };
     const job = await this.beginRequest(latest, actor);
-    return { project, preparation: job.id, reused: false };
+    return { project, preparation: job.id, reused: job.reused === true };
+  }
+  private async refreshSource(
+    policy: StandingAuthority,
+    input: ExternalSourceRefresh,
+    actor: Actor,
+  ) {
+    await this.assertProducer(policy, actor);
+    const current = this.assertCurrent(policy.project, policy.revision);
+    const job = this.preparation.get(input.preparation);
+    requireValue(
+      current.job === job.id &&
+        job.project === policy.project &&
+        job.standingRevision === policy.revision &&
+        job.producer === "external_agent" &&
+        job.actor.workspace === actor.workspace &&
+        job.actor.id === actor.id &&
+        job.actor.grant === actor.grant,
+      "STANDING_ADMISSION_REQUIRED",
+      "Refresh only the current source request for this project and producer.",
+      409,
+    );
+    return this.preparation.refreshExternalSource(input, actor, () => {
+      const latest = this.assertCurrent(policy.project, policy.revision);
+      requireValue(
+        latest.job === job.id,
+        "STANDING_ADMISSION_CHANGED",
+        "The source request changed before refresh.",
+        409,
+      );
+      latest.error = undefined;
+      latest.deferred = undefined;
+      latest.nextRun = this.options.now();
+      this.store.put("autonomy:" + policy.project, latest);
+    });
+  }
+  async submit(input: ExternalPreparationSubmission, actor: Actor) {
+    const saved = this.store.get<StandingAuthority>(
+      "autonomy:" + input.project,
+    );
+    requireValue(
+      saved?.producer?.kind === "external_agent",
+      "AUTONOMY_PRODUCER_REQUIRED",
+      "Configure this project for its named external producer first.",
+      403,
+    );
+    const policy = this.assertCurrent(input.project, saved.revision);
+    await this.assertProducer(policy, actor);
+    this.assertCurrent(input.project, saved.revision);
+    const job = this.preparation.get(input.preparation);
+    requireValue(
+      job.project === input.project &&
+        job.standingRevision === policy.revision &&
+        job.producer === "external_agent" &&
+        job.actor.workspace === actor.workspace &&
+        job.actor.id === actor.id &&
+        job.actor.grant === actor.grant &&
+        (policy.job === job.id || job.status === "handed_off"),
+      "STANDING_ADMISSION_REQUIRED",
+      "Submit only the current immutable source request for this project and producer.",
+      409,
+    );
+    return this.preparation.submitExternal(input, actor, () => {
+      const current = this.assertCurrent(input.project, policy.revision);
+      requireValue(
+        current.job === job.id,
+        "STANDING_ADMISSION_CHANGED",
+        "The standing request changed during submission.",
+        409,
+      );
+      current.error = undefined;
+      current.nextRun = this.options.now();
+      this.store.put("autonomy:" + input.project, current);
+    });
   }
   async tick() {
     if (!this.options.paid() || this.options.paused()) return;
     // Fair round-robin by due time, at most one project per alarm.
     const policy = this.policies()
-      .filter((p) => p.enabled && !p.error && p.nextRun <= this.options.now())
+      .filter(
+        (p) =>
+          p.enabled &&
+          !p.error &&
+          this.runnable(p) &&
+          p.nextRun <= this.options.now(),
+      )
       .sort((a, b) => a.nextRun - b.nextRun)[0];
     if (!policy) return;
     const revision = policy.revision;
+    const requestId = policy.job;
+    let preparationRevision: number | undefined;
+    const currentRequest = () => {
+      const current = this.store.get<StandingAuthority>(
+        "autonomy:" + policy.project,
+      );
+      return (
+        current?.revision === revision &&
+        (!requestId ||
+          (current.job === requestId &&
+            (preparationRevision === undefined ||
+              this.store.get<PreparationJob>("preparation:" + requestId)
+                ?.revision === preparationRevision)))
+      );
+    };
     try {
       this.assertCurrent(policy.project, revision);
       requireValue(
@@ -316,6 +557,7 @@ export class Autonomy {
         403,
       );
       this.assertCurrent(policy.project, revision);
+      if (!currentRequest()) return;
       if (policy.job) {
         const job = this.store.get<PreparationJob>("preparation:" + policy.job);
         requireValue(
@@ -324,6 +566,7 @@ export class Autonomy {
           "The durable editorial request is unavailable.",
           409,
         );
+        preparationRevision = job.revision;
         if (["queued", "running"].includes(job.status)) {
           policy.nextRun = this.options.now() + 60000;
         } else {
@@ -412,29 +655,18 @@ export class Autonomy {
                 d.status,
               ),
           );
-        if (
-          policy.accounts.some(
-            (a) =>
-              active.filter((d) => d.account === a.alias).length <
-              policy.stockFloor,
-          )
-        ) {
+        if (this.stock(policy).some((target) => target.deficit > 0)) {
           const result = await this.beginRequest(policy, policy.authority);
           policy.job = result.id;
           policy.nextRun = this.options.now() + 1000;
         } else policy.nextRun = Math.min(...active.map((d) => d.dueAt + 1000));
       }
-      if (
-        this.store.get<StandingAuthority>("autonomy:" + policy.project)
-          ?.revision === revision
-      )
+      if (currentRequest())
         this.store.put("autonomy:" + policy.project, policy);
     } catch (error) {
-      if (
-        this.store.get<StandingAuthority>("autonomy:" + policy.project)
-          ?.revision !== revision
-      )
-        return;
+      // A source refresh or edit can invalidate an admission while its reads
+      // are in flight. Its stale failure must not hold the newer request.
+      if (!currentRequest()) return;
       this.hold(policy, error);
     }
   }

@@ -5,6 +5,7 @@ import {
   preparationContext,
   preparationSelection,
   strategySchema,
+  draftsSchema,
 } from "../preparation-contracts.ts";
 export type Effect =
   | "READ_ONLY"
@@ -61,11 +62,87 @@ function op(
 export const catalog: Operation[] = [
   op(
     "autonomy_request",
-    "Ask the standing producer to fill an actual stock deficit using owner-selected sources and context. Reuses an existing durable request. Agent model spending still requires owner consent.",
+    "Fill an actual stock deficit under standing authority. A workspace model prepares content, or the selected external agent receives a pinned evidence request to fulfil with autonomy_submit. Existing durable requests are reused; refreshSource can re-read an exact unadmitted external request revision. Only model production spends model allowance.",
     "campaign:write",
     ["STATE_WRITE", "FINANCIAL_EFFECT", "FUTURE_CONSEQUENCE"],
-    z.strictObject({ project: id, idempotencyKey: key }),
+    z.strictObject({
+      project: id,
+      refreshSource: z
+        .strictObject({
+          preparation: id,
+          revision: z.number().int().positive(),
+        })
+        .optional(),
+      idempotencyKey: key,
+    }),
     { project: "product", idempotencyKey: "autonomy-request-001" },
+    "autonomy_list",
+    "advanced",
+  ),
+  op(
+    "autonomy_submit",
+    "Submit the selected external agent’s exact variants and evidence references for an outstanding standing request. Server checks admit immutable supply to the existing publisher without another owner review or model call.",
+    "campaign:write",
+    ["STATE_WRITE", "FUTURE_CONSEQUENCE"],
+    z.strictObject({
+      project: id,
+      preparation: id,
+      revision: z.number().int().positive(),
+      sourceDigest: z.string().regex(/^[a-f0-9]{64}$/),
+      strategy: strategySchema,
+      drafts: draftsSchema.shape.drafts,
+      idempotencyKey: key,
+    }),
+    {
+      project: "product",
+      preparation: "RETURNED_PREPARATION_ID",
+      revision: 1,
+      sourceDigest: "a".repeat(64),
+      strategy: {
+        changes: [
+          {
+            fact: "The documented publisher preserves immutable campaign content.",
+            sources: [
+              {
+                evidence: "documentation-1",
+                quote: "The publisher preserves immutable campaign content.",
+              },
+            ],
+            audienceProblem:
+              "Operators need an inspectable record of the content they scheduled.",
+            implication:
+              "Explain the documented publication record without claiming unverified outcomes.",
+          },
+        ],
+        positioning:
+          "Explain the documented publisher and its inspectable content record.",
+        objective: "Help operators understand publication records.",
+        audience: "Software operators",
+        channelApproach: "Use a concise, source-qualified explanation.",
+        missingContext: [],
+        risks: [],
+      },
+      drafts: [
+        {
+          alias: "product_x",
+          text: "The documentation describes immutable campaign content, so the scheduled text can be inspected as a fixed record.",
+          claims: [
+            {
+              claim: "The publisher preserves immutable campaign content.",
+              sources: [
+                {
+                  evidence: "documentation-1",
+                  quote: "The publisher preserves immutable campaign content.",
+                },
+              ],
+            },
+          ],
+          rationale:
+            "Explain the recorded source fact for the configured audience.",
+        },
+      ],
+      idempotencyKey: "autonomy-submit-001",
+    },
     "autonomy_list",
     "advanced",
   ),
@@ -96,6 +173,12 @@ export const catalog: Operation[] = [
       intervalMinutes: z.number().int().min(15).max(10080),
       stockFloor: z.number().int().min(1).max(3),
       maxDailyDeliveries: z.number().int().min(1).max(100),
+      producer: z
+        .discriminatedUnion("kind", [
+          z.strictObject({ kind: z.literal("workspace_model") }),
+          z.strictObject({ kind: z.literal("external_agent"), grant: id }),
+        ])
+        .optional(),
       idempotencyKey: key,
     }),
     {
@@ -672,7 +755,7 @@ export const catalog: Operation[] = [
     ["STATE_WRITE"],
     z.strictObject({
       mode: z.enum(["subscription", "pass"]),
-      plan: z.enum(["professional","autonomous"]).optional(),
+      plan: z.enum(["professional", "autonomous"]).optional(),
       idempotencyKey: key,
     }),
     { mode: "subscription", idempotencyKey: "quote-001" },
@@ -757,7 +840,8 @@ export function describe(o: Operation) {
   const { schema, ...rest } = o;
   return {
     ...rest,
-    tierMeaning: "Legacy operation category only. Check billing_status and workspace permissions for access.",
+    tierMeaning:
+      "Legacy operation category only. Check billing_status and workspace permissions for access.",
     inputSchema: z.toJSONSchema(schema),
     annotations: {
       readOnlyHint: o.effects.every((x) => x === "READ_ONLY"),

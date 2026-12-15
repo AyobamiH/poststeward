@@ -53,6 +53,11 @@ export interface EngineOptions {
   now?: () => number;
   wake: (at: number) => Promise<void>;
   authorized: (actor: Actor) => Promise<boolean>;
+  /** Resolve an existing scoped grant for one-time external producer delegation. */
+  resolveProducerGrant?: (
+    grant: string,
+    workspace: string,
+  ) => Promise<Actor | undefined>;
   source: (profile: Profile) => Promise<{ sha: string }>;
   billing: BillingPort;
   preparationEvidence?: PreparationOptions["evidence"];
@@ -115,6 +120,35 @@ export class Engine {
       now: this.now,
       wake: options.wake,
       authorized: options.authorized,
+      resolveProducerGrant:
+        options.resolveProducerGrant ??
+        (async (grant, workspace) => {
+          const row = await this.env.IDENTITY.prepare(
+            "SELECT token_hash,actor,scopes FROM grants WHERE token_hash=? AND workspace=? AND revoked_at IS NULL AND expires_at>?",
+          )
+            .bind(grant, workspace, this.now())
+            .first<{ token_hash: string; actor: string; scopes: string }>();
+          if (!row || row.token_hash !== grant || typeof row.actor !== "string")
+            return undefined;
+          let scopes: unknown;
+          try {
+            scopes = JSON.parse(row.scopes);
+          } catch {
+            return undefined;
+          }
+          if (
+            !Array.isArray(scopes) ||
+            !scopes.every((scope) => typeof scope === "string") ||
+            scopes.includes("admin")
+          )
+            return undefined;
+          return {
+            workspace,
+            id: row.actor,
+            grant,
+            scopes: scopes as Actor["scopes"],
+          };
+        }),
       paid: () => this.paid(),
       paused: () => this.paused(),
       reserve: (campaign, at, actor, admission) =>
@@ -122,9 +156,10 @@ export class Engine {
     });
     this.handlers = {
       autonomy_list: () => this.autonomy.list(),
-      autonomy_request: (i, a) => this.autonomy.request(i.project, a),
+      autonomy_request: (i, a) => this.autonomy.request(i.project, a, i.refreshSource),
+      autonomy_submit: (i, a) => this.autonomy.submit(i, a),
       autonomy_configure: async (i, a) => {
-        const p = this.autonomy.configure(i, a);
+        const p = await this.autonomy.configure(i, a);
         await this.autonomy.scheduleNext();
         return p;
       },
@@ -240,7 +275,9 @@ export class Engine {
             contentDigests: "implemented",
             explicitScheduling: "implemented",
             providerReadback: "implemented_permission_dependent",
-            agentOwnerApproval: "implemented",
+            agentOwnerApproval: "required_for_unadmitted_direct_deliveries",
+            externalProducerAdmission:
+              "owner_selected_grant_under_standing_authority",
             linkPreviewManagement: "not_implemented",
             editDeletionMonitoring: "not_implemented",
             sourceMonitoring:
@@ -363,7 +400,12 @@ export class Engine {
           "The requesting agent authority was revoked or expired.",
           409,
         );
-        await checkScheduleCapacity(this.env, candidate.actor, candidate.dueAt, [candidate.provider]);
+        await checkScheduleCapacity(
+          this.env,
+          candidate.actor,
+          candidate.dueAt,
+          [candidate.provider],
+        );
         const result = this.store.tx(() => {
           const d = this.get<Delivery>("delivery:", i.delivery);
           requireValue(
@@ -837,7 +879,19 @@ export class Engine {
         );
       return result;
     } catch (e) {
-      if (e instanceof Fault)
+      if (
+        e instanceof Fault &&
+        e.code === "EXTERNAL_ADMISSION_NOT_COMMITTED" &&
+        (name === "autonomy_request" || name === "autonomy_submit")
+      ) {
+        // Only the external producer boundary certifies that no state was
+        // accepted. Preserve uncertainty for every other operation or failure.
+        this.store.tx(() => {
+          const current = this.store.get<any>(key);
+          if (current?.hash === hash && current.status === "pending")
+            this.store.delete(key);
+        });
+      } else if (e instanceof Fault)
         this.store.put(key, {
           hash,
           status: "failed",
@@ -1037,7 +1091,12 @@ export class Engine {
     await this.validate(c);
     if (standing) await this.autonomy.assertAdmission(c, standing);
     if (automatic || at > this.now()) {
-      await checkScheduleCapacity(this.env, actor, at, aliases.map(alias => this.connected(alias).provider));
+      await checkScheduleCapacity(
+        this.env,
+        actor,
+        at,
+        aliases.map((alias) => this.connected(alias).provider),
+      );
     }
     return Promise.all(
       aliases.map(async (alias) => {
@@ -1367,7 +1426,11 @@ export class Engine {
       try { automationLimit(this.env,this.store,p); }
       catch(error) {
         if (!(error instanceof Fault)) throw error;
-        this.store.put("profile:"+p.id,{...p,enabled:false,error:error.code});
+        this.store.put("profile:" + p.id, {
+          ...p,
+          enabled: false,
+          error: error.code,
+        });
         continue;
       }
       if (!this.paid() || !(await this.options.authorized(p.authority))) {
