@@ -6,6 +6,7 @@ run-name: Deploy production revision ${{ github.sha }}
 # Provider permissions, X funding and machine payments remain unchanged.
 # Deployment request: 2026-12-15-external-producer-standing-authority
 # Deployment request: 2026-12-15-owner-threads-acceptance
+# Deployment request: 2026-12-15-verify-deployed-guide
 on:
   push:
     branches: [main]
