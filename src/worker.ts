@@ -1,3 +1,4 @@
+import { ownerTest, trialActive, testActor } from "./owner-test.ts";
 import { DurableObject } from "cloudflare:workers";
 import { z } from "zod";
 import {
@@ -811,6 +812,10 @@ export class Workspace extends DurableObject<Env> {
         data.workspace,
         data.actor,
       );
+      if (path === "/owner-test") {
+        return json(await ownerTest(this.store, this.env, data.workspace,
+          { billing, wake: (at) => this.wake(at) }, data));
+      }
       let result: unknown;
       if (path.startsWith("/pilot/")) {
         const action = path.slice("/pilot/".length);
@@ -1014,6 +1019,14 @@ export class Workspace extends DurableObject<Env> {
     } finally {
       await this.ctx.storage.deleteAlarm();
       await this.schedule(engine, oauth);
+      if (trialActive(this.store)) {
+        try {
+          await ownerTest(this.store, this.env, workspace, { billing, wake: (at) => this.wake(at) });
+        } catch (error) {
+          console.warn("owner_test_held", error instanceof Fault ? error.code : "unavailable");
+          if (trialActive(this.store)) await this.wake(Date.now() + 60000);
+        }
+      }
       if (this.store.get("billing:attempt"))
         await this.wake(
           this.store.get<number>("billing:next") || Date.now() + 60000,
@@ -1457,6 +1470,16 @@ async function route(
   ) {
     const auth = await authenticate(request, env);
 
+    if (auth.actor.grant && auth.actor.id === testActor) {
+      requireValue(path.startsWith("/api/operations/") && request.method === "POST",
+        "OWNER_TEST_RESTRICTED", "Only owner acceptance operations are available.", 403);
+      return invoke(env, auth.actor, path.slice("/api/operations/".length), await request.json(), "/owner-test");
+    }
+    if (path === "/api/owner-test" && request.method === "POST") {
+      await ownerAuthority(request, env, auth);
+      const body = await request.json() as { action: string; hash?: string };
+      return invoke(env, auth.actor, body.action, body, "/owner-test");
+    }
     if (path === "/api/spending"||path==="/api/spending/checkout"){
       requireValue(auth.browser&&!auth.actor.grant&&auth.actor.scopes.includes("admin"),"OWNER_SESSION_REQUIRED","The workspace owner must approve spending.",403);
       const ws=auth.actor.workspace;
