@@ -783,15 +783,22 @@ try {
     await form.locator('[name="sourceKind"]').selectOption('repository');
     assert.equal(await form.locator('[name="documentationPaths"]').getAttribute('required'), '');
     for (const [name, value] of Object.entries({repository: 'fixture/product', releaseTag: 'main', documentationPaths: 'README.md', audience: 'Builders delegating routine publishing', objective: 'Explain useful documented capabilities', brandVoice: 'Specific British English', productContext: 'A tool recording delivery failures and recovery steps', exclusions: 'No unsupported guarantees', callToAction: 'Read the documentation'})) await form.locator(`[name="${name}"]`).fill(value);
-    await form.locator('[name="spendConsent"]').check();
     await page.locator('#autonomy-setup summary').click();
     const start = form.getByRole('button', {name: 'Start autonomous publishing', exact: true});
+    assert.equal(await form.locator('[name="producerKind"]').inputValue(), 'workspace_model');
+    await form.locator('[name="standingConsent"]').check();
+    await start.click();
+    assert.equal(submitted, undefined);
+    assert.equal(await form.locator('[name="spendConsent"]').evaluate(input => input.validity.valueMissing), true);
+    await form.locator('[name="spendConsent"]').check();
+    await form.locator('[name="standingConsent"]').uncheck();
     await start.click();
     await page.waitForFunction(() => document.getElementById('result').textContent.includes('Confirm standing'));
     assert.equal(submitted, undefined);
     await form.locator('[name="standingConsent"]').check(); await start.click();
     await page.waitForFunction(() => document.getElementById('result').textContent.includes('Autonomous publishing started'));
     assert.equal(submitted.enabled, true); assert.equal(submitted.intervalMinutes, 240);
+    assert.deepEqual(submitted.producer, {kind: 'workspace_model'});
     assert.equal(submitted.stockFloor, 2); assert.equal(submitted.maxDailyDeliveries, 3);
     assert.equal(submitted.selection.repository, 'fixture/product'); assert.equal(submitted.selection.sourceKind, 'repository'); assert.equal(manual, 0);
     await page.goto(origin + '/app#advanced'); await page.waitForLoadState('networkidle');
@@ -799,6 +806,135 @@ try {
     await page.waitForFunction(() => document.getElementById('autonomy-projects').textContent.includes('paused'));
     assert.equal(pauses, 1); assert.deepEqual(await audit(page), []);
     await context.close();
+  });
+
+  await check('External autonomous setup uses an eligible agent without a workspace model or generation consent', async () => {
+    const now = Date.now();
+    const scopes = JSON.stringify(['read', 'campaign:write', 'publish', 'schedule']);
+    const selectedGrant = {id: 'a'.repeat(64), actor: 'Synthetic external producer', scopes, expires_at: now + 86400000, revoked_at: null};
+    let grants = [
+      selectedGrant,
+      {...selectedGrant, id: 'b'.repeat(64), actor: 'Expired producer', expires_at: now - 1000},
+      {...selectedGrant, id: 'c'.repeat(64), actor: 'Revoked producer', revoked_at: now - 1000},
+      {...selectedGrant, id: 'd'.repeat(64), actor: 'Read-only producer', scopes: '["read"]'},
+    ];
+    let submitted, policies = [], jobs = [], unexpected = 0, exports = 0;
+    const rejectUnexpected = route => {
+      unexpected++;
+      return route.fulfill({status: 409, json: {error: {message: 'No model, approval or manual preparation mutation in this fixture'}}});
+    };
+    const context = await ownerContext({
+      '/api/grants': route => {
+        assert.equal(route.request().method(), 'GET', 'Selecting a producer must reuse the existing grant');
+        return route.fulfill({json: grants});
+      },
+      '/api/operations/model_status': {configured: false},
+      '/api/operations/preparations_list': route => route.fulfill({json: jobs}),
+      '/api/operations/autonomy_list': route => route.fulfill({json: policies}),
+      '/api/operations/preparation_create': rejectUnexpected,
+      '/api/operations/preparation_regenerate': rejectUnexpected,
+      '/api/operations/preparation_approve': rejectUnexpected,
+      '/api/operations/model_connect': rejectUnexpected,
+      '/api/operations/autonomy_configure': route => {
+        submitted = route.request().postDataJSON();
+        jobs = [{
+          ...preparationFixture,
+          id: 'synthetic-external-request',
+          project: submitted.project,
+          producer: 'external_agent',
+          status: 'awaiting_submission',
+          stage: 'draft',
+          selection: submitted.selection,
+          context: submitted.context,
+          sourceDigest: 'e'.repeat(64),
+          sha: 'f'.repeat(40),
+          channels: [{alias: 'fixture_x', provider: 'x', binding: 'synthetic-binding', identityId: 'synthetic-identity'}],
+          usage: [], strategy: undefined, critique: undefined, digest: undefined, drafts: [],
+        }];
+        policies = [{
+          ...submitted,
+          revision: 1,
+          job: jobs[0].id,
+          request: {preparation: jobs[0].id, status: jobs[0].status},
+          stock: [{alias: 'fixture_x', available: 0, deficit: submitted.stockFloor}],
+        }];
+        return route.fulfill({json: policies[0]});
+      },
+      '/api/operations/preparation_export': route => {
+        assert.equal(route.request().postDataJSON().id, jobs[0].id);
+        exports++;
+        return route.fulfill({json: {workspace: 'synthetic-owner', preparation: jobs[0], reviewDigest: '9'.repeat(64), boundary: 'Synthetic source request; no live publication'}});
+      },
+    });
+    try {
+      const page = await context.newPage();
+      await page.goto(origin + '/app#release-preparation');
+      await page.waitForLoadState('networkidle');
+      const form = page.locator('#preparation-create');
+      await page.locator('#autonomy-setup summary').click();
+      await form.locator('[name="producerKind"]').selectOption('external_agent');
+      assert.equal(await page.locator('#autonomy-agent-setup').isVisible(), true);
+      assert.deepEqual(await page.locator('#autonomy-agent option').evaluateAll(options => options.map(option => option.value)), ['', selectedGrant.id]);
+      assert.doesNotMatch(await page.locator('#autonomy-agent').innerText(), /Expired producer|Revoked producer|Read-only producer|a{64}/);
+      assert.match(await page.locator('#autonomy-producer-notice').innerText(), /No workspace model connection/);
+      await form.locator('[name="producerGrant"]').selectOption(selectedGrant.id);
+      await form.locator('[name="sourceKind"]').selectOption('repository');
+      const brief = {repository: 'fixture/product', releaseTag: 'main', documentationPaths: 'README.md', audience: 'Builders delegating routine publishing', objective: 'Explain useful documented capabilities', brandVoice: 'Specific British English', productContext: 'A tool recording delivery failures and recovery steps', exclusions: 'No unsupported guarantees', callToAction: 'Read the documentation'};
+      for (const [name, value] of Object.entries(brief))
+        await form.locator(`[name="${name}"]`).fill(value);
+      const project = await form.locator('[name="project"]').inputValue();
+      const spend = form.locator('[name="spendConsent"]');
+      const start = page.locator('#autonomy-start');
+      assert.equal(await spend.isChecked(), false);
+      assert.equal(await start.isEnabled(), true);
+      await start.click();
+      await page.waitForFunction(() => document.getElementById('result').textContent.includes('Confirm standing'));
+      assert.equal(submitted, undefined);
+      await form.locator('[name="standingConsent"]').check();
+      await start.click();
+      await page.waitForFunction(() => document.getElementById('result').textContent.includes('External agent authority saved'));
+      assert.deepEqual(submitted.producer, {kind: 'external_agent', grant: selectedGrant.id});
+      assert.equal(submitted.project, project);
+      assert.deepEqual(submitted.selection, {sourceKind: 'repository', repository: brief.repository, releaseTag: 'main', documentationPaths: ['README.md'], allowPrivate: false, allowUnreleased: false});
+      assert.deepEqual(submitted.context, Object.fromEntries(['audience', 'objective', 'brandVoice', 'productContext', 'exclusions', 'callToAction'].map(name => [name, brief[name]])));
+      assert.equal(submitted.enabled, true);
+      assert.equal(submitted.intervalMinutes, 240);
+      assert.equal(submitted.stockFloor, 2);
+      assert.equal(submitted.maxDailyDeliveries, 3);
+      assert.equal(typeof submitted.idempotencyKey, 'string');
+      assert.equal(await spend.isChecked(), false);
+      assert.equal(await spend.isDisabled(), false);
+      assert.equal(await spend.getAttribute('required'), '');
+      const card = page.locator('#preparation-jobs article').filter({hasText: 'synthetic-external-request'});
+      await card.locator('.preparation-entry > summary').click();
+      assert.match(await card.innerText(), /Waiting for the selected agent to submit copy/);
+      assert.match(await card.innerText(), /Requested destinations: fixture_x \(x\)/);
+      assert.equal(await card.getByRole('button', {name: /Regenerate|Approve|Check current saved/}).count(), 0);
+      const download = page.waitForEvent('download');
+      await card.getByRole('button', {name: 'Download private source request and preparation', exact: true}).click();
+      assert.equal((await download).suggestedFilename(), 'poststeward-preparation-synthetic-external-request.json');
+      assert.equal(exports, 1);
+      assert.equal(unexpected, 0);
+      assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1), true);
+      await page.goto(origin + '/app#advanced');
+      await page.waitForLoadState('networkidle');
+      await page.waitForFunction(() => document.getElementById('autonomy-projects').textContent.includes('awaiting submission'));
+      assert.match(await page.locator('#autonomy-projects').innerText(), /Content producer: delegated agent Synthetic external producer/);
+      assert.match(await page.locator('#autonomy-projects').innerText(), /fixture_x: 0 scheduled or in progress · 2 more needed/);
+      await page.goto(origin + '/app#release-preparation');
+      await page.waitForLoadState('networkidle');
+      if (!await page.locator('#autonomy-setup').evaluate(node => node.open))
+        await page.locator('#autonomy-setup summary').click();
+      await page.locator('#autonomy-producer').selectOption('external_agent');
+      grants = grants.map(grant => ({...grant, revoked_at: Date.now()}));
+      await page.locator('#refresh').click();
+      await page.waitForFunction(() => document.getElementById('autonomy-start').disabled);
+      assert.deepEqual(await page.locator('#autonomy-agent option').evaluateAll(options => options.map(option => option.value)), ['']);
+      assert.match(await page.locator('#autonomy-agent-notice').innerText(), /No eligible agent/);
+      assert.equal(unexpected, 0);
+    } finally {
+      await context.close();
+    }
   });
 
   await check('Preparation sources and drafts are readable, accessible and inert on mobile and desktop',async()=>{

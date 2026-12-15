@@ -4,7 +4,7 @@ Generated from src/operations/catalog.ts. Do not edit by hand. The tier field is
 
 ## autonomy_request
 
-Ask the standing producer to fill an actual stock deficit using owner-selected sources and context. Reuses an existing durable request. Agent model spending still requires owner consent.
+Fill an actual stock deficit under standing authority. A workspace model prepares content, or the selected external agent receives a pinned evidence request to fulfil with autonomy_submit. Existing durable requests are reused; refreshSource can re-read an exact unadmitted external request revision. Only model production spends model allowance.
 
 - Tier: advanced
 - Required scope: campaign:write
@@ -18,6 +18,67 @@ Example:
 {
   "project": "product",
   "idempotencyKey": "autonomy-request-001"
+}
+```
+
+## autonomy_submit
+
+Submit the selected external agent’s exact variants and evidence references for an outstanding standing request. Server checks admit immutable supply to the existing publisher without another owner review or model call.
+
+- Tier: advanced
+- Required scope: campaign:write
+- Effects: STATE_WRITE, FUTURE_CONSEQUENCE
+- Inspect with: autonomy_list
+- Retry: Reuse the same idempotencyKey and exact inputs. Inspect status after disconnection; never create a fresh key to bypass an uncertain result.
+
+Example:
+
+```json
+{
+  "project": "product",
+  "preparation": "RETURNED_PREPARATION_ID",
+  "revision": 1,
+  "sourceDigest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "strategy": {
+    "changes": [
+      {
+        "fact": "The documented publisher preserves immutable campaign content.",
+        "sources": [
+          {
+            "evidence": "documentation-1",
+            "quote": "The publisher preserves immutable campaign content."
+          }
+        ],
+        "audienceProblem": "Operators need an inspectable record of the content they scheduled.",
+        "implication": "Explain the documented publication record without claiming unverified outcomes."
+      }
+    ],
+    "positioning": "Explain the documented publisher and its inspectable content record.",
+    "objective": "Help operators understand publication records.",
+    "audience": "Software operators",
+    "channelApproach": "Use a concise, source-qualified explanation.",
+    "missingContext": [],
+    "risks": []
+  },
+  "drafts": [
+    {
+      "alias": "product_x",
+      "text": "The documentation describes immutable campaign content, so the scheduled text can be inspected as a fixed record.",
+      "claims": [
+        {
+          "claim": "The publisher preserves immutable campaign content.",
+          "sources": [
+            {
+              "evidence": "documentation-1",
+              "quote": "The publisher preserves immutable campaign content."
+            }
+          ]
+        }
+      ],
+      "rationale": "Explain the recorded source fact for the configured audience."
+    }
+  ],
+  "idempotencyKey": "autonomy-submit-001"
 }
 ```
 

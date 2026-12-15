@@ -1,4 +1,4 @@
-import {enforced} from "./commercial.ts";
+import { enforced } from "./commercial.ts";
 import { z } from "zod";
 import { digest, Fault, requireValue, uid } from "./common.ts";
 import { credentialRoots, seal, unseal } from "./crypto.ts";
@@ -75,6 +75,7 @@ export type PreparationJob = {
     | "queued"
     | "running"
     | "review"
+    | "awaiting_submission"
     | "edited"
     | "approved"
     | "handed_off"
@@ -85,8 +86,13 @@ export type PreparationJob = {
   createdAt: number;
   updatedAt: number;
   actor: Actor;
-  modelRevision: number;
+  producer?: "external_agent";
+  modelRevision?: number;
   standingRevision?: number;
+  sourceDigest?: string;
+  submittedDigest?: string;
+  checkMethod?: "deterministic_external";
+  sourceRefreshFrom?: number;
   channels: Channel[];
   selection: Selection;
   context: Context;
@@ -141,6 +147,20 @@ export type PreparationJob = {
     fundingProof?: FundingProof;
   }[];
 };
+export interface ExternalSourceRefresh {
+  preparation: string;
+  revision: number;
+}
+
+export interface ExternalPreparationSubmission {
+  project: string;
+  preparation: string;
+  revision: number;
+  sourceDigest: string;
+  strategy: Strategy;
+  drafts: Drafts["drafts"];
+}
+
 export interface PreparationOptions {
   now: () => number;
   wake: (at: number) => Promise<void>;
@@ -153,7 +173,7 @@ export interface PreparationOptions {
   }>;
   model?: ModelPort;
   send?: typeof fetch;
-  beforeModel?:()=>Promise<void>;
+  beforeModel?: () => Promise<void>;
   standingCurrent?: (project: string, revision: number) => void;
   handoff: (input: {
     id: string;
@@ -185,7 +205,13 @@ export class Preparation {
       "Connect this workspace’s own OpenAI or Cloudflare model account first. PostSteward does not use a shared company key or a ChatGPT subscription.",
       409,
     );
-    requireValue(!enforced(this.env)||(value.maxDailyUsd!==null&&value.maxDailyUsd>0),"MODEL_BUDGET_REQUIRED","Set an explicit daily model budget before use.",409);
+    requireValue(
+      !enforced(this.env) ||
+        (value.maxDailyUsd !== null && value.maxDailyUsd > 0),
+      "MODEL_BUDGET_REQUIRED",
+      "Set an explicit daily model budget before use.",
+      409,
+    );
     return value;
   }
   private day() {
@@ -337,7 +363,10 @@ export class Preparation {
         verifiedAt: undefined,
       });
     for (const job of this.store.list<PreparationJob>("preparation:")) {
-      if (["queued", "running"].includes(job.status))
+      if (
+        job.producer !== "external_agent" &&
+        ["queued", "running"].includes(job.status)
+      )
         this.fail(
           job,
           "MODEL_DISCONNECTED",
@@ -368,9 +397,15 @@ export class Preparation {
     return job;
   }
   async export(id: string) {
-    const preparation = this.public(this.get(id));
+    const job = this.get(id);
+    const preparation = {
+      ...this.public(job),
+      ...(job.producer === "external_agent"
+        ? { priorPublications: this.priorCopy(job.project, job.campaign) }
+        : {}),
+    };
     return {
-      workspace: this.get(id).actor.workspace,
+      workspace: job.actor.workspace,
       preparation,
       reviewDigest: await digest(preparation),
       boundary:
@@ -575,6 +610,204 @@ export class Preparation {
     this.store.put("preparation:" + job.id, job);
     await this.options.wake(this.options.now() + 1);
     return this.public(job);
+  }
+  async createExternal(
+    input: {
+      project: string;
+      selection: Selection;
+      context: Context;
+      id: string;
+    },
+    actor: Actor,
+    standingRevision: number,
+    reserve: () => string,
+  ) {
+    requireValue(
+      actor.grant,
+      "AUTONOMY_PRODUCER_REQUIRED",
+      "An external source request requires its delegated producer.",
+      403,
+    );
+    this.options.standingCurrent?.(input.project, standingRevision);
+    this.assertMaterial(input.context);
+    requireValue(
+      this.store.list("preparation:").length < 100,
+      "PREPARATION_STORAGE_LIMIT",
+      "Export and remove completed preparations before requesting more supply.",
+      429,
+    );
+    const job: PreparationJob = {
+      id: input.id,
+      project: input.project,
+      revision: 1,
+      status: "queued",
+      stage: "source",
+      createdAt: this.options.now(),
+      updatedAt: this.options.now(),
+      actor,
+      producer: "external_agent",
+      standingRevision,
+      channels: this.channels(input.project),
+      selection: structuredClone(input.selection),
+      context: structuredClone(input.context),
+      usage: [],
+      reservationDay: this.day(),
+    };
+    requireValue(
+      await this.options.authorized(actor),
+      "PREPARATION_AUTHORITY_EXPIRED",
+      "The external producer grant expired or was revoked.",
+      403,
+    );
+    // The request identity and its queued source read commit together after the
+    // durable alarm exists. A competing request returns the first stored job.
+    await this.wakeExternalCommit();
+    return this.store.tx(() => {
+      this.options.standingCurrent?.(input.project, standingRevision);
+      const reserved = reserve();
+      if (reserved !== job.id)
+        return { ...this.public(this.get(reserved)), reused: true };
+      this.store.put("preparation:" + job.id, job);
+      return { ...this.public(job), reused: false };
+    });
+  }
+  private externalActor(job: PreparationJob, actor: Actor, allowOwner = false) {
+    requireValue(
+      job.producer === "external_agent" &&
+        actor.workspace === job.actor.workspace &&
+        ((allowOwner && !actor.grant && actor.scopes.includes("admin")) ||
+          (actor.id === job.actor.id &&
+            !!actor.grant &&
+            actor.grant === job.actor.grant)),
+      "AUTONOMY_PRODUCER_REQUIRED",
+      "Only this preparation's delegated producer can submit its content.",
+      403,
+    );
+  }
+  private async wakeExternalCommit() {
+    try {
+      await this.options.wake(this.options.now() + 1);
+    } catch {
+      // Only used before the atomic external source/submission commit. The
+      // alarm may exist, but no new request or accepted content was saved.
+      throw new Fault(
+        "EXTERNAL_ADMISSION_NOT_COMMITTED",
+        "The external request was not committed. Retry with the same idempotency key and exact inputs.",
+        503,
+      );
+    }
+  }
+  private externalSourceDigest(job: PreparationJob) {
+    return digest({
+      preparation: job.id,
+      revision: job.revision,
+      project: job.project,
+      producer: job.producer,
+      actor: {
+        workspace: job.actor.workspace,
+        id: job.actor.id,
+        grant: job.actor.grant,
+      },
+      standingRevision: job.standingRevision,
+      selection: job.selection,
+      context: job.context,
+      sha: job.sha,
+      evidence: job.evidence,
+      channels: job.channels,
+    });
+  }
+  private async prepareExternalSource(job: PreparationJob) {
+    let claim: string | undefined;
+    try {
+      requireValue(
+        job.stage === "source" && job.standingRevision,
+        "PREPARATION_SOURCE_REQUIRED",
+        "External preparations can queue only their source read.",
+        409,
+      );
+      this.options.standingCurrent?.(job.project, job.standingRevision);
+      requireValue(
+        await this.options.authorized(job.actor),
+        "PREPARATION_AUTHORITY_EXPIRED",
+        "The external producer grant expired or was revoked.",
+        403,
+      );
+      this.options.standingCurrent?.(job.project, job.standingRevision);
+      const current = this.get(job.id);
+      if (current.status !== "queued" || current.revision !== job.revision)
+        return;
+      requireValue(
+        this.options.evidence,
+        "PREPARATION_SOURCE_UNCONFIGURED",
+        "The selected-source evidence reader is unavailable.",
+        503,
+      );
+      claim = uid();
+      job.status = "running";
+      job.claim = claim;
+      job.claimUntil = this.options.now() + 120000;
+      this.save(job);
+      const source = await this.options.evidence(job.selection);
+      requireValue(
+        source.evidence.length > 0,
+        "PREPARATION_SOURCE_REQUIRED",
+        "The selected source returned no evidence for external preparation.",
+        409,
+      );
+      job.sha = source.sha;
+      job.evidence = [
+        ...source.evidence,
+        {
+          id: "context",
+          kind: "approved_context",
+          text: JSON.stringify(job.context),
+          url: this.env.PUBLIC_ORIGIN + "/app",
+        },
+      ];
+      job.gaps = source.gaps;
+      job.coverage = source.coverage;
+      job.sourceDigest = await this.externalSourceDigest(job);
+      requireValue(
+        await this.options.authorized(job.actor),
+        "PREPARATION_AUTHORITY_EXPIRED",
+        "The external producer grant expired during source inspection.",
+        403,
+      );
+      this.options.standingCurrent?.(job.project, job.standingRevision);
+      const latest = this.get(job.id);
+      if (
+        latest.claim !== claim ||
+        latest.status !== "running" ||
+        latest.revision !== job.revision ||
+        (latest.claimUntil || 0) <= this.options.now()
+      )
+        return;
+      requireValue(
+        JSON.stringify(this.channels(job.project)) ===
+          JSON.stringify(job.channels),
+        "PREPARATION_ACCOUNT_DRIFT",
+        "Destination bindings changed while reading the source.",
+        409,
+      );
+      job.status = "awaiting_submission";
+      job.stage = "draft";
+      job.claim = undefined;
+      job.claimUntil = undefined;
+      this.save(job);
+    } catch (error) {
+      const current = this.get(job.id);
+      if (
+        current.revision !== job.revision ||
+        !["queued", "running"].includes(current.status) ||
+        (claim && current.claim !== claim)
+      )
+        return;
+      this.fail(
+        current,
+        error instanceof Fault ? error.code : "PREPARATION_SOURCE_FAILED",
+        error instanceof Error ? error.message : "Source inspection failed.",
+      );
+    }
   }
   private save(job: PreparationJob) {
     job.updatedAt = this.options.now();
@@ -812,23 +1045,48 @@ export class Preparation {
       strategy: job.strategy,
       drafts: job.drafts,
       channels: job.channels,
+      ...(job.producer === "external_agent"
+        ? {
+            producer: job.producer,
+            sourceDigest: job.sourceDigest,
+            submittedDigest: job.submittedDigest,
+            checkMethod: job.checkMethod,
+            critique: job.critique,
+          }
+        : {}),
     });
   }
   async tick() {
     for (const current of this.store
       .list<PreparationJob>("preparation:")
       .filter((j) => j.status === "running")) {
-      if ((current.claimUntil || 0) <= this.options.now())
-        this.fail(
-          current,
-          "MODEL_CALL_UNCERTAIN",
-          "Preparation was interrupted in flight. The provider may have billed it; no automatic retry occurred. Inspect your provider usage before regenerating.",
-        );
+      if ((current.claimUntil || 0) <= this.options.now()) {
+        if (
+          current.producer === "external_agent" &&
+          current.stage === "source"
+        ) {
+          // This interrupted operation only read selected evidence; retrying it
+          // cannot repeat model spend or publication.
+          current.status = "queued";
+          current.claim = undefined;
+          current.claimUntil = undefined;
+          this.save(current);
+        } else
+          this.fail(
+            current,
+            "MODEL_CALL_UNCERTAIN",
+            "Preparation was interrupted in flight. The provider may have billed it; no automatic retry occurred. Inspect your provider usage before regenerating.",
+          );
+      }
     }
     const job = this.store
       .list<PreparationJob>("preparation:")
       .find((j) => j.status === "queued");
     if (!job) return;
+    if (job.producer === "external_agent") {
+      await this.prepareExternalSource(job);
+      return;
+    }
     try {
       if (job.standingRevision)
         this.options.standingCurrent?.(job.project, job.standingRevision);
@@ -1184,8 +1442,258 @@ export class Preparation {
       if (running.length) await this.options.wake(Math.min(...running));
     }
   }
+  async refreshExternalSource(
+    input: ExternalSourceRefresh,
+    actor: Actor,
+    onCommit: () => void,
+  ) {
+    const job = this.get(input.preparation);
+    this.externalActor(job, actor);
+    const eligible = (saved: PreparationJob) =>
+      !saved.campaign &&
+      ["awaiting_submission", "review", "failed", "rejected"].includes(
+        saved.status,
+      );
+    const result = (saved: PreparationJob, reused: boolean) => ({
+      project: saved.project,
+      preparation: saved.id,
+      status: saved.status,
+      revision: saved.revision,
+      reused,
+    });
+    const replay = (saved: PreparationJob) => {
+      if (
+        saved.sourceRefreshFrom !== input.revision ||
+        saved.revision !== input.revision + 1
+      )
+        return undefined;
+      requireValue(
+        !saved.campaign &&
+          !["approved", "handed_off", "uncertain"].includes(saved.status),
+        "PREPARATION_REVIEW_CHANGED",
+        "An admitted preparation cannot refresh its source.",
+        409,
+      );
+      return result(saved, true);
+    };
+    requireValue(
+      job.standingRevision,
+      "STANDING_ADMISSION_REQUIRED",
+      "Refresh only an external standing source request.",
+      409,
+    );
+    requireValue(
+      await this.options.authorized(actor),
+      "PREPARATION_AUTHORITY_EXPIRED",
+      "The external producer grant expired or was revoked.",
+      403,
+    );
+    this.options.standingCurrent?.(job.project, job.standingRevision);
+    const existing = replay(this.get(job.id));
+    if (existing) return existing;
+    requireValue(
+      job.revision === input.revision && eligible(job),
+      "PREPARATION_REVIEW_CHANGED",
+      "Refresh the current unadmitted source revision; active or immutable handoff cannot be replaced.",
+      409,
+    );
+    await this.wakeExternalCommit();
+    this.options.standingCurrent?.(job.project, job.standingRevision);
+    return this.store.tx(() => {
+      const current = this.get(job.id);
+      const alreadyQueued = replay(current);
+      if (alreadyQueued) return alreadyQueued;
+      requireValue(
+        current.revision === input.revision && eligible(current),
+        "PREPARATION_REVIEW_CHANGED",
+        "The source request changed or entered immutable handoff before refresh.",
+        409,
+      );
+      const refreshed: PreparationJob = {
+        ...current,
+        revision: current.revision + 1,
+        sourceRefreshFrom: current.revision,
+        status: "queued",
+        stage: "source",
+        reservationDay: this.day(),
+      };
+      for (const field of [
+        "sha",
+        "evidence",
+        "gaps",
+        "coverage",
+        "strategy",
+        "drafts",
+        "critique",
+        "digest",
+        "sourceDigest",
+        "submittedDigest",
+        "checkMethod",
+        "claim",
+        "claimUntil",
+        "error",
+        "approvedBy",
+        "approvedAt",
+        "regenerateAlias",
+      ] as const)
+        delete refreshed[field];
+      onCommit();
+      this.save(refreshed);
+      return result(refreshed, false);
+    });
+  }
+  async submitExternal(
+    input: ExternalPreparationSubmission,
+    actor: Actor,
+    onCommit: () => void,
+  ) {
+    const job = this.get(input.preparation);
+    this.externalActor(job, actor);
+    requireValue(
+      job.project === input.project && job.standingRevision,
+      "STANDING_ADMISSION_REQUIRED",
+      "This preparation does not belong to the standing project.",
+      409,
+    );
+    const strategy = strategySchema.parse(input.strategy);
+    const drafts = draftsSchema.parse({ drafts: input.drafts }).drafts;
+    const submittedDigest = await digest({
+      project: input.project,
+      preparation: input.preparation,
+      revision: input.revision,
+      sourceDigest: input.sourceDigest,
+      strategy,
+      drafts,
+    });
+    const result = (saved: PreparationJob, reused: boolean) => ({
+      project: saved.project,
+      preparation: saved.id,
+      status: saved.status,
+      revision: saved.revision,
+      digest: saved.digest,
+      reused,
+    });
+    const replay = (saved: PreparationJob) => {
+      if (!saved.submittedDigest) return undefined;
+      requireValue(
+        saved.submittedDigest === submittedDigest &&
+          ["review", "approved", "handed_off"].includes(saved.status),
+        "PREPARATION_REVIEW_CHANGED",
+        "This source revision already has a different immutable submission.",
+        409,
+      );
+      return result(saved, true);
+    };
+    requireValue(
+      await this.options.authorized(actor),
+      "PREPARATION_AUTHORITY_EXPIRED",
+      "The external producer grant expired or was revoked.",
+      403,
+    );
+    this.options.standingCurrent?.(job.project, job.standingRevision);
+    const existing = replay(this.get(job.id));
+    if (existing) return existing;
+    requireValue(
+      job.status === "awaiting_submission" && job.revision === input.revision,
+      "PREPARATION_REVIEW_CHANGED",
+      "Submit the current waiting source revision.",
+      409,
+    );
+    requireValue(
+      input.sourceDigest === job.sourceDigest &&
+        job.sourceDigest === (await this.externalSourceDigest(job)),
+      "PREPARATION_SOURCE_CHANGED",
+      "The submitted evidence identity does not match the pinned source request.",
+      409,
+    );
+    this.assertMaterial({ strategy, drafts });
+    requireValue(
+      strategy.changes.length > 0 && strategy.missingContext.length === 0,
+      "PREPARATION_CONTEXT_REQUIRED",
+      "Resolve missing editorial context before submitting supply.",
+      409,
+    );
+    this.assertReferences(strategy, job.evidence || []);
+    this.assertReferences({ drafts }, job.evidence || []);
+    this.assertDrafts(drafts, job.channels);
+    requireValue(
+      drafts.length === job.channels.length &&
+        drafts.every((draft) => draft.claims.length > 0),
+      "AUTONOMY_EVIDENCE_REQUIRED",
+      "Submit every selected destination with source-referenced claims.",
+      409,
+    );
+    try {
+      await this.assertSourceCurrent(job.id);
+    } catch (error) {
+      if (error instanceof Fault && error.status < 500) throw error;
+      throw new Fault(
+        "EXTERNAL_ADMISSION_NOT_COMMITTED",
+        "The selected source could not be verified before saving content. Retry the exact request after the source is available.",
+        503,
+      );
+    }
+    requireValue(
+      JSON.stringify(this.channels(job.project)) ===
+        JSON.stringify(job.channels),
+      "PREPARATION_ACCOUNT_DRIFT",
+      "Destination bindings changed since this source request.",
+      409,
+    );
+    job.strategy = strategy;
+    job.drafts = drafts;
+    job.submittedDigest = submittedDigest;
+    job.checkMethod = "deterministic_external";
+    job.critique = {
+      acceptableForOwnerReview: true,
+      issues: [],
+      summary:
+        "Deterministic source-reference, destination and format checks passed. Editorial judgement is supplied by the owner-selected external producer; no model critique was run.",
+    };
+    job.status = "review";
+    job.stage = "check";
+    job.error = undefined;
+    job.digest = await this.finalDigest(job);
+    requireValue(
+      await this.options.authorized(actor),
+      "PREPARATION_AUTHORITY_EXPIRED",
+      "The external producer grant expired during validation.",
+      403,
+    );
+    this.options.standingCurrent?.(job.project, job.standingRevision);
+    // Establish recovery before the synchronous commit. An interrupted request
+    // either leaves the source waiting or leaves checked supply with a wake.
+    await this.wakeExternalCommit();
+    this.options.standingCurrent?.(job.project, job.standingRevision);
+    return this.store.tx(() => {
+      const current = this.get(job.id);
+      const alreadySaved = replay(current);
+      if (alreadySaved) return alreadySaved;
+      requireValue(
+        current.status === "awaiting_submission" &&
+          !current.campaign &&
+          current.revision === input.revision &&
+          current.sourceDigest === input.sourceDigest,
+        "PREPARATION_REVIEW_CHANGED",
+        "The source request changed while validating this submission.",
+        409,
+      );
+      onCommit();
+      this.save(job);
+      return result(job, false);
+    });
+  }
   async edit(input: any, actor: Actor) {
     const job = this.get(input.id);
+    if (job.producer === "external_agent") {
+      this.externalActor(job, actor, true);
+      requireValue(
+        await this.options.authorized(actor),
+        "PREPARATION_AUTHORITY_EXPIRED",
+        "The editing authority expired or was revoked.",
+        403,
+      );
+    }
     requireValue(
       ["review", "edited", "rejected", "failed", "uncertain"].includes(
         job.status,
@@ -1216,16 +1724,27 @@ export class Preparation {
       job.strategy = input.strategy;
     }
     job.revision++;
-    job.status = "edited";
+    job.status =
+      job.producer === "external_agent" ? "awaiting_submission" : "edited";
     job.critique = undefined;
-    job.digest = await this.finalDigest(job);
+    if (job.producer === "external_agent") {
+      job.submittedDigest = undefined;
+      job.checkMethod = undefined;
+      job.sourceRefreshFrom = undefined;
+      job.digest = undefined;
+      job.sourceDigest = await this.externalSourceDigest(job);
+    } else job.digest = await this.finalDigest(job);
     job.error = undefined;
     this.store.tx(() => {
+      const current = this.get(job.id);
       requireValue(
-        this.store.get<PreparationJob>("preparation:" + job.id)?.revision ===
-          input.revision,
+        current.revision === input.revision &&
+          !current.campaign &&
+          ["review", "edited", "rejected", "failed", "uncertain"].includes(
+            current.status,
+          ),
         "PREPARATION_REVIEW_CHANGED",
-        "Preparation changed while saving; refresh before editing.",
+        "Preparation changed or entered immutable handoff before editing completed.",
         409,
       );
       this.save(job);
@@ -1234,6 +1753,12 @@ export class Preparation {
   }
   async regenerate(input: any, actor: Actor) {
     const job = this.get(input.id);
+    requireValue(
+      job.producer !== "external_agent",
+      "AUTONOMY_PRODUCER_REQUIRED",
+      "Return external content to its delegated producer; it cannot enter model regeneration.",
+      409,
+    );
     requireValue(
       !["running", "queued", "approved", "handed_off"].includes(job.status) &&
         job.revision === input.revision,
@@ -1414,12 +1939,22 @@ export class Preparation {
     );
     await this.assertSourceCurrent(id);
     this.options.standingCurrent?.(job.project, revision);
-    requireValue(
-      job.modelRevision === this.connection().revision,
-      "MODEL_AUTHORITY_CHANGED",
-      "Model authority changed since preparation.",
-      409,
-    );
+    if (job.producer === "external_agent")
+      requireValue(
+        job.checkMethod === "deterministic_external" &&
+          !!job.submittedDigest &&
+          job.sourceDigest === (await this.externalSourceDigest(job)),
+        "STANDING_ADMISSION_CHANGED",
+        "External content no longer matches its checked source submission.",
+        409,
+      );
+    else
+      requireValue(
+        job.modelRevision === this.connection().revision,
+        "MODEL_AUTHORITY_CHANGED",
+        "Model authority changed since preparation.",
+        409,
+      );
     requireValue(
       job.drafts?.length === job.channels.length,
       "PREPARATION_DESTINATION_MISSING",
