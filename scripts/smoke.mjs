@@ -17,6 +17,10 @@ const control = await verifyReleaseControl(
   },
   c.vars.SIGNUP_MODE,
   c.vars.DEPLOY_ENV,
+  {
+    workspaces: c.vars.PUBLIC_WORKSPACE_LIMIT,
+    hourly: c.vars.PUBLIC_SIGNUPS_PER_HOUR,
+  },
 );
 console.log("POSTSTEWARD_RELEASE_CONTROL_REPORT " + JSON.stringify(control));
 if (process.env.GITHUB_STEP_SUMMARY)
