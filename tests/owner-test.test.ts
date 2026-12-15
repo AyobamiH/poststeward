@@ -113,3 +113,63 @@ test("ordinary workspaces cannot enable owner acceptance even with the productio
       /one-time Threads/,
     );
 });
+
+import { readFileSync } from "node:fs";
+import { deployedGuide, mayResumeGuide } from "../src/owner-test.ts";
+import type { Env } from "../src/types.ts";
+
+test("owner guide is byte pinned, release identified and fails closed on replacement", async () => {
+  const guide = readFileSync("public/docs/agent-guide.md", "utf8");
+  let body = guide;
+  const env = {
+    RELEASE_SHA: "a".repeat(40),
+    PUBLIC_ORIGIN: "https://app.poststeward.com",
+    ASSETS: {
+      fetch: async (req: Request) => {
+        assert.equal(
+          req.url,
+          "https://app.poststeward.com/docs/agent-guide.md",
+        );
+        return new Response(body);
+      },
+    } as unknown as Env["ASSETS"],
+  };
+  const snapshot = await deployedGuide(env);
+  assert.equal(snapshot.sha, env.RELEASE_SHA);
+  assert.equal(snapshot.evidence[0].text, guide.slice(0, 12000));
+  assert.ok(snapshot.evidence[0].url.includes(env.RELEASE_SHA));
+  body += " ";
+  await assert.rejects(() => deployedGuide(env));
+});
+test("owner can resume only the failed source before submission, reservation or provider effects", () => {
+  const store = new MemoryStore();
+  const failed = {
+    stage: "source",
+    status: "failed",
+    error: { code: "PREPARATION_SOURCE_UNAVAILABLE" },
+  };
+  assert.equal(mayResumeGuide(store), false);
+  store.put("preparation:job", failed);
+  assert.equal(mayResumeGuide(store), true);
+  for (const key of [
+    "writes",
+    "containers",
+    "delivery:1",
+    "campaign:1",
+    "preparation:extra",
+  ]) {
+    store.put(key, 1);
+    assert.equal(mayResumeGuide(store), false);
+    store.delete(key);
+  }
+  for (const delta of [
+    { submittedDigest: "saved" },
+    { campaign: "campaign" },
+    { status: "running" },
+    { stage: "review" },
+    { error: { code: "other" } },
+  ]) {
+    store.put("preparation:job", { ...failed, ...delta });
+    assert.equal(mayResumeGuide(store), false);
+  }
+});

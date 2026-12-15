@@ -4,7 +4,7 @@ import type { EngineOptions } from "./engine.ts";
 import { isAuthorized } from "./auth.ts";
 import { workspaceQuarantined, EffectLedgerProviders } from "./effects.ts";
 import { requireHostedExecutor } from "./runtime-coordination.ts";
-import { readPreparationEvidence } from "./github-sources.ts";
+
 import { SocialProviders } from "./providers.ts";
 import type { Account, Actor, Delivery, Env, Store } from "./types.ts";
 
@@ -39,6 +39,71 @@ function demand(ok: unknown): asserts ok {
     "OWNER_TEST_RESTRICTED",
     "This one-time Threads acceptance is unavailable or exceeds its authority.",
     403,
+  );
+}
+// This one fixed public document ships in the signed release. Re-read its
+// exact bytes at preparation, admission and dispatch, without anonymous GitHub
+// API capacity. Never apply this path to a customer repository.
+export async function deployedGuide(
+  env: Pick<Env, "ASSETS" | "PUBLIC_ORIGIN" | "RELEASE_SHA">,
+) {
+  demand(/^[a-f0-9]{40}$/.test(env.RELEASE_SHA));
+  const response = await env.ASSETS.fetch(
+    new Request(new URL("/docs/agent-guide.md", env.PUBLIC_ORIGIN), {
+      redirect: "manual",
+    }),
+  );
+  demand(response.status === 200);
+  const bytes = await response.arrayBuffer();
+  const pin = Array.from(
+    new Uint8Array(await crypto.subtle.digest("SHA-256", bytes)),
+    (b) => b.toString(16).padStart(2, "0"),
+  ).join("");
+  demand(
+    pin === "67a4e722317dd25d7abf6f4b2ae529a7722372b3f10518d2f71c296fe8579a83",
+  );
+  const text = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+  return {
+    sha: env.RELEASE_SHA,
+    evidence: [
+      {
+        id: "doc-0",
+        kind: "documentation" as const,
+        text: text.slice(0, 12000),
+        url:
+          "https://github.com/AyobamiH/poststeward/blob/" +
+          env.RELEASE_SHA +
+          "/public/docs/agent-guide.md",
+      },
+    ],
+    gaps:
+      text.length > 12000
+        ? ["doc-0: truncated; omitted text is not evidence."]
+        : [],
+    fetchedAt: Date.now(),
+    coverage:
+      "Public agent guide pinned to this release. Documentation does not prove adoption or outcomes.",
+  };
+}
+export function mayResumeGuide(store: Store) {
+  const jobs = store.list<{
+    stage: string;
+    status: string;
+    error?: { code: string };
+    campaign?: string;
+    submittedDigest?: string;
+  }>("preparation:");
+  return (
+    !store.list("delivery:").length &&
+    !store.list("campaign:").length &&
+    !store.get("writes") &&
+    !store.get("containers") &&
+    jobs.length === 1 &&
+    jobs[0].stage === "source" &&
+    jobs[0].status === "failed" &&
+    jobs[0].error?.code === "PREPARATION_SOURCE_UNAVAILABLE" &&
+    !jobs[0].campaign &&
+    !jobs[0].submittedDigest
   );
 }
 export function trialStore(root: Store): Store {
@@ -195,6 +260,31 @@ export async function ownerTest(
       });
     });
   }
+  // The same signed-in owner must re-confirm the original grant after the
+  // source-only failure. No new key, time, permissions or delivery capacity.
+  if (
+    saved.release !== env.RELEASE_SHA &&
+    call &&
+    !call.actor.grant &&
+    call.name === "approve"
+  ) {
+    demand(
+      saved.release === "de1fc8522d12b145c2163eb77979fb8cd9693660" &&
+        saved.until > Date.now() &&
+        saved.binding === account.version &&
+        saved.identity === account.identity.id,
+    );
+    await deployedGuide(env);
+    demand(
+      await isAuthorized(
+        { workspace, id: testActor, grant: saved.hash, scopes: [] },
+        env,
+      ),
+    );
+    demand(open() && mayResumeGuide(store));
+    saved = { ...saved, release: env.RELEASE_SHA };
+    store.put("approval", saved);
+  }
   const approval = saved;
   const producer: Actor = {
     workspace,
@@ -303,7 +393,15 @@ export async function ownerTest(
             (await authorised()),
         );
         charge("sources", 20);
-        return readPreparationEvidence(selection, env, workspace);
+        demand(
+          selection.sourceKind === "repository" &&
+            selection.releaseTag === "main" &&
+            !selection.allowUnreleased &&
+            !selection.previousTag &&
+            selection.documentationPaths.length === 1 &&
+            selection.documentationPaths[0] === "public/docs/agent-guide.md",
+        );
+        return deployedGuide(env);
       },
     },
   );
