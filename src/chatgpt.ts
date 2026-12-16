@@ -1,3 +1,9 @@
+import {
+  reviewWorkspace,
+  reviewerPage,
+  reviewerLogin,
+  reviewTicket,
+} from "./directory-login.ts";
 import { authenticate } from "./auth.ts";
 import { digest, json, requireValue, uid } from "./common.ts";
 import { assertWorkspaceNotDeleted } from "./lifecycle.ts";
@@ -8,6 +14,26 @@ import type { Env } from "./types.ts";
 // resolve request-controlled client URLs or accept arbitrary redirect targets.
 const client = "https://chatgpt.com/oauth/client.json";
 const callback = "https://chatgpt.com/connector_platform_oauth_redirect";
+const directoryClient = "https://chatgpt.com/oauth/AEU5sRUHqYh_/client.json";
+const directoryCallback = "https://chatgpt.com/connector/oauth/AEU5sRUHqYh_";
+// Preserve existing grant hashes. Directory codes and rotating refresh
+// credentials cannot be redeemed under a different client identity.
+function credentialDigest(p: URLSearchParams, value: string) {
+  return digest(
+    p.get("client_id") === directoryClient
+      ? { client: directoryClient, value }
+      : value,
+  );
+}
+function targetMatches(p: URLSearchParams, resource: string) {
+  return (
+    p.get("resource") === resource ||
+    (!p.has("resource") && p.get("client_id") === directoryClient)
+  );
+}
+function callbackFor(p: URLSearchParams) {
+  return p.get("client_id") === directoryClient ? directoryCallback : callback;
+}
 const supported = ["poststeward.agent", "offline_access"];
 const delegated = ["read", "campaign:write", "publish", "schedule"];
 const secret = () => uid().replaceAll("-", "") + uid().replaceAll("-", "");
@@ -24,10 +50,10 @@ function requestedScope(p: URLSearchParams) {
 function valid(p: URLSearchParams, resource: string) {
   return (
     unique(p) &&
-    p.get("client_id") === client &&
-    p.get("redirect_uri") === callback &&
+    (p.get("client_id") === client || p.get("client_id") === directoryClient) &&
+    p.get("redirect_uri") === callbackFor(p) &&
     p.get("response_type") === "code" &&
-    p.get("resource") === resource &&
+    targetMatches(p, resource) &&
     (!p.has("response_mode") || p.get("response_mode") === "query") &&
     !p.has("request") &&
     !p.has("request_uri") &&
@@ -40,22 +66,33 @@ function valid(p: URLSearchParams, resource: string) {
 }
 
 async function consent(request: Request, env: Env, resource: string) {
-  const auth = await authenticate(request, env);
-  await ownerAuthority(request, env, auth);
-  const workspace = auth.actor.workspace;
-  await assertWorkspaceNotDeleted(env.IDENTITY, workspace);
   if (!request.headers.get("content-type")?.startsWith("application/json"))
     return invalid();
   const input: any = await request.json().catch(() => null);
   if (
     typeof input?.query !== "string" ||
     typeof input.allow !== "boolean" ||
-    input.workspace !== workspace
+    typeof input.workspace !== "string"
   )
     return invalid();
   const p = new URLSearchParams(input.query);
   if (!valid(p, resource)) return invalid();
-  const target = new URL(callback);
+  const workspace = input.workspace;
+  const review = workspace === reviewWorkspace;
+  if (review) {
+    requireValue(
+      await reviewTicket(request, env, true),
+      "REVIEW_SIGN_IN",
+      "Sign in to the sample workspace again.",
+      403,
+    );
+  } else {
+    const auth = await authenticate(request, env);
+    await ownerAuthority(request, env, auth);
+    if (auth.actor.workspace !== workspace) return invalid();
+    await assertWorkspaceNotDeleted(env.IDENTITY, workspace);
+  }
+  const target = new URL(callbackFor(p));
   target.searchParams.set("iss", env.PUBLIC_ORIGIN);
   target.searchParams.set("state", p.get("state")!);
   if (!input.allow) target.searchParams.set("error", "access_denied");
@@ -74,7 +111,7 @@ async function consent(request: Request, env: Env, resource: string) {
         .bind(
           grant,
           workspace,
-          "ChatGPT-" + uid(),
+          (review ? "ChatGPT-Sample-" : "ChatGPT-") + uid(),
           JSON.stringify(delegated),
           until,
           workspace,
@@ -87,7 +124,7 @@ async function consent(request: Request, env: Env, resource: string) {
         .bind(
           resource,
           requestedScope(p),
-          await digest(code),
+          await credentialDigest(p, code),
           p.get("code_challenge"),
           until,
           grant,
@@ -127,18 +164,18 @@ async function exchange(request: Request, env: Env, resource: string) {
     request.headers.has("authorization") ||
     p.has("client_secret") ||
     p.has("client_assertion") ||
-    p.get("client_id") !== client
+    (p.get("client_id") !== client && p.get("client_id") !== directoryClient)
   )
     return invalid("invalid_client");
   const refresh = p.get("grant_type") === "refresh_token";
   if (!refresh && p.get("grant_type") !== "authorization_code")
     return invalid("unsupported_grant_type");
-  if (p.get("resource") !== resource && !(refresh && !p.has("resource")))
+  if (!targetMatches(p, resource) && !(refresh && !p.has("resource")))
     return invalid("invalid_target");
   const verifier = p.get("code_verifier") || "";
   if (
     !refresh &&
-    (p.get("redirect_uri") !== callback ||
+    (p.get("redirect_uri") !== callbackFor(p) ||
       !/^[A-Za-z0-9_.~-]{43,128}$/.test(verifier))
   )
     return invalid("invalid_grant");
@@ -149,7 +186,7 @@ async function exchange(request: Request, env: Env, resource: string) {
     (p.has("scope") && !requestedScope(p))
   )
     return invalid();
-  const hash = await digest(credential),
+  const hash = await credentialDigest(p, credential),
     access = "pst_mcp_" + secret(),
     renewal = secret();
   const accessHash = await digest(access),
@@ -171,7 +208,7 @@ async function exchange(request: Request, env: Env, resource: string) {
       .bind(
         accessHash,
         now + 3600000,
-        await digest(renewal),
+        await credentialDigest(p, renewal),
         ...args,
         resource,
         p.get("scope"),
@@ -249,6 +286,20 @@ export async function chatGPTAuth(request: Request, env: Env, url: URL) {
         code_challenge_methods_supported: ["S256"],
         scopes_supported: supported,
       });
+    if (
+      path === "/.well-known/openai-apps-challenge" &&
+      env.PUBLIC_ORIGIN === "https://app.poststeward.com"
+    )
+      return new Response("XqOJSZ33eSJLG2O4O4tmm3uEB4Wm-ChW6gERgszDXIQ", {
+        headers: { "Content-Type": "text/plain", "Cache-Control": "no-store" },
+      });
+    if (path === "/oauth/reviewer") return reviewerPage();
+    if (path === "/oauth/reviewer/session")
+      return json({
+        workspace: (await reviewTicket(request, env, false))
+          ? reviewWorkspace
+          : null,
+      });
     if (path === "/oauth/authorize") {
       if (!valid(url.searchParams, resource)) return invalid();
       return new Response(consentPage, {
@@ -260,6 +311,7 @@ export async function chatGPTAuth(request: Request, env: Env, url: URL) {
     }
   }
   if (request.method === "POST") {
+    if (path === "/oauth/reviewer") return reviewerLogin(request, env);
     if (path === "/oauth/consent") return consent(request, env, resource);
     if (path === "/oauth/token") return exchange(request, env, resource);
   }
@@ -273,5 +325,6 @@ const consentPage = `<!doctype html><html lang="en-GB"><meta charset="utf-8">
 <p>Only projects where you select this connection as the external producer can publish its submissions automatically. Existing plan, destination and funding limits apply. Publishing can use prepaid credits. This does not permit purchases or account administration.</p>
 <p>Revoke the grant in PostSteward at any time. Connect only if you started this request in ChatGPT.</p>
 <a id="login" href="/auth/login" target="_blank" rel="noopener" hidden>Sign in to PostSteward, then return here</a>
+<p><a id="review" href="/oauth/reviewer" target="_blank" rel="noopener">Sign in with a reviewer account</a></p>
 <div id="actions" hidden><button id="allow">Allow access</button> <button id="deny">Cancel</button></div>
 </main><script src="/chatgpt.js"></script></html>`;
