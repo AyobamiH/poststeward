@@ -8,6 +8,7 @@ run-name: Deploy production revision ${{ github.sha }}
 # Deployment request: 2026-12-15-owner-threads-acceptance
 # Deployment request: 2026-12-15-verify-deployed-guide
 # Deployment request: 2026-12-15-native-chatgpt
+# Deployment request: 2026-12-16-openai-directory
 on:
   push:
     branches: [main]

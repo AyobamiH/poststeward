@@ -5,7 +5,21 @@ let session,
 async function inspect() {
   if (pending) return;
   byId("actions").hidden = true;
+  session = undefined;
   try {
+    const review = await (
+      await fetch("/oauth/reviewer/session", { cache: "no-store" })
+    ).json();
+    if (review.workspace) {
+      session = review;
+      byId("identity").textContent =
+        "Sample workspace only. All records are synthetic. No real posting or purchases.";
+      byId("login").hidden = true;
+      byId("actions").hidden = false;
+      byId("allow").textContent = "Connect sample workspace";
+      return;
+    }
+    byId("allow").textContent = "Allow access";
     const response = await fetch("/api/session", { cache: "no-store" });
     if (!response.ok) throw new Error();
     const current = await response.json();
@@ -29,7 +43,7 @@ async function decide(allow) {
       method: "POST",
       headers: {
         "Content-Type": "application/json",
-        "X-CSRF-Token": session.csrf,
+        "X-CSRF-Token": session.csrf || "",
       },
       body: JSON.stringify({
         allow,
@@ -47,7 +61,12 @@ async function decide(allow) {
     const redirect = new URL(data.redirect);
     if (
       redirect.origin !== "https://chatgpt.com" ||
-      redirect.pathname !== "/connector_platform_oauth_redirect"
+      ![
+        "/connector_platform_oauth_redirect",
+        "/connector/oauth/AEU5sRUHqYh_",
+      ].includes(redirect.pathname) ||
+      redirect.origin + redirect.pathname !==
+        new URLSearchParams(location.search).get("redirect_uri")
     )
       throw new Error();
     location.replace(redirect.href);

@@ -88,6 +88,7 @@ export async function limitEdge(request: Request, env: Env) {
   });
   const limiter =
     path === "/auth/login" ||
+    path === "/oauth/reviewer" ||
     path === "/auth/callback" ||
     path.startsWith("/connections/oauth/")
       ? env.LOGIN_LIMITER
