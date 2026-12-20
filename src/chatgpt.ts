@@ -79,6 +79,7 @@ async function consent(request: Request, env: Env, resource: string) {
   if (!valid(p, resource)) return invalid();
   const workspace = input.workspace;
   const review = workspace === reviewWorkspace;
+  let owner: Awaited<ReturnType<typeof ownerAuthority>> | undefined;
   if (review) {
     requireValue(
       await reviewTicket(request, env, true),
@@ -88,7 +89,7 @@ async function consent(request: Request, env: Env, resource: string) {
     );
   } else {
     const auth = await authenticate(request, env);
-    await ownerAuthority(request, env, auth);
+    owner = await ownerAuthority(request, env, auth);
     if (auth.actor.workspace !== workspace) return invalid();
     await assertWorkspaceNotDeleted(env.IDENTITY, workspace);
   }
@@ -97,7 +98,17 @@ async function consent(request: Request, env: Env, resource: string) {
   target.searchParams.set("state", p.get("state")!);
   if (!input.allow) target.searchParams.set("error", "access_denied");
   else {
-    const grant = await digest(secret()),
+    // This is an identifier, never a bearer credential. A single OAuth
+    // transaction may create one grant across retries and concurrent tabs.
+    // Only the winning request receives its independently random code.
+    const grant = await digest({
+        purpose: "chatgpt-consent-v1",
+        workspace,
+        client: p.get("client_id"),
+        state: p.get("state"),
+        challenge: p.get("code_challenge"),
+      }),
+      actor = (review ? "ChatGPT-Sample-" : "ChatGPT-") + uid(),
       code = secret(),
       now = Date.now(),
       until = now + 180000;
@@ -106,20 +117,37 @@ async function consent(request: Request, env: Env, resource: string) {
     const [insert] = await db.batch([
       db
         .prepare(
-          "INSERT INTO grants SELECT ?,?,?,?,?,NULL WHERE (SELECT count(*) FROM grants WHERE workspace=? AND revoked_at IS NULL AND expires_at>?) < 50",
+          `INSERT INTO grants SELECT ?,?,?,?,?,NULL
+          WHERE (SELECT count(*) FROM grants WHERE workspace=? AND revoked_at IS NULL AND expires_at>?) < 50
+          AND NOT EXISTS (SELECT 1 FROM workspace_deletions WHERE workspace=?)
+          AND (?=1 OR EXISTS (
+            SELECT 1 FROM sessions s
+            JOIN owner_proofs p ON p.session_hash=s.token_hash
+            JOIN principals a ON a.subject=s.actor AND a.workspace=s.workspace
+            WHERE s.token_hash=? AND s.workspace=? AND s.actor=? AND s.expires_at>unixepoch('subsec')*1000
+            AND p.id=? AND p.email_verified=1 AND p.issuer=? AND p.client_id=?))
+          ON CONFLICT(token_hash) DO NOTHING`,
         )
         .bind(
           grant,
           workspace,
-          (review ? "ChatGPT-Sample-" : "ChatGPT-") + uid(),
+          actor,
           JSON.stringify(delegated),
           until,
           workspace,
           now,
+          workspace,
+          review ? 1 : 0,
+          owner?.sessionHash ?? null,
+          workspace,
+          owner?.proof.subject ?? null,
+          owner?.proof.id ?? null,
+          owner?.proof.issuer ?? null,
+          env.OIDC_CLIENT_ID ?? null,
         ),
       db
         .prepare(
-          "INSERT INTO chatgpt_oauth(grant_id,resource,scope,code_hash,challenge,code_until) SELECT token_hash,?,?,?,?,? FROM grants WHERE token_hash=?",
+          "INSERT INTO chatgpt_oauth(grant_id,resource,scope,code_hash,challenge,code_until) SELECT token_hash,?,?,?,?,? FROM grants WHERE token_hash=? AND actor=?",
         )
         .bind(
           resource,
@@ -128,12 +156,13 @@ async function consent(request: Request, env: Env, resource: string) {
           p.get("code_challenge"),
           until,
           grant,
+          actor,
         ),
     ]);
     requireValue(
       insert.meta.changes === 1,
-      "GRANT_LIMIT",
-      "Revoke an unused agent grant and try again.",
+      "CONSENT_NOT_ISSUED",
+      "Check existing grants and your sign-in before starting a new connection.",
       409,
     );
     target.searchParams.set("code", code);
@@ -203,7 +232,7 @@ async function exchange(request: Request, env: Env, resource: string) {
       .prepare(
         "UPDATE chatgpt_oauth SET code_hash=NULL,access_hash=?,access_until=?,refresh_hash=? WHERE " +
           filter +
-          " AND resource=? AND (? IS NULL OR scope=?) AND EXISTS (SELECT 1 FROM grants WHERE token_hash=grant_id AND revoked_at IS NULL AND expires_at>?) RETURNING scope",
+          " AND resource=? AND (? IS NULL OR scope=?) AND EXISTS (SELECT 1 FROM grants WHERE token_hash=grant_id AND revoked_at IS NULL AND expires_at>? AND NOT EXISTS (SELECT 1 FROM workspace_deletions d WHERE d.workspace=grants.workspace)) RETURNING scope",
       )
       .bind(
         accessHash,

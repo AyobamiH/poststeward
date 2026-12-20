@@ -1,5 +1,5 @@
 import { reviewWorkspace } from "./directory-login.ts";
-import { sampleRead } from "./directory-sample.ts";
+import { sampleRead, sampleReadTools } from "./directory-sample.ts";
 import { nativeTestActor, trialOperations } from "./owner-test.ts";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { WebStandardStreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js";
@@ -35,6 +35,7 @@ export async function mcp(
   const sample = actor.workspace === reviewWorkspace;
   const trial = native && actor.id === nativeTestActor;
   const visible = (name: string) =>
+    sample ? sampleReadTools.has(name) :
     trial ? trialOperations.has(name) : !native || available.has(name);
   const server = new McpServer(
     { name: "poststeward", version: "0.1.0" },

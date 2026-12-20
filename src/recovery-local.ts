@@ -159,6 +159,8 @@ export async function invalidateRestoredAuthority(
     store.delete("billing:renewing");
     store.delete("billing:next");
     store.delete("billing:recovery-complete");
+    // Keep the last nonce separately from the per-restore audit markers.
+    if (attempt) store.put("billing:recovery-generation", attempt);
     store.put(marker, {
       at: now,
       accounts: accounts.sort(),

@@ -1,5 +1,18 @@
 # Deploy PostSteward to Cloudflare
 
+## Current release procedure
+
+Use the protected [production request](../.github/workflows/deploy-production-request.yml) on reviewed main for the public service. It stages the same revision under restricted access before requesting production. The direct manual workflow has different rollout controls. Check the live environment, Worker version and release SHA after each step.
+
+[Deployment preflight](../scripts/deployment-effect-preflight.mjs) requires an exact D1 ledger match and performs no schema writes. Review and authorise pending migrations separately. Verify staging before changing production. Keep additive tables on Worker rollback and reconcile any in-flight publications and payments before retrying.
+
+Verify the current GBP plans at `/plans.json`, signup and provider flags at `/readiness.json`, and pricing and entitlement in the intended workspace. Confirm the app and public installer manifests, the live operation catalogue and the independent acceptance receipts.
+
+## Historical setup record
+
+The instructions below document earlier restricted releases. The former currency, launch flags, implicit migration and deployment behaviour are superseded by the current procedure.
+
+
 PostSteward runs centrally on the service operator's Cloudflare account. Customers connect to the hosted product. All repository work belongs in [AyobamiH/poststeward](https://github.com/AyobamiH/poststeward).
 
 **Restricted staging is deployed.** The [9 September deployment receipt](staging-deployment-2026-09-09.md) records the successful historical run, exact runtime revision, Cloudflare version and the 17 hosted checks that existed at that deployment. D1 access and required owner/encryption settings are configured. PR #22 is deployed at `93215b0467986e4f17f2c6777c1bb69551d66bd9`; its [latest 10 September receipt](live-acceptance-staging-2026-09-10.md) records all 58 hosted assertions. The [earlier private-source receipt](private-github-staging-2026-09-10.md) records migration 0009. Live readiness reports private GitHub sources and X/Threads/LinkedIn OAuth unconfigured; real owner/provider/private-source acceptance remains outstanding. Do not recreate existing staging resources, regenerate its encryption key or repeat credential entry. The setup procedure below remains relevant for a new environment and eventual production. Do not paste secrets into chat, issues, source files or workflow inputs.

@@ -22,7 +22,8 @@ main > p:first-child {
   font-weight: bold;
   margin: 0;
 }
-#identity {
+#identity,
+main code {
   overflow-wrap: anywhere;
 }
 button {

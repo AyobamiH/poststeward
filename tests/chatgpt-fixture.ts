@@ -55,7 +55,7 @@ export async function connectChatGPT({
   ).json();
   assert.equal(server.client_id_metadata_document_supported, true);
   assert.equal(server.issuer, origin);
-  const query = new URLSearchParams(params).toString();
+  let query = new URLSearchParams(params).toString();
   assert.equal(
     (await mf.dispatchFetch(server.authorization_endpoint + "?" + query))
       .status,
@@ -107,7 +107,7 @@ export async function connectChatGPT({
     const location = new URL(reply.redirect);
     assert.equal(location.origin + location.pathname, redirect_uri);
     assert.equal(location.searchParams.get("iss"), server.issuer);
-    assert.equal(location.searchParams.get("state"), params.state);
+    assert.equal(location.searchParams.get("state"), new URLSearchParams(query).get("state"));
     const exchange = {
       grant_type: "authorization_code",
       code: location.searchParams.get("code")!,
@@ -142,14 +142,18 @@ export async function connectChatGPT({
   const renew = (refresh_token: string) =>
     token({ grant_type: "refresh_token", refresh_token });
   const expired = await allow();
+  assert.equal((await consent(true)).status, 409, "Cannot replay redeemed consent");
   const rotated: any = await (await renew(expired.refresh_token)).json();
   assert.equal((await list(expired.access_token)).status, 401);
   assert.equal((await list(rotated.access_token)).status, 200);
   assert.equal((await renew(expired.refresh_token)).status, 400);
   assert.equal((await list(rotated.access_token)).status, 401);
+  assert.equal((await consent(true)).status, 409, "Cannot revive revoked consent");
+  query = new URLSearchParams({ ...params, state: "fresh-connection" }).toString();
   const live = await allow();
   const tools: any = await (await list(live.access_token)).json();
   const names = tools.result.tools.map((t: any) => t.name);
+  assert.equal(names.length, 11);
   assert.ok(
     names.includes("autonomy_submit") &&
       names.includes("receipt_recheck") &&

@@ -10,6 +10,7 @@ run-name: Deploy production revision ${{ github.sha }}
 # Deployment request: 2026-12-15-native-chatgpt
 # Deployment request: 2026-12-16-openai-directory
 # Deployment request: 2026-12-20-bounded-sponsored-autonomy
+# Deployment request: 2026-12-20-consent-billing-and-customer-discovery
 on:
   push:
     branches: [main]

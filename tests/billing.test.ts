@@ -493,7 +493,7 @@ test("deletion expires pending Checkout before cancelling its subscription", asy
 function recoverySetup() {
   const h = setup();
   h.env.MPP_ENABLED = "false";
-  h.env.IDENTITY = { prepare: () => ({ bind: () => ({ first: async () => ({ customer: "cus_recover" }), run: async () => ({ success: true }) }) }) } as any;
+  h.env.IDENTITY = { prepare: () => ({ bind: () => ({ first: async () => ({ customer: "cus_recover" }), run: async () => ({ success: true, meta: { changes: 1 } }) }) }) } as any;
   h.store.put("recovery:authority-invalidated", { at: Date.now() });
   const session: any = { id: "cs_recover", created: Math.floor(Date.now() / 1000), client_reference_id: owner.workspace,
     metadata: { workspace: owner.workspace, quote: "recovered-quote" }, livemode: false, mode: "subscription", status: "complete", customer: "cus_recover", subscription: "sub_recover" };

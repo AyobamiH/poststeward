@@ -1,66 +1,98 @@
 "use strict";
 const byId = (id) => document.getElementById(id);
 let session,
-  pending = false;
+  generation = 0,
+  submitted = false;
+
 async function inspect() {
-  if (pending) return;
-  byId("actions").hidden = true;
+  if (submitted) return;
+  const current = ++generation;
   session = undefined;
+  byId("actions").hidden = true;
+  byId("login").hidden = true;
+  byId("identity").textContent = "Checking your workspace…";
   try {
-    const review = await (
-      await fetch("/oauth/reviewer/session", { cache: "no-store" })
-    ).json();
-    if (review.workspace) {
-      session = review;
-      byId("identity").textContent =
-        "Sample workspace only. All records are synthetic. No real posting or purchases.";
-      byId("login").hidden = true;
-      byId("actions").hidden = false;
-      byId("allow").textContent = "Connect sample workspace";
-      return;
+    const ticket = await fetch("/oauth/reviewer/session", {
+      cache: "no-store",
+    });
+    if (!ticket.ok) throw new Error();
+    const review = await ticket.json();
+    if (current !== generation) return;
+    const sample = Boolean(review.workspace);
+    let candidate = review;
+    if (!sample) {
+      if (review.workspace !== null) throw new Error();
+      const response = await fetch("/api/session", { cache: "no-store" });
+      if (!response.ok) throw new Error();
+      candidate = await response.json();
+      if (!candidate.csrf || !candidate.scopes.includes("admin"))
+        throw new Error();
     }
-    byId("allow").textContent = "Allow access";
-    const response = await fetch("/api/session", { cache: "no-store" });
-    if (!response.ok) throw new Error();
-    const current = await response.json();
-    if (!current.csrf || !current.scopes.includes("admin")) throw new Error();
-    session = current;
-    byId("identity").textContent = "Workspace " + current.workspace;
-    byId("login").hidden = true;
+    if (current !== generation) return;
+    if (typeof candidate.workspace !== "string" || !candidate.workspace)
+      throw new Error();
+    session = candidate;
+    byId("identity").textContent = sample
+      ? "Sample workspace only. All records are synthetic. No real posting or purchases."
+      : "Workspace " + session.workspace;
+    byId("allow").textContent = sample
+      ? "Connect sample workspace"
+      : "Allow access";
     byId("actions").hidden = false;
   } catch {
+    if (current !== generation) return;
     byId("identity").textContent =
       "Sign in as the workspace owner to continue.";
     byId("login").hidden = false;
   }
 }
+
 async function decide(allow) {
-  if (pending || !session) return;
-  pending = true;
+  if (submitted || !session) return;
+  // Consume this decision before the first await. Focus or a lost reply
+  // cannot reopen a consent that may already have issued a grant.
+  submitted = true;
+  generation++;
+  const decision = session;
+  session = undefined;
   byId("actions").hidden = true;
+  byId("review").hidden = true;
+  byId("identity").textContent = "Returning to ChatGPT…";
   try {
     const response = await fetch("/oauth/consent", {
       method: "POST",
       headers: {
         "Content-Type": "application/json",
-        "X-CSRF-Token": session.csrf || "",
+        "X-CSRF-Token": decision.csrf || "",
       },
       body: JSON.stringify({
         allow,
-        workspace: session.workspace,
+        workspace: decision.workspace,
         query: location.search,
       }),
     });
     const data = await response.json();
-    if (!response.ok) {
+    if (response.status === 403 && data?.error?.code === "CSRF_REJECTED") {
+      // This structured rejection precedes issuance. A new inspection
+      // must succeed before the owner can make another decision.
+      submitted = false;
+      byId("review").hidden = false;
       byId("identity").textContent =
-        data.error?.message || "Restart the connection in ChatGPT.";
+        "Your session changed. Sign in and check the workspace again.";
       byId("login").hidden = false;
       return;
     }
+    if (!response.ok) throw new Error();
     const redirect = new URL(data.redirect);
     if (
       redirect.origin !== "https://chatgpt.com" ||
+      redirect.username ||
+      redirect.password ||
+      redirect.searchParams.get("state") !==
+        new URLSearchParams(location.search).get("state") ||
+      (allow
+        ? !redirect.searchParams.get("code")
+        : redirect.searchParams.get("error") !== "access_denied") ||
       ![
         "/connector_platform_oauth_redirect",
         "/connector/oauth/AEU5sRUHqYh_",
@@ -73,8 +105,6 @@ async function decide(allow) {
   } catch {
     byId("identity").textContent =
       "Connection interrupted. Check your agent grants before reconnecting.";
-  } finally {
-    pending = false;
   }
 }
 byId("allow").onclick = () => decide(true);

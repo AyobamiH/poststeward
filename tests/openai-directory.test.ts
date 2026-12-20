@@ -134,7 +134,7 @@ test("Directory publisher binds client, redirect, audience, review ticket and re
   assert.equal((await token({ ...refresh, ...original })).status, 400);
   const renewed: any = await (await token(refresh)).json();
   assert.ok(renewed.access_token);
-  const call = async (name: string, args: unknown = {}) => {
+  const rpc = async (method: string, params: unknown) => {
     const res = await mf.dispatchFetch(origin + "/mcp", {
       method: "POST",
       headers: {
@@ -145,13 +145,31 @@ test("Directory publisher binds client, redirect, audience, review ticket and re
       body: JSON.stringify({
         id: 1,
         jsonrpc: "2.0",
-        method: "tools/call",
-        params: { name, arguments: args },
+        method,
+        params,
       }),
     });
     if (!res.ok) return { status: res.status };
     return ((await res.json()) as any).result;
   };
+  const call = (name: string, args: unknown = {}) =>
+    rpc("tools/call", { name, arguments: args });
+  const expected = [
+    "accounts_list",
+    "projects_list",
+    "autonomy_list",
+    "receipts_list",
+    "receipt_get",
+    "workspace_status",
+    "publishing_capabilities",
+  ].sort();
+  const names = (list: { name: string }[]) => list.map((o) => o.name).sort();
+  assert.deepEqual(names((await rpc("tools/list", {})).tools), expected);
+  const help = await rpc("resources/read", { uri: "publishing://help" });
+  assert.deepEqual(
+    names(JSON.parse(help.contents[0].text).operations),
+    expected,
+  );
   const read = async (name: string, args?: unknown) => {
     const response = await call(name, args);
     assert.ok(
