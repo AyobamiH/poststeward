@@ -20,6 +20,7 @@ let session,
   oauthInfo,
   recovery,
   runtimeInstallations = [],
+  sponsoredProject,
   runtimeExecutor;
 const key = () => crypto.randomUUID();
 document.addEventListener("input", (event) => {
@@ -421,6 +422,7 @@ async function refresh() {
     api("/readiness.json"),
     invoke("publishing_capabilities"),
   ]);
+  sponsoredProject = status.sponsoredAutonomy?.project;
   paused = status.publishingPaused;
   $("local-delivery-note").hidden = !local;
   $("receipts").hidden = local;
@@ -793,7 +795,8 @@ for (const id of [
       if (id === "project") {
         show(
           await invoke(
-            runtimeExecutor?.executorMode === "local"
+            runtimeExecutor?.executorMode === "local" ||
+            (sponsoredProject && sponsoredProject === fd.get("id"))
               ? "preparation_project_put"
               : "project_put",
             {
