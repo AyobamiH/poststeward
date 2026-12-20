@@ -460,6 +460,40 @@ try {
     });
     return context;
   }
+  await check("Sponsored owner routes only the named project through preparation", async () => {
+    const calls = [];
+    const capture = route => {
+      calls.push([new URL(route.request().url()).pathname, route.request().postDataJSON().id]);
+      return route.fulfill({ json: { saved: true } });
+    };
+    const context = await ownerContext({
+      "/api/operations/workspace_status": {
+        ...fixture["/api/operations/workspace_status"],
+        plan: "free",
+        executor: { executorMode: "hosted" },
+        sponsoredAutonomy: { project: "bounded", account: "fixture_x", endsAt: Date.now() + 60000 },
+      },
+      "/api/operations/preparation_project_put": capture,
+      "/api/operations/project_put": capture,
+    });
+    try {
+      const page = await context.newPage();
+      for (const id of ["bounded", "ordinary"]) {
+        await page.goto(origin + "/app#project");
+        await page.waitForLoadState("networkidle");
+        for (const [field, value] of Object.entries({ id, name: "Example", accounts: "fixture_x" }))
+          await page.locator("#project input[name=" + field + "]").fill(value);
+        await page.locator("#project button").click();
+        await page.waitForLoadState("networkidle");
+      }
+      assert.deepEqual(calls, [
+        ["/api/operations/preparation_project_put", "bounded"],
+        ["/api/operations/project_put", "ordinary"],
+      ]);
+    } finally {
+      await context.close();
+    }
+  });
   await check('Owner can inspect a spending warning and pause without opening checkout', async () => {
     const meter = {meter: 'provider', used: 8, cap: 10, max: 1500, remaining: 2, warning: true};
     const changes = [];
