@@ -780,6 +780,15 @@
                             max="100"
                             value="3"
                         /></label>
+                        <label>Run length in hours (optional)
+                          <input name="durationHours" type="number" min="1" max="8760" />
+                        </label>
+                        <label>Total post limit (optional)
+                          <input name="maxPosts" type="number" min="1" max="10000" />
+                        </label>
+                        <p>Enter both limits for a timed run on one destination.
+                          Each reservation uses one slot, even if cancelled. Only single posts qualify.
+                          Missed slots expire at midnight UTC. Leave both blank for ongoing publishing.</p>
                         <label
                           ><input name="standingConsent" type="checkbox" />
                           <span id="autonomy-standing-consent"

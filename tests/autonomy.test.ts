@@ -28,7 +28,12 @@ const texts = [
   "When preparing an operational checklist, consider where your team will look for recorded delivery failures. The diagnostic timeline documents those events.",
 ];
 async function fixture(
-  options: { issues?: boolean; duplicate?: boolean; advisory?: boolean } = {},
+  options: {
+    issues?: boolean;
+    duplicate?: boolean;
+    advisory?: boolean;
+    series?: boolean;
+  } = {},
 ) {
   const h = harness();
   await h.setup();
@@ -86,7 +91,18 @@ async function fixture(
                 drafts: [
                   {
                     alias: "account",
-                    text: texts[options.duplicate ? 0 : count++ % texts.length],
+                    text: options.series
+                      ? "Synthetic timeline entry " +
+                        ++count +
+                        " failure" +
+                        count +
+                        " investigation" +
+                        count +
+                        " handover" +
+                        count +
+                        " recovery" +
+                        count
+                      : texts[options.duplicate ? 0 : count++ % texts.length],
                     claims: [{ claim: quote, sources: [reference] }],
                     rationale: "Explain a distinct supported use case",
                   },
@@ -376,4 +392,93 @@ test("edited source content at the same SHA blocks a captured delivery", async (
   await h.engine.tick();
   assert.equal(h.calls.publish, 1);
   assert.equal(h.store.list<any>("delivery:")[1].status, "drift_blocked");
+});
+
+test("a bounded project stops requesting work at its total and reports exhaustion", async () => {
+  const h = await fixture();
+  await h.configure({ window: { durationHours: 168, maxPosts: 1 } });
+  await h.produce();
+  assert.equal(h.calls.publish, 1);
+  h.advance(1001);
+  await h.engine.tick();
+  assert.equal(h.store.list("preparation:").length, 1);
+  assert.equal((await h.run("autonomy_list"))[0].windowState, "exhausted");
+  const response = await h.run("autonomy_request", {
+    project: "project",
+    idempotencyKey: "closed-window",
+  });
+  assert.equal(response.status, "exhausted");
+});
+
+test("a reservation and its durable request complete before the alarm acknowledgement", async () => {
+  const h = await fixture();
+  await h.configure();
+  const reserve = h.engine.reserve.bind(h.engine);
+  let observed = false;
+  h.engine.reserve = async (...args) => {
+    const result = await reserve(...args);
+    observed = true;
+    assert.equal(h.store.get<any>("autonomy:project").job, undefined);
+    throw new Error("lost acknowledgement");
+  };
+  await h.produce();
+  assert.equal(observed, true);
+  assert.equal(h.store.get<any>("autonomy:project").job, undefined);
+  assert.equal(h.store.get<any>("autonomy:project").error, undefined);
+  assert.equal(h.calls.publish, 1);
+  h.advance(1001);
+  await h.engine.tick();
+  assert.equal(h.store.list("preparation:").length, 2);
+  assert.equal(h.calls.publish, 1);
+});
+
+test("expiry stops a delayed delivery before provider publication", async () => {
+  const h = await fixture();
+  await h.configure({ window: { durationHours: 2, maxPosts: 2 } });
+  await h.produce();
+  h.advance(1001);
+  await h.produce();
+  assert.equal(h.store.list("delivery:").length, 2);
+  h.advance(7200000);
+  await h.engine.tick();
+  assert.equal(h.calls.publish, 1);
+  assert.equal((await h.run("autonomy_list"))[0].windowState, "expired");
+});
+
+test("seven simulated days replenish one at a time and never request a fifteenth post", async () => {
+  const h = await fixture({ series: true });
+  const start = h.options.now();
+  h.store.put("entitlement", {
+    kind: "subscription",
+    reference: "fixture",
+    until: start + 8 * 86400000,
+  });
+  await h.configure({
+    intervalMinutes: 720,
+    window: { durationHours: 168, maxPosts: 14 },
+  });
+  for (let i = 1; i <= 14; i++) {
+    await h.produce();
+    const rows = h.store.list<any>("delivery:");
+    assert.equal(rows.length, i);
+    assert.equal(h.store.list("preparation:").length, i);
+    const due = Math.max(...rows.map((d) => d.dueAt));
+    h.advance(due - h.options.now());
+    await h.engine.tick();
+    assert.equal(h.calls.publish, i);
+    h.advance(1001);
+  }
+  await h.engine.tick();
+  assert.equal(h.store.list("preparation:").length, 14);
+  const daily = new Map<number, number>();
+  for (const d of h.store.list<any>("delivery:")) {
+    assert.equal(d.status, "published_verified");
+    const day = Math.floor(d.dueAt / 86400000);
+    daily.set(day, 1 + (daily.get(day) || 0));
+  }
+  assert.equal(Math.max(...daily.values()), 2);
+  h.advance(start + 7 * 86400000 - h.options.now());
+  await h.engine.tick();
+  assert.equal((await h.run("autonomy_list"))[0].windowState, "expired");
+  assert.equal(h.calls.publish, 14);
 });

@@ -175,7 +175,7 @@ export function mountPreparation({ invoke, action, show, onHandoff }) {
       row.append(
         element(
           "p",
-          `${policy.project}: ${policy.enabled ? (policy.error ? "held: " + policy.error : policy.deferred ? "waiting for daily budget reset" : "running") : "paused"} · stock target ${policy.stockFloor} · spacing ${policy.intervalMinutes} minutes · daily maximum ${policy.maxDailyDeliveries} per destination`,
+          `${policy.project}: ${policy.enabled ? (policy.windowState === "expired" ? "expired" : policy.windowState === "exhausted" ? "fully reserved" : policy.error ? "held: " + policy.error : policy.deferred ? "waiting for daily budget reset" : "running") : "paused"} · stock target ${policy.stockFloor} · spacing ${policy.intervalMinutes} minutes · daily maximum ${policy.maxDailyDeliveries} per destination${policy.window ? " | " + policy.window.reserved + "/" + policy.window.maxPosts + " reserved until " + new Date(policy.window.endsAt).toISOString() : ""}`,
         ),
       );
       const external = policy.producer?.kind === "external_agent";
@@ -1104,6 +1104,10 @@ export function mountPreparation({ invoke, action, show, onHandoff }) {
         throw new Error(
           "Select a current delegated agent with the required publishing permissions.",
         );
+      const hours = fd.get("durationHours");
+      const posts = fd.get("maxPosts");
+      if (autonomous && Boolean(hours) !== Boolean(posts))
+        throw new Error("Set both run length and total post limit, or leave both blank.");
       await mutate(autonomous ? "autonomy_configure" : "preparation_create", {
         project: fd.get("project"),
         selection: {
@@ -1130,6 +1134,7 @@ export function mountPreparation({ invoke, action, show, onHandoff }) {
               intervalMinutes: Number(fd.get("intervalMinutes")),
               stockFloor: Number(fd.get("stockFloor")),
               maxDailyDeliveries: Number(fd.get("maxDailyDeliveries")),
+              ...(hours ? { window: { durationHours: Number(hours), maxPosts: Number(posts) } } : {}),
             }
           : {}),
       });

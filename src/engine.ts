@@ -1280,7 +1280,7 @@ export class Engine {
     );
     const result = this.store.tx(() => {
       if (standing)
-        this.autonomy.assertCurrent(prepared[0].project, standing.revision);
+        this.autonomy.commitReservation(prepared, standing);
       return this.reservePrepared(prepared);
     });
     if (
@@ -1836,7 +1836,9 @@ export class Engine {
         );
       demandClaim();
       if (d.standing) {
-        this.autonomy.assertCurrent(d.project, d.standing.revision);
+        const policy = this.autonomy.assertCurrent(d.project, d.standing.revision);
+        requireValue(!policy.window || Math.floor(this.now() / 86400000) === Math.floor(d.dueAt / 86400000),
+          "AUTONOMY_DAY_ELAPSED", "A missed slot cannot spill into another UTC day.", 409);
         requireValue(
           this.connected(d.account).version === d.binding,
           "ACCOUNT_DRIFT",

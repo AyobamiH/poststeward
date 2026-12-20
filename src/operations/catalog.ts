@@ -173,6 +173,10 @@ export const catalog: Operation[] = [
       intervalMinutes: z.number().int().min(15).max(10080),
       stockFloor: z.number().int().min(1).max(3),
       maxDailyDeliveries: z.number().int().min(1).max(100),
+      window: z.strictObject({
+        durationHours: z.number().int().min(1).max(8760),
+        maxPosts: z.number().int().min(1).max(10000),
+      }).optional(),
       producer: z
         .discriminatedUnion("kind", [
           z.strictObject({ kind: z.literal("workspace_model") }),
