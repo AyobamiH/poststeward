@@ -69,6 +69,9 @@ function knownNoEffect(error: unknown) {
     (error.code === "CONTAINER_REQUIRED" ||
       [
         "SERVICE_LIMIT",
+        // Only the pre-fetch sponsor reservation raises these faults.
+        "SPONSOR_SCOPE",
+        "SPONSOR_LIMIT",
         "PROVIDER_FUNDING_REQUIRED",
         "PROVIDER_FUNDING_UNAVAILABLE",
         "PROVIDER_TARIFF_UNKNOWN",

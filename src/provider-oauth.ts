@@ -609,6 +609,7 @@ export class ProviderOAuthConnections {
     private api: ProviderAPI,
     private now: () => number = Date.now,
     private http: HttpClient = fetch,
+    private refreshApi?: (account: Account) => ProviderAPI,
   ) {}
   private workspace() {
     return this.store.get<string>("workspace")!;
@@ -926,6 +927,7 @@ export class ProviderOAuthConnections {
         const current = await this.accountCredential(account);
         const refreshSecret = await this.metaSecret(meta);
         if (this.snapshot(meta.alias) !== expected) continue;
+        const api = this.refreshApi?.(account) ?? this.api;
         const fresh = await refreshToken(
           this.env,
           meta,
@@ -935,7 +937,7 @@ export class ProviderOAuthConnections {
           this.http,
         );
         if (this.snapshot(meta.alias) !== expected) continue;
-        const identity = await this.api.identity(
+        const identity = await api.identity(
           meta.provider,
           {
             accessToken: fresh.accessToken,

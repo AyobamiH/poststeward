@@ -1,4 +1,4 @@
-import { currentSponsor, permits, sponsorMeter, matchesDelivery, matchesPolicy, type Sponsorship } from "./sponsored.ts";
+import { assertSponsoredReadback, currentSponsor, permits, sponsorMeter, matchesRefresh, matchesSource, matchesDelivery, matchesPolicy, type Sponsorship } from "./sponsored.ts";
 import { chatGPTAuth } from "./chatgpt.ts";
 import { ownerTest, trialActive, testActor, nativeTestActor } from "./owner-test.ts";
 import { DurableObject } from "cloudflare:workers";
@@ -284,7 +284,7 @@ export class Workspace extends DurableObject<Env> {
     );
     return storage;
   }
-  private services(workspace: string, actor?: Actor, sponsor?: Sponsorship | null) {
+  private services(workspace: string, actor?: Actor, sponsor?: Sponsorship | null, recheckId?: string) {
     const known = this.store.get<string>("workspace");
     requireValue(
       !known || known === workspace,
@@ -300,7 +300,10 @@ export class Workspace extends DurableObject<Env> {
         workspace,
         actor ? { kind: "interactive", actor } : { kind: "background" },this.env,
       );
-    const baseProviders = new SocialProviders(fetch,this.env.LINKEDIN_VERSION,
+    const baseProviders = new SocialProviders(fetch, this.env.LINKEDIN_VERSION, standardFunding);
+    // No workspace-wide subsidy. Only an exact delivery or bound OAuth refresh
+    // may opt in. All other work retains the ordinary provider funding guard.
+    const scopedProviders = sponsor && new SocialProviders(fetch,this.env.LINKEDIN_VERSION,
       async (url,method,initiator,effect) => {
         const target=new URL(url);
         if(sponsor && target.hostname==="graph.threads.net" &&
@@ -314,6 +317,13 @@ export class Workspace extends DurableObject<Env> {
               "SPONSOR_SCOPE","The publication does not match this sponsored run.",403);
           }
           await sponsorMeter(this.env,sponsor,"provider");
+          // The standing policy can change during a credential read or D1 reservation.
+          // This scope belongs only to receipt recovery, never the original alarm.
+          if (recheckId !== undefined && method === "GET") {
+            const receipt = assertSponsoredReadback(sponsor, this.store, recheckId);
+            requireValue(target.pathname === "/v1.0/" + receipt.postId,
+              "SPONSOR_SCOPE", "The recorded post has changed.", 403);
+          }
           if(method==="POST" && target.pathname.endsWith("/threads_publish")){
             await sponsorMeter(this.env,sponsor,"deliveries");
             const current=this.store.get<import("./autonomy.ts").StandingAuthority>("autonomy:"+sponsor.project);
@@ -334,10 +344,15 @@ export class Workspace extends DurableObject<Env> {
     const authorized = (actor: Actor) => isAuthorized(actor, this.env);
     const engine = new Engine(this.store, this.env, providers, {
       sponsor,
+      sponsoredProviders: scopedProviders
+        ? new EffectLedgerProviders(scopedProviders, this.env.IDENTITY, workspace)
+        : undefined,
       wake: (at) => this.wake(at),
       authorized,
       source: async (profile) => {await meter(this.env,workspace,"source");return readGitHubSource(profile, this.env, workspace)},
-      preparationEvidence: async (selection) => {if(sponsor && selection.repository===sponsor.repository) await sponsorMeter(this.env,sponsor,"source");
+      preparationEvidence: async (selection, job) => {
+        if (sponsor && selection.repository === sponsor.repository && matchesSource(sponsor, this.store, job))
+          await sponsorMeter(this.env, sponsor, "source");
         else await meter(this.env,workspace,"source");
         return readPreparationEvidence(selection, this.env, workspace)},
       beforeModel:()=>meter(this.env,workspace,"model"),
@@ -379,6 +394,16 @@ export class Workspace extends DurableObject<Env> {
       this.store,
       this.env,
       baseProviders,
+      Date.now,
+      fetch,
+      (account) => {
+        if (!sponsor || !scopedProviders || account.provider !== "threads") return baseProviders;
+        // Active sponsorship excludes a paid period. Do not rotate another
+        // Threads credential when its identity probe has no funding.
+        requireValue(matchesRefresh(sponsor, this.store, account),
+          "SERVICE_LIMIT", "No active paid capacity for this connection.", 402);
+        return scopedProviders;
+      },
     );
     return { billing, engine, pilot, oauth };
   }
@@ -411,6 +436,7 @@ export class Workspace extends DurableObject<Env> {
         actor: Actor;
         name: string;
         input: unknown;
+        readbackSponsor?: number | null;
         payment?: { url: string; headers: Record<string, string> };
         runtime?: {
           workspace: string;
@@ -839,10 +865,20 @@ export class Workspace extends DurableObject<Env> {
         this.env.IDENTITY,
         data.workspace,
       );
+      const sponsor = ["/operation","/hosted-inspection"].includes(path) && enforced(this.env)
+        ? await currentSponsor(this.env, data.workspace) : null;
+      const recheck = path === "/operation" && data.name === "receipt_recheck";
+      // Only the Worker sets this internal stamp. Never switch funding after admission.
+      if (recheck) requireValue(
+        (data.readbackSponsor ?? null) === (sponsor?.starts ?? null),
+        "READBACK_FUNDING_CHANGED", "Funding changed. Inspect the receipt before retrying.", 409,
+      );
       const { engine, billing, pilot, oauth } = this.services(
         data.workspace,
         data.actor,
-        ["/operation","/hosted-inspection"].includes(path) && enforced(this.env) ? await currentSponsor(this.env,data.workspace) : null,
+        sponsor,
+        recheck
+          ? (data.input as { delivery?: string } | null)?.delivery : undefined,
       );
       if (path === "/owner-test" || path === "/native-test") {
         return json(await ownerTest(this.store, this.env, data.workspace,
@@ -1083,13 +1119,19 @@ async function invoke(
   path = "/operation",
   payment?: any,
 ) {
+  let readbackSponsor: number | null | undefined;
   if (path === "/operation") {
     if(!riskReducingOperations.has(name)&&!["runtime_schedule_cancel","delivery_reject","projects_list","preparations_list","campaign_get","publishing_capabilities","workspace_status","workspace_export","receipt_get","receipts_list","preparation_export","billing_status","billing_portal","billing_quote","billing_checkout","runtime_inspect","runtime_command_get","accounts_list","model_status","automation_inspect","autonomy_list"].includes(name))
     {
-      const sponsor=enforced(env) && ["preparation_project_put","autonomy_configure","autonomy_submit","autonomy_request"].includes(name)
+      const sponsor=enforced(env) && ["preparation_project_put","autonomy_configure","autonomy_submit","autonomy_request","receipt_recheck"].includes(name)
         ? await currentSponsor(env,actor.workspace) : null;
-      if(sponsor && permits(sponsor,name,input,actor)) await sponsorMeter(env,sponsor,"requests");
-      else await meter(env,actor.workspace,"requests");
+      if (sponsor && permits(sponsor, name, input, actor)) {
+        await sponsorMeter(env, sponsor, "requests");
+        if (name === "receipt_recheck") readbackSponsor = sponsor.starts;
+      } else {
+        await meter(env, actor.workspace, "requests");
+        if (name === "receipt_recheck") readbackSponsor = null;
+      }
     }
     if (runtimeOperations.has(name) || name === "runtime_command_get")
       return json(await bridgeOperation(env, actor, name, input));
@@ -1122,6 +1164,7 @@ async function invoke(
         actor,
         name,
         input,
+        readbackSponsor,
         payment,
       }),
     },

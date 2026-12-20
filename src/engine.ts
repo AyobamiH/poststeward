@@ -1,4 +1,4 @@
-import {assertSponsorRoute, checkSponsoredSchedule, matchesPolicy, matchesRoute, permits, type Sponsorship} from "./sponsored.ts";
+import {assertSponsorRoute, assertSponsoredReadback, checkSponsoredSchedule, matchesDelivery, matchesPolicy, matchesRoute, permits, type Sponsorship} from "./sponsored.ts";
 import { checkScheduleCapacity } from "./schedule-capacity.ts";
 import { destinationLimit, automationLimit } from "./commercial.ts";
 import { recordAdvancedSloEvent } from "./slo-telemetry.ts";
@@ -64,6 +64,7 @@ export interface EngineOptions {
   source: (profile: Profile) => Promise<{ sha: string }>;
   billing: BillingPort;
   sponsor?: Sponsorship | null;
+  sponsoredProviders?: ProviderAPI;
   preparationEvidence?: PreparationOptions["evidence"];
   preparationModel?: PreparationOptions["model"];
   preparationSend?: typeof fetch;
@@ -827,6 +828,10 @@ export class Engine {
     const sponsor=this.options.sponsor;
     const sponsored = sponsor && permits(sponsor,name,parsed.data,actor);
     if(sponsored && name!=="preparation_project_put") assertSponsorRoute(sponsor!,this.store);
+    if (sponsor && name === "receipt_recheck") {
+      requireValue(sponsored, "SPONSOR_SCOPE", "This actor cannot recheck sponsored receipts.", 403);
+      // The receipt itself is checked after the asynchronous digests below.
+    }
     requireValue(
       operation.tier === "free" || this.paid() || sponsored ||
         (["autonomy_configure", "autonomy_list", "autonomy_request", "autonomy_submit", "preparation_export"].includes(name) && this.options.ownerTest?.active() === true),
@@ -836,13 +841,19 @@ export class Engine {
     );
     const data = parsed.data as any;
     guardControlledPublication(this.store, name, data);
-    if (!data.idempotencyKey) return this.handlers[name](data, actor);
+    if (!data.idempotencyKey) {
+      if (sponsor && name === "receipt_recheck")
+        assertSponsoredReadback(sponsor, this.store, data.delivery);
+      return this.handlers[name](data, actor);
+    }
     const hash = await digest({ name, data }),
       key =
         "operation:" +
         (await digest({ actor: actor.id, key: data.idempotencyKey }));
     const admittedAt = this.now();
     const prior = this.store.tx(() => {
+      if (sponsor && name === "receipt_recheck")
+        assertSponsoredReadback(sponsor, this.store, data.delivery);
       const previous = this.store.get<any>(key);
       if (previous) {
         requireValue(
@@ -919,6 +930,13 @@ export class Engine {
       throw e;
     }
   }
+  private deliveryProviders(delivery: Delivery) {
+    const { sponsor, sponsoredProviders } = this.options;
+    if (!sponsor || !sponsoredProviders || !matchesDelivery(sponsor, delivery))
+      return this.providers;
+    assertSponsorRoute(sponsor, this.store);
+    return sponsoredProviders;
+  }
   private async deliveryPublication(delivery: Delivery) {
     return delivery.publication
       ? validateFrozenPublication(delivery.provider, delivery.publication)
@@ -940,7 +958,7 @@ export class Engine {
     let url = delivery.url;
     for (let index = 0; index < publication.parts.length; index++) {
       const part = publication.parts[index];
-      const evidence = await this.providers.verify(
+      const evidence = await this.deliveryProviders(delivery).verify(
         {
           ...(await effectPart(delivery, publication, index)),
           postId: ids[index],
@@ -1017,7 +1035,12 @@ export class Engine {
       const credential = await this.credential(account);
       demandBinding();
       evidence = await this.verifyRecordedPublication(delivery, credential);
-    } catch {
+    } catch (error) {
+      // Surface a refused reservation while retaining the recorded ID,
+      // attempt and idempotency result.
+      if (this.options.sponsor && error instanceof Fault &&
+        ["SPONSOR_LIMIT", "SPONSOR_SCOPE", "SPONSOR_ROUTE_CHANGED", "READBACK_IN_PROGRESS"].includes(error.code))
+        throw error;
       // A failed read cannot erase the durable creation ID or enable a write.
     }
     demandBinding();
@@ -1739,8 +1762,9 @@ export class Engine {
         "Captured publication no longer matches its text digest.",
         409,
       );
+      const providers = this.deliveryProviders(d);
       const credential = await this.credential(a),
-        identity = await this.providers.identity(
+        identity = await providers.identity(
           d.provider,
           credential,
           providerActorForIdentity(d.provider, d.identity),
@@ -1776,7 +1800,7 @@ export class Engine {
             phase: "container_create",
             claimUntil: this.now() + 60000,
           });
-          const containerId = await this.providers.createContainer(
+          const containerId = await providers.createContainer(
             await effectPart(d, publication, completedParts),
             credential,
             { text: part.text, ...(replyToId ? { replyToId } : {}) },
@@ -1791,7 +1815,7 @@ export class Engine {
           });
           return;
         }
-        const status = await this.providers.containerStatus(
+        const status = await providers.containerStatus(
           d.containerId,
           credential,
         );
@@ -1863,7 +1887,7 @@ export class Engine {
         );
       }
       this.update(d, { phase: "publish", claimUntil: this.now() + 60000 });
-      const published = await this.providers.publish(
+      const published = await providers.publish(
         await effectPart(d, publication, completedParts),
         credential,
         {
@@ -1887,7 +1911,7 @@ export class Engine {
       });
       let verified = false;
       try {
-        const evidence = await this.providers.verify(
+        const evidence = await providers.verify(
           {
             ...(await effectPart(d, publication, completedParts)),
             postId: published.id,

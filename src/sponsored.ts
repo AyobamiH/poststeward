@@ -1,5 +1,6 @@
 import { requireValue } from "./common.ts";
 import type { Actor, Account, Env, Store, Project, Delivery } from "./types.ts";
+import type { PreparationJob } from "./preparation.ts";
 import type { StandingAuthority } from "./autonomy.ts";
 
 export type Sponsorship = {
@@ -56,6 +57,22 @@ export function matchesPolicy(s: Sponsorship, p: StandingAuthority) {
     p.stockFloor === 1
   );
 }
+export function matchesRefresh(s: Sponsorship, store: Store, account: Account) {
+  return account.active && account.provider === "threads" &&
+    account.alias === s.account && account.identity.id === s.identity &&
+    account.version === s.binding && !!matchesRoute(s, store);
+}
+export function matchesSource(
+  s: Sponsorship, store: Store,
+  job: Pick<PreparationJob, "actor" | "producer" | "project" | "standingRevision">,
+) {
+  const policy = store.get<StandingAuthority>("autonomy:" + s.project);
+  return job.actor.workspace === s.workspace && job.actor.grant === s.producer &&
+    job.producer === "external_agent" && job.project === s.project &&
+    policy?.enabled && policy.sponsoredStart === s.starts &&
+    policy.revision === job.standingRevision && !!matchesPolicy(s, policy) &&
+    !!matchesRoute(s, store);
+}
 export function permits(
   s: Sponsorship,
   name: string,
@@ -63,6 +80,15 @@ export function permits(
   actor: Actor,
 ) {
   if (actor.workspace !== s.workspace || !input) return false;
+  // The edge can admit a metered request, but only the workspace owns the
+  // immutable delivery. Check it there before idempotency replay or provider I/O.
+  if (name === "receipt_recheck")
+    return (
+      typeof input.delivery === "string" &&
+      (actor.grant
+        ? actor.grant === s.producer && actor.scopes.includes("read")
+        : actor.scopes.includes("admin"))
+    );
   if (actor.grant)
     return (
       actor.grant === s.producer &&
@@ -111,6 +137,35 @@ export function matchesDelivery(s: Sponsorship, d?: Delivery) {
     d.dueAt >= s.starts &&
     d.dueAt < s.ends
   );
+}
+export function assertSponsoredReadback(
+  s: Sponsorship,
+  store: Store,
+  id: string,
+) {
+  assertSponsorRoute(s, store);
+  const d = store.get<Delivery>("delivery:" + id);
+  const policy = store.get<StandingAuthority>("autonomy:" + s.project);
+  requireValue(
+    d?.id === id &&
+      matchesDelivery(s, d) &&
+      policy?.enabled && policy.sponsoredStart === s.starts &&
+      policy.revision === d.standing?.revision &&
+      matchesPolicy(s, policy) &&
+      (d.status === "published_unverified" || d.status === "published_verified") &&
+      d.postId && /^[0-9]+$/.test(d.postId) &&
+      d.partIds?.length === 1 && d.partIds[0] === d.postId,
+    "SPONSOR_SCOPE",
+    "Only a recorded single post from this sponsored run can be rechecked.",
+    403,
+  );
+  requireValue(
+    !d.claimUntil || d.claimUntil <= Date.now(),
+    "READBACK_IN_PROGRESS",
+    "Wait for the initial verification to finish before rechecking.",
+    409,
+  );
+  return d;
 }
 const limits = {
   requests: 200,

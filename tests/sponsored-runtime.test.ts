@@ -8,8 +8,8 @@ import { digest } from "../src/common.ts";
 import { owner } from "./helpers.ts";
 
 import { connectChatGPT } from "./chatgpt-fixture.ts";
-test(
-  "ChatGPT scoped sponsorship uses normal Threads dispatch without a paid period",
+for (const scenario of ["verified", "recovery", "provider cap"] as const) test(
+  "ChatGPT scoped sponsorship uses normal Threads dispatch without a paid period: " + scenario,
   { timeout: 90000 },
   async (t) => {
     const secondWorkspace = "00000000-0000-4000-8000-000000000002";
@@ -22,6 +22,7 @@ test(
     const posts: { id: string; text: string }[] = [];
     const outbound: string[] = [];
     let draft = "";
+    let reads = 0;
     let { mf, db, reconfigure } = await runtime(
       async (request) => {
         const url = new URL(request.url);
@@ -56,7 +57,10 @@ test(
             posts.push({ id: "997", text: draft });
             return RuntimeResponse.json({ id: "997" });
           }
-          if (url.pathname.endsWith("/997"))
+          if (url.pathname.endsWith("/997")) {
+            assert.equal(request.method, "GET");
+            if (++reads === 1 && scenario !== "verified")
+              return RuntimeResponse.json({ error: "unavailable" }, { status: 503 });
             return RuntimeResponse.json({
               id: "997",
               text: draft,
@@ -64,6 +68,7 @@ test(
               username: "external_account",
               permalink: "https://www.threads.net/@external_account/post/abc",
             });
+          }
         }
         throw new Error("unexpected request " + url.pathname);
       },
@@ -335,7 +340,7 @@ test(
     );
     assert.equal(
       receipts[0].status,
-      "published_verified",
+      scenario === "verified" ? "published_verified" : "published_unverified",
       JSON.stringify(receipts),
     );
     assert.equal(receipts[0].approval, undefined);
@@ -351,6 +356,76 @@ test(
       "No inference provider should be called",
     );
 
+    assert.equal(reads, 1);
+    const recovery = { delivery: receipts[0].id, idempotencyKey: "readback-001" };
+    const recheck = "/api/operations/receipt_recheck";
+    if (scenario !== "verified") {
+      const usage = async () => {
+        const row = await db.prepare(
+          "SELECT requests,provider,deliveries FROM sponsored_autonomy WHERE workspace=?",
+        ).bind(owner.workspace).first<{ requests: number; provider: number; deliveries: number }>();
+        assert.ok(row);
+        return row;
+      };
+      const initial = await usage();
+      const unrelated = "other-producer";
+      await db.prepare("INSERT INTO grants VALUES (?,?,?,?,?,NULL)")
+        .bind(await digest(unrelated), owner.workspace, "other-producer",
+          JSON.stringify(["read"]), Date.now() + 3600000).run();
+      for (const token of [secondToken, unrelated]) {
+        const response = await mf.dispatchFetch("https://publish.example" + recheck, {
+          method: "POST",
+          headers: { Authorization: "Bearer " + token, "Content-Type": "application/json" },
+          body: JSON.stringify(recovery),
+        });
+        assert.equal(response.status, 402, await response.text());
+      }
+      assert.deepEqual(await usage(), initial);
+      assert.equal((await ownerRequest(recheck, { ...recovery, delivery: "unknown" })).status, 403);
+      const before = await usage();
+      assert.deepEqual(before, { ...initial, requests: initial.requests + 1 });
+      await db.prepare("INSERT INTO service_limits(workspace,meter,cap) VALUES(?,?,?)")
+        .bind(owner.workspace, "requests", before.requests).run();
+      assert.equal((await ownerRequest(recheck, recovery)).status, 402);
+      assert.deepEqual(await usage(), before);
+      await db.prepare("DELETE FROM service_limits WHERE workspace=? AND meter='requests'")
+        .bind(owner.workspace).run();
+
+      if (scenario === "recovery") {
+        const recovered = await inspect("receipt_recheck", recovery);
+        assert.equal(recovered.status, "published_verified");
+        assert.equal(recovered.postId, "997");
+        assert.equal(recovered.readbackAttempts, 1);
+        assert.deepEqual(await inspect("receipt_recheck", recovery), recovered);
+        assert.deepEqual(await parsed(await ownerRequest(recheck, recovery)), recovered);
+        assert.deepEqual(await usage(), {
+          ...before, requests: before.requests + 3, provider: before.provider + 1,
+        });
+        assert.equal(reads, 2);
+        // Even a cached result must be scoped to its original standing authority.
+        await parsed(await ownerRequest("/api/operations/autonomy_configure", {
+          ...config, idempotencyKey: "replacement-policy",
+        }));
+        assert.equal((await ownerRequest(recheck, recovery)).status, 403);
+        assert.equal(reads, 2);
+      } else {
+        await db.prepare("INSERT INTO service_limits(workspace,meter,cap) VALUES(?,?,?)")
+          .bind(owner.workspace, "provider", before.provider).run();
+        const blocked = await ownerRequest(recheck, recovery);
+        assert.equal(blocked.status, 402);
+        assert.equal((await blocked.json() as any).error.code, "SPONSOR_LIMIT");
+        await db.prepare("DELETE FROM service_limits WHERE workspace=? AND meter='provider'")
+          .bind(owner.workspace).run();
+        assert.equal((await ownerRequest(recheck, recovery)).status, 402);
+        const unchanged = await inspect("receipt_get", { delivery: recovery.delivery });
+        assert.equal(unchanged.status, "published_unverified");
+        assert.equal(unchanged.postId, "997");
+        assert.equal(unchanged.readbackAttempts, 1);
+        assert.deepEqual(await usage(), { ...before, requests: before.requests + 2 });
+        assert.equal(reads, 1);
+      }
+      assert.equal(posts.length, 1);
+    }
     assert.ok(outbound.every((url) => !url.includes("stripe.com")));
     assert.equal(
       await db.prepare("SELECT count(*) n FROM service_periods").first("n"),
@@ -382,6 +457,9 @@ test(
       idempotencyKey: "after-revoke",
     });
     assert.equal(denied.status, 402);
+    assert.equal((await ownerRequest(recheck, recovery)).status, 402);
+    assert.equal(reads, scenario === "recovery" ? 2 : 1);
+    assert.equal(posts.length, 1);
     assert.equal(
       (await inspect("workspace_status")).sponsoredAutonomy,
       undefined,
