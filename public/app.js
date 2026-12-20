@@ -432,7 +432,10 @@ async function refresh() {
     : "2. Create a publishing project";
   $("plan").textContent = "Your publishing workspace";
   $("workspace-plan").textContent =
-    status.plan === "advanced"
+    status.sponsoredAutonomy
+      ? "No-charge Autonomous access for " + status.sponsoredAutonomy.project +
+        " until " + new Date(status.sponsoredAutonomy.endsAt).toISOString()
+    : status.plan === "advanced"
       ? "Autonomous workspace · reviewed automation and direct publishing"
       : status.plan === "professional" ? "Professional workspace · reviewed publishing and scheduling" : "Preview · check billing before connecting or publishing";
   $("pause").textContent = paused ? "Resume publishing" : "Pause publishing";

@@ -146,6 +146,8 @@ export async function mcp(
                     ? "Hosted production requires the hosted executor."
                     : status.publishingPaused
                       ? "Publishing is paused."
+                      : status.sponsoredAutonomy
+                        ? "Inspect autonomy_list for the time-limited project. Check receipts and refill only an authorised deficit."
                       : status.plan !== "advanced"
                         ? "Standing production requires Autonomous."
                         : "Check autonomy_list for an enabled external producer matching this grant and inspect stock before requesting work.",
@@ -154,7 +156,14 @@ export async function mcp(
           }
           return {
             content: [{ type: "text" as const, text: JSON.stringify(result) }],
-            structuredContent: { result },
+            structuredContent: {
+              result,
+              // A client may cache a limited tool list and have no workspace_status.
+              // Identify its own producer even with no configured projects.
+              ...(native && !trial && !sample && operation.name === "autonomy_list"
+                ? { connection: { actor: actor.id, executor: executor.executorMode } }
+                : {}),
+            },
           };
         } catch (e) {
           return {
