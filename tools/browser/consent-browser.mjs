@@ -1,6 +1,16 @@
 // Exercise the actual consent document and script, with synthetic sessions
 // and controlled network ordering. Never follow a real OAuth callback.
 export async function consentChecks({ browser, check, origin }) {
+  await check("ChatGPT setup keeps the complete MCP address readable at 320px", async () => {
+    const page = await browser.newPage({ viewport: { width: 320, height: 680 } });
+    try {
+      await page.goto(origin + "/chatgpt-setup");
+      assert.equal(await page.locator("main code").first().innerText(), "https://app.poststeward.com/mcp");
+      assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
+    } finally {
+      await page.close();
+    }
+  });
   const redirect_uri = "https://chatgpt.com/connector_platform_oauth_redirect";
   const query = new URLSearchParams({
     client_id: "https://chatgpt.com/oauth/client.json",
