@@ -309,3 +309,37 @@ test(
     }
   },
 );
+
+for (const interrupt of [false, true]) {
+  test(`incomplete thread remains recoverable after read lease expiry (interrupt=${interrupt})`, async () => {
+    const h = harness();
+    await h.setup("x");
+    const campaign = await h.campaign("A complete reviewed sentence. ".repeat(35));
+    assert.ok(campaign.publications.account.parts.length > 1);
+    const { deliveries } = await h.run("publish_now", {
+      campaign: campaign.id,
+      idempotencyKey: "interrupt-thread-001",
+    });
+    const delivery = deliveries[0].id;
+    const started = barrier();
+    const release = barrier();
+    h.provider.verify = async () => {
+      started.resolve();
+      await release.promise;
+      return { verified: true };
+    };
+    const pending = h.engine.tick();
+    await Promise.race([started.promise, pending.then(() => assert.fail("missing read"))]);
+    h.advance(60001);
+    if (interrupt) await h.engine.tick();
+    release.resolve();
+    await pending;
+    await h.engine.tick();
+    const receipt = await h.run("receipt_get", { delivery });
+    assert.equal(receipt.status, "partial_effect");
+    assert.deepEqual(receipt.partIds, ["post-1"]);
+    assert.equal(h.calls.publish, 1);
+    await h.engine.tick();
+    assert.equal(h.calls.publish, 1);
+  });
+}

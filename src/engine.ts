@@ -1918,6 +1918,12 @@ export class Engine {
       if (current.claimId !== claimId) return;
       d = current;
       const partIds = [...(d.partIds || []), published.id];
+      // A prefix is still executing. Lease recovery must classify an
+      // interrupted thread as partial without retrying a published part.
+      const readbackStatus =
+        partIds.length < publication.parts.length
+          ? "executing"
+          : "published_unverified";
       this.update(d, {
         partIds,
         postId: d.postId || published.id,
@@ -1926,7 +1932,7 @@ export class Engine {
         containerChecks: undefined,
         nextCheck: undefined,
         phase: "readback",
-        status: "published_unverified",
+        status: readbackStatus,
       });
       let evidence: { verified: boolean; url?: string } = { verified: false };
       try {
@@ -1951,7 +1957,7 @@ export class Engine {
           latest.claimUntil !== d.claimUntil ||
           (latest.claimUntil || 0) <= this.now() ||
           latest.phase !== "readback" ||
-          latest.status !== "published_unverified" ||
+          latest.status !== readbackStatus ||
           latest.readbackAttempts !== d.readbackAttempts ||
           !this.samePublication(d, latest)
         )
