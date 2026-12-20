@@ -156,7 +156,14 @@ export async function mcp(
           }
           return {
             content: [{ type: "text" as const, text: JSON.stringify(result) }],
-            structuredContent: { result },
+            structuredContent: {
+              result,
+              // A client may cache a limited tool list and have no workspace_status.
+              // Identify its own producer even with no configured projects.
+              ...(native && !trial && !sample && operation.name === "autonomy_list"
+                ? { connection: { actor: actor.id, executor: executor.executorMode } }
+                : {}),
+            },
           };
         } catch (e) {
           return {

@@ -140,6 +140,12 @@ test(
         }),
       );
       assert.ok(!body.result?.isError && !body.error, JSON.stringify(body));
+      if (name === "autonomy_list") {
+        const connection = body.result.structuredContent.connection;
+        assert.match(connection.actor, /^ChatGPT-[a-f0-9-]{36}$/);
+        assert.equal(connection.executor, "hosted");
+        assert.deepEqual(Object.keys(connection).sort(), ["actor", "executor"]);
+      }
       return body.result.structuredContent.result;
     };
     await parsed(
@@ -152,6 +158,7 @@ test(
 
     await reconfigure({ COMMERCIAL_CONTROLS: "enforced" });
     db = await mf.getD1Database("IDENTITY");
+    assert.deepEqual(await mcp("autonomy_list", {}, 99), []);
     const issue = db
       .prepare(readFileSync("scripts/issue-sponsored-autonomy.sql", "utf8"))
       .bind(
