@@ -36,6 +36,23 @@ receipt identifiers, provider result, intervention and recovery outcome for
 each cycle outside the agent transcript. Record missing cycles as gaps.
 A sequence of simulated ticks cannot demonstrate unattended customer use.
 
+## Recover a recorded Threads post
+
+If the acknowledgement is lost, inspect the original operation and receipt
+before taking further action. Wait for an active readback claim to finish.
+For a terminal `published_unverified` receipt with a stored provider ID,
+the same producer or owner can call `receipt_recheck` for that delivery.
+A recheck reads the recorded post. It never submits a second publication.
+
+Use one idempotency key per recovery attempt. Reuse it if the response is
+lost. A later attempt needs a fresh key and at least sixty seconds between
+attempts. Stop after eight attempts or when capacity, identity or authority
+changes. The sponsor covers only its own single-post deliveries on the
+recorded route. Requests and provider reads consume their respective limits.
+Inspect `receipt_get` for the outcome. If no provider ID exists or the write
+is ambiguous, preserve the original evidence and stop for reconciliation.
+Only `published_verified` permits replenishment in the controlled trial.
+
 ## Revocation
 
 Use scripts/revoke-sponsored-autonomy.sql with the original workspace,

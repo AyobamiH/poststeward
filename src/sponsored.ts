@@ -63,6 +63,15 @@ export function permits(
   actor: Actor,
 ) {
   if (actor.workspace !== s.workspace || !input) return false;
+  // The edge can admit a metered request, but only the workspace owns the
+  // immutable delivery. Check it there before idempotency replay or provider I/O.
+  if (name === "receipt_recheck")
+    return (
+      typeof input.delivery === "string" &&
+      (actor.grant
+        ? actor.grant === s.producer && actor.scopes.includes("read")
+        : actor.scopes.includes("admin"))
+    );
   if (actor.grant)
     return (
       actor.grant === s.producer &&
@@ -111,6 +120,35 @@ export function matchesDelivery(s: Sponsorship, d?: Delivery) {
     d.dueAt >= s.starts &&
     d.dueAt < s.ends
   );
+}
+export function assertSponsoredReadback(
+  s: Sponsorship,
+  store: Store,
+  id: string,
+) {
+  assertSponsorRoute(s, store);
+  const d = store.get<Delivery>("delivery:" + id);
+  const policy = store.get<StandingAuthority>("autonomy:" + s.project);
+  requireValue(
+    d?.id === id &&
+      matchesDelivery(s, d) &&
+      policy?.enabled && policy.sponsoredStart === s.starts &&
+      policy.revision === d.standing?.revision &&
+      matchesPolicy(s, policy) &&
+      (d.status === "published_unverified" || d.status === "published_verified") &&
+      d.postId && /^[0-9]+$/.test(d.postId) &&
+      d.partIds?.length === 1 && d.partIds[0] === d.postId,
+    "SPONSOR_SCOPE",
+    "Only a recorded single post from this sponsored run can be rechecked.",
+    403,
+  );
+  requireValue(
+    !d.claimUntil || d.claimUntil <= Date.now(),
+    "READBACK_IN_PROGRESS",
+    "Wait for the initial verification to finish before rechecking.",
+    409,
+  );
+  return d;
 }
 const limits = {
   requests: 200,

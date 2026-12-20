@@ -1,4 +1,4 @@
-import {assertSponsorRoute, checkSponsoredSchedule, matchesPolicy, matchesRoute, permits, type Sponsorship} from "./sponsored.ts";
+import {assertSponsorRoute, assertSponsoredReadback, checkSponsoredSchedule, matchesPolicy, matchesRoute, permits, type Sponsorship} from "./sponsored.ts";
 import { checkScheduleCapacity } from "./schedule-capacity.ts";
 import { destinationLimit, automationLimit } from "./commercial.ts";
 import { recordAdvancedSloEvent } from "./slo-telemetry.ts";
@@ -827,6 +827,10 @@ export class Engine {
     const sponsor=this.options.sponsor;
     const sponsored = sponsor && permits(sponsor,name,parsed.data,actor);
     if(sponsored && name!=="preparation_project_put") assertSponsorRoute(sponsor!,this.store);
+    if (sponsor && name === "receipt_recheck") {
+      requireValue(sponsored, "SPONSOR_SCOPE", "This actor cannot recheck sponsored receipts.", 403);
+      // The receipt itself is checked after the asynchronous digests below.
+    }
     requireValue(
       operation.tier === "free" || this.paid() || sponsored ||
         (["autonomy_configure", "autonomy_list", "autonomy_request", "autonomy_submit", "preparation_export"].includes(name) && this.options.ownerTest?.active() === true),
@@ -836,13 +840,19 @@ export class Engine {
     );
     const data = parsed.data as any;
     guardControlledPublication(this.store, name, data);
-    if (!data.idempotencyKey) return this.handlers[name](data, actor);
+    if (!data.idempotencyKey) {
+      if (sponsor && name === "receipt_recheck")
+        assertSponsoredReadback(sponsor, this.store, data.delivery);
+      return this.handlers[name](data, actor);
+    }
     const hash = await digest({ name, data }),
       key =
         "operation:" +
         (await digest({ actor: actor.id, key: data.idempotencyKey }));
     const admittedAt = this.now();
     const prior = this.store.tx(() => {
+      if (sponsor && name === "receipt_recheck")
+        assertSponsoredReadback(sponsor, this.store, data.delivery);
       const previous = this.store.get<any>(key);
       if (previous) {
         requireValue(
@@ -1017,7 +1027,12 @@ export class Engine {
       const credential = await this.credential(account);
       demandBinding();
       evidence = await this.verifyRecordedPublication(delivery, credential);
-    } catch {
+    } catch (error) {
+      // Surface a refused reservation while retaining the recorded ID,
+      // attempt and idempotency result.
+      if (this.options.sponsor && error instanceof Fault &&
+        ["SPONSOR_LIMIT", "SPONSOR_SCOPE", "SPONSOR_ROUTE_CHANGED", "READBACK_IN_PROGRESS"].includes(error.code))
+        throw error;
       // A failed read cannot erase the durable creation ID or enable a write.
     }
     demandBinding();
