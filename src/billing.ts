@@ -675,6 +675,9 @@ export class Billing implements BillingPort {
     }
     if (typeof session.customer === "string") {
       const customer = session.customer;
+      const known = this.store.get<string>("billing:customer");
+      requireValue(!known || known === customer, "BILLING_MAPPING_MISMATCH",
+        "Checkout customer changed during reconciliation.", 409);
       // Only the D1 commit runs inside the workspace gate, never Stripe I/O.
       await this.exclusive(async () => {
         demandAttempt();
@@ -683,7 +686,8 @@ export class Billing implements BillingPort {
            SELECT ?1,?2 WHERE NOT EXISTS(SELECT 1 FROM workspace_deletions WHERE workspace=?2)
            AND NOT EXISTS(SELECT 1 FROM workspace_controls WHERE workspace=?2 AND publishing_quarantined=1)
            AND NOT EXISTS(SELECT 1 FROM workspace_recovery_plans WHERE workspace=?2 AND state IN ('prepared','armed'))
-           ON CONFLICT(workspace) DO UPDATE SET customer=excluded.customer`,
+           ON CONFLICT(workspace) DO UPDATE SET customer=excluded.customer
+           WHERE stripe_customers.customer=excluded.customer`,
         ).bind(customer, this.workspace).run();
         demandAttempt();
         requireValue(result.success && result.meta.changes === 1, "BILLING_RECOVERY_CHANGED",
@@ -715,8 +719,30 @@ export class Billing implements BillingPort {
       !["canceled", "incomplete_expired"].includes(sub.status),
     );
     // Persisted quotes retain their original price after configuration changes.
-    // Pre-GBP restore records without a quote retain the legacy USD contract only.
-    const quoted = this.store.get<Quote>("quote:" + a.quote);
+    // A restore intentionally removes purchasable quotes. Reconstruct only
+    // the settlement constraints from the recovered session and the single
+    // configured subscription price. Never persist checkout authority here.
+    type Settlement = Pick<Quote, "id" | "plan" | "amount" | "currency" | "priceId" | "automaticTax">;
+    let quoted: Settlement | undefined = this.store.get<Quote>("quote:" + a.quote);
+    if (!quoted && enforced(this.env) && session.currency === "gbp") {
+      const priceId = sub.items?.data?.[0]?.price?.id;
+      const professional = priceId === this.env.PROFESSIONAL_PRICE_ID;
+      const price = professional ? professionalPrice(this.env) : billingPrice(this.env);
+      requireValue(
+        this.store.get<{source:string}>("billing:recovery-complete")?.source === "stripe_inventory" &&
+        session.id === a.session && session.metadata?.workspace === this.workspace &&
+        session.customer === this.store.get("billing:customer") &&
+        sub.id === (typeof session.subscription === "string" ? session.subscription : session.subscription.id) &&
+        sub.metadata.quote === a.quote && sub.customer === session.customer &&
+        sub.items?.data?.length === 1 && sub.items.has_more === false &&
+        priceId && priceId === (professional ? this.env.PROFESSIONAL_PRICE_ID : this.env.STRIPE_PRICE_ID) &&
+        this.env.STRIPE_PRICE_ID !== this.env.PROFESSIONAL_PRICE_ID &&
+        price.configured && price.amount && price.currency === "gbp",
+        "BILLING_RECOVERY_PENDING", "The recovered subscription needs one verified GBP plan.", 409,
+      );
+      quoted = { id:a.quote, plan:professional ? "professional" : "autonomous",
+        amount:price.amount!, currency:"gbp", priceId, automaticTax:true };
+    }
     const expected = quoted || { amount: 500, currency: "usd", priceId: this.env.STRIPE_PRICE_ID };
     const item = sub.items.data.find(
       (i: any) =>

@@ -312,12 +312,12 @@ test(
       receipts = await inspect("receipts_list");
       if (
         receipts.length &&
-        !["scheduled", "waiting_container", "executing"].includes(
-          receipts[0].status,
-        )
+        !["scheduled", "waiting_container", "executing"].includes(receipts[0].status) &&
+        // The provider ID is available before the same alarm completes
+        // readback. Wait only while verification is actually in progress.
+        !(receipts[0].status === "published_unverified" &&
+          receipts[0].phase === "readback" && receipts[0].claimUntil > Date.now())
       )
-        break;
-      if (receipts.some((receipt) => receipt.status === "published_verified"))
         break;
       await new Promise((resolve) => setTimeout(resolve, 1000));
     }

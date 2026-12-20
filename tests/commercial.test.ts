@@ -221,6 +221,44 @@ async function paidSubscription(db: D1Database) {
   return { billing, client, store };
 }
 
+for (const [plan, amount, priceId] of [
+  ["professional", 1200, "price_pro"],
+  ["autonomous", 2900, "price_auto"],
+] as const) test("Restore reconciles the paid GBP " + plan + " period without recreating a quote", async t => {
+  const { db, mf } = await runtime();
+  t.after(() => mf.dispose());
+  const { billing, store, client } = await paidSubscription(db);
+  await invalidateRestoredAuthority(store, env(db), w, Date.now(), "restore-GBP");
+  const session = { ...await client.checkout.sessions.retrieve(), amount_total: amount,
+    created: now, metadata: { workspace:w, quote:"approved" } };
+  const subscription = { ...sub, items: { has_more:false, data: [
+    {...item,price:{...item.price,id:String(priceId),unit_amount:amount}},
+  ]}, latest_invoice:{...invoice, total:amount, amount_paid:amount} };
+  client.checkout.sessions.list = async () => ({has_more:false, data:[session]});
+  client.checkout.sessions.retrieve = async () => session;
+  client.subscriptions.list = async () => ({has_more:false, data:[subscription]});
+  client.subscriptions.retrieve = async () => subscription;
+  client.paymentIntents.retrieve = async () => ({...intent, amount_received:amount,
+    latest_charge:{...charge,amount_captured:amount}});
+  assert.equal(store.get("quote:approved"),undefined);
+  subscription.items.has_more=true;
+  await assert.rejects(billing.reconcile(),{code:"BILLING_RECOVERY_PENDING"});
+  subscription.items.has_more=false;
+  subscription.items.data[0].price.id="price_unknown";
+  await assert.rejects(billing.reconcile(),{code:"BILLING_RECOVERY_PENDING"});
+  subscription.items.data[0].price.id=priceId;
+  session.automatic_tax.status="failed";
+  await assert.rejects(billing.reconcile(),{code:"TAX_UNVERIFIED"});
+  assert.equal(await db.prepare("SELECT count(*) n FROM service_periods").first("n"),0);
+  session.automatic_tax.status="complete";
+  await billing.reconcile();
+  await billing.reconcile();
+  assert.equal(store.get("quote:approved"),undefined);
+  assert.equal(store.get<any>("entitlement").plan,plan);
+  assert.equal(await db.prepare("SELECT count(*) n FROM service_periods").first("n"),1);
+  assert.equal(await db.prepare("SELECT plan FROM service_periods").first("plan"),plan);
+});
+
 test("stale Stripe replies cannot restore deleted billing state or replace a newer purchase", async (t) => {
   const { db, mf } = await runtime();
   t.after(() => mf.dispose());
