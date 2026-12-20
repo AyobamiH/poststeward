@@ -11,6 +11,7 @@ import type { EngagementScope } from "./engagement-read-plan.ts";
 import { guardControlledPublication } from "./controlled.ts";
 import {
   active,
+  canonical,
   digest,
   explicitTime,
   Fault,
@@ -977,6 +978,15 @@ export class Engine {
       url,
     };
   }
+  private samePublication(before: Delivery, after: Delivery) {
+    const identity = (d: Delivery) =>
+      canonical([
+        d.id, d.fingerprint, d.campaign, d.project, d.account, d.provider,
+        d.binding, d.identity.id, d.postId, d.partIds, d.digest, d.text,
+        d.publication, d.standing, d.policy, d.policyVersion,
+      ]);
+    return identity(before) === identity(after);
+  }
   private async recheckReceipt(id: string) {
     const delivery = this.get<Delivery>("delivery:", id);
     requireValue(
@@ -990,6 +1000,12 @@ export class Engine {
     );
     if (delivery.status === "published_verified")
       return this.publicDelivery(delivery);
+    requireValue(
+      (delivery.claimUntil || 0) <= this.now(),
+      "READBACK_IN_PROGRESS",
+      "Wait for the initial verification to finish before rechecking.",
+      409,
+    );
     const demandBinding = () => {
       const account = this.connected(delivery.account);
       requireValue(
@@ -1047,20 +1063,23 @@ export class Engine {
     return this.store.tx(() => {
       const current = this.get<Delivery>("delivery:", id);
       requireValue(
-        current.postId === delivery.postId &&
-          current.fingerprint === delivery.fingerprint &&
+        this.samePublication(delivery, current) &&
+          current.claimId === delivery.claimId &&
+          current.claimUntil === delivery.claimUntil &&
           current.readbackAttempts === attempt,
         "READBACK_CHANGED",
         "A newer readback owns this receipt.",
         409,
       );
+      if (this.options.sponsor)
+        assertSponsoredReadback(this.options.sponsor, this.store, id);
       if (current.status !== "published_unverified")
         return this.publicDelivery(current);
       this.update(current, {
         status: evidence.verified
           ? "published_verified"
           : "published_unverified",
-        verifiedParts: evidence.verifiedParts,
+        verifiedParts: Math.max(current.verifiedParts || 0, evidence.verifiedParts),
         url: evidence.url || current.url,
         lastReadbackAt: this.now(),
         reason: evidence.verified
@@ -1909,9 +1928,9 @@ export class Engine {
         phase: "readback",
         status: "published_unverified",
       });
-      let verified = false;
+      let evidence: { verified: boolean; url?: string } = { verified: false };
       try {
-        const evidence = await providers.verify(
+        evidence = await providers.verify(
           {
             ...(await effectPart(d, publication, completedParts)),
             postId: published.id,
@@ -1920,41 +1939,66 @@ export class Engine {
           },
           credential,
         );
-        verified = evidence.verified;
-        const contiguous = d.verifiedParts || 0;
-        this.update(d, {
-          verifiedParts:
-            evidence.verified && contiguous === completedParts
-              ? contiguous + 1
-              : contiguous,
-          url: completedParts === 0 ? evidence.url || d.url : d.url,
-        });
       } catch {
         // The durable provider ID remains authoritative even if this read fails.
       }
-      d = this.get<Delivery>("delivery:", id);
-      if (partIds.length < publication.parts.length) {
-        this.update(d, {
-          status: "scheduled",
-          phase: "identity",
+      // Verification yields to other requests. Commit evidence and finalise
+      // together against the current receipt, including on a failed read.
+      const more = this.store.tx(() => {
+        const latest = this.get<Delivery>("delivery:", id);
+        if (
+          latest.claimId !== claimId ||
+          latest.claimUntil !== d.claimUntil ||
+          (latest.claimUntil || 0) <= this.now() ||
+          latest.phase !== "readback" ||
+          latest.status !== "published_unverified" ||
+          latest.readbackAttempts !== d.readbackAttempts ||
+          !this.samePublication(d, latest)
+        )
+          return false;
+        const account = this.connected(d.account);
+        if (
+          account.version !== d.binding ||
+          account.provider !== d.provider ||
+          account.identity.id !== d.identity.id
+        )
+          return false;
+        if (d.standing)
+          this.autonomy.assertCurrent(d.project, d.standing.revision);
+
+        const contiguous = latest.verifiedParts || 0;
+        const verifiedParts =
+          evidence.verified && contiguous === completedParts
+            ? contiguous + 1
+            : contiguous;
+        const receipt = {
+          verifiedParts,
+          url: completedParts === 0 ? evidence.url || latest.url : latest.url,
           claimId: undefined,
           claimUntil: undefined,
-          reason: verified
-            ? `Thread part ${partIds.length}/${publication.parts.length} published and verified; the next frozen part remains.`
-            : `Thread part ${partIds.length}/${publication.parts.length} has a durable provider ID; readback is pending while the next frozen part remains.`,
+        };
+        if (partIds.length < publication.parts.length) {
+          this.update(latest, {
+            ...receipt,
+            status: "scheduled",
+            phase: "identity",
+            reason: evidence.verified
+              ? `Thread part ${partIds.length}/${publication.parts.length} published and verified; the next frozen part remains.`
+              : `Thread part ${partIds.length}/${publication.parts.length} has a durable provider ID; readback is pending while the next frozen part remains.`,
+          });
+          return true;
+        }
+        const allVerified = verifiedParts === publication.parts.length;
+        this.update(latest, {
+          ...receipt,
+          status: allVerified ? "published_verified" : "published_unverified",
+          reason: allVerified
+            ? undefined
+            : "Every provider creation ID is recorded; one or more exact part readbacks remain unverified.",
         });
-        await this.options.wake(this.now() + 1);
-        return;
-      }
-      const allVerified = (d.verifiedParts || 0) === publication.parts.length;
-      this.update(d, {
-        status: allVerified ? "published_verified" : "published_unverified",
-        claimId: undefined,
-        claimUntil: undefined,
-        reason: allVerified
-          ? undefined
-          : "Every provider creation ID is recorded; one or more exact part readbacks remain unverified.",
+        return false;
       });
+      if (more) await this.options.wake(this.now() + 1);
     } catch (e) {
       const code = e instanceof Fault ? e.code : "UNEXPECTED_FAILURE";
       const latest = this.get<Delivery>("delivery:", id);

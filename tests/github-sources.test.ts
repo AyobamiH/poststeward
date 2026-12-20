@@ -3,7 +3,7 @@ import test from "node:test";
 import { beginWorkspaceDeletion, completeWorkspaceDeletion } from "../src/lifecycle.ts";
 import { seal, unseal } from "../src/crypto.ts";
 import { digest } from "../src/common.ts";
-import { readGitHubSource } from "../src/github-sources.ts";
+import { readGitHubSource, readPreparationEvidence } from "../src/github-sources.ts";
 import { environment } from "./helpers.ts";
 import { runtime } from "./runtime-fixture.ts";
 import { Response as RuntimeResponse } from "miniflare";
@@ -711,4 +711,26 @@ test("owner private-source probe works with Advanced disabled and refuses missin
     assert.equal((await probe()).status, 409);
     assert.equal(commitReads, 1);
   } finally { await mf.dispose(); }
+});
+
+test("a linked source becoming private requires fresh disclosure approval before reading content", async () => {
+  const f = await refreshFixture();
+  try {
+    await f.db.prepare("UPDATE github_repository_links SET private=0 WHERE workspace=?")
+      .bind(f.workspace).run();
+    const reads: string[] = [];
+    const send: typeof fetch = async (input) => {
+      const url = new URL(String(input));
+      if (url.pathname === "/login/oauth/access_token") return rotatedResponse();
+      reads.push(url.pathname);
+      return privateReadResponse(url);
+    };
+    await assert.rejects(readPreparationEvidence({
+      sourceKind: "repository", repository: refreshProfile.repository, releaseTag: "main",
+      documentationPaths: ["README.md"], allowPrivate: false, allowUnreleased: false,
+    }, f.env, f.workspace, send, f.now), { code: "PRIVATE_SOURCE_REVIEW_REQUIRED" });
+    assert.deepEqual(reads, ["/user/installations", "/user/installations/42/repositories"]);
+  } finally {
+    await f.mf.dispose();
+  }
 });

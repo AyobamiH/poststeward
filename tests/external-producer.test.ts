@@ -1165,3 +1165,44 @@ test("external production preserves the owner's selected private and unreleased 
   for (const seen of h.sourceSelections) assert.deepEqual(seen, selected);
   assert.equal(h.modelCalls(), 0);
 });
+
+test("a GitHub retry deadline survives restart and protects the exact failed preparation before any wake or read", async () => {
+  const h = await fixture();
+  await h.configure();
+  const retryAt = h.now() + 120000;
+  h.hooks.beforeEvidence = async () => {
+    delete h.hooks.beforeEvidence;
+    throw new Fault(
+      "PREPARATION_SOURCE_UNAVAILABLE",
+      "GitHub source throttled.",
+      429,
+      { retryAt },
+    );
+  };
+  const requested = await h.request();
+  await h.engine.preparation.tick();
+  h.restart();
+  const job = await h.exportJob(requested.preparation);
+  assert.equal(job.error.retryAt, retryAt);
+  h.advance(119999);
+  let wakes = 0;
+  h.hooks.beforeWake = async () => {
+    wakes++;
+  };
+  await assert.rejects(h.refresh(job), {
+    code: "GITHUB_RATE_LIMITED",
+    status: 429,
+  });
+  assert.equal(wakes, 0);
+  assert.equal((await h.exportJob(job.id)).revision, job.revision);
+  assert.equal(h.sourceReads(), 1);
+  h.advance(1);
+  const refreshed = await h.refresh(job);
+  assert.equal(refreshed.revision, job.revision + 1);
+  await h.engine.preparation.tick();
+  const ready = await h.exportJob(job.id);
+  assert.equal(ready.error, undefined);
+  assert.equal(ready.status, "awaiting_submission");
+  assert.equal(h.sourceReads(), 2);
+  noPublication(h);
+});

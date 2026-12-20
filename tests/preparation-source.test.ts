@@ -217,3 +217,118 @@ test("repository snapshots require selected usable documentation and reject sens
     /empty or excluded/,
   );
 });
+
+test("preparation distinguishes a refusal from rate limits without disclosing response data or switching routes", async () => {
+  const repo = {
+    ...selection,
+    sourceKind: "repository" as const,
+    previousTag: undefined,
+  };
+  const secret = "SENSITIVE_SAMPLE_RESPONSE";
+  const reset = Math.ceil(Date.now() / 1000) + 600;
+  for (const [status, headers, message, delay] of [
+    [403, {}, secret, 0],
+    [
+      403,
+      { "x-ratelimit-remaining": "0", "x-ratelimit-reset": String(reset) },
+      secret,
+      600,
+    ],
+    [403, { "retry-after": "120" }, secret, 120],
+    [403, {}, "You have exceeded a secondary rate limit. " + secret, 60],
+    [403, { "retry-after": secret }, "x".repeat(20000), 0],
+    [429, { "retry-after": "bad" }, secret, 60],
+  ] as const) {
+    let calls = 0;
+    const start = Date.now();
+    await assert.rejects(
+      readPreparationEvidence(repo, env, "w", async () => {
+        calls++;
+        return Response.json({ message }, { status, headers });
+      }),
+      (err: any) => {
+        assert.equal(err.code, "PREPARATION_SOURCE_UNAVAILABLE");
+        assert.equal(err.status, delay ? 429 : 502);
+        assert.match(err.message, /GitHub anonymous commit read/);
+        assert.ok(!err.message.includes(secret));
+        if (delay === 600) assert.equal(err.details.retryAt, reset * 1000);
+        else if (delay) assert.ok(err.details.retryAt >= start + delay * 1000);
+        else assert.equal(err.details, undefined);
+        return true;
+      },
+    );
+    assert.equal(calls, 1);
+  }
+});
+test("a successful final quota response is valid and a document refusal is isolated", async () => {
+  const repo = {
+    ...selection,
+    sourceKind: "repository" as const,
+    previousTag: undefined,
+  };
+  const h = reader();
+  await assert.rejects(
+    readPreparationEvidence(repo, env, "w", async (url, init) => {
+      if (String(url).includes("/contents/"))
+        return new Response("refused", { status: 403 });
+      const r = await h.send(url, init);
+      r.headers.set("x-ratelimit-remaining", "0");
+      return r;
+    }),
+    /anonymous document read returned HTTP 403/,
+  );
+});
+
+test("repository documents share the 24k budget, retain short evidence and preserve selection order and 12k caps", async () => {
+  const paths = ["README.md", "guide.md", "sponsor.md"];
+  const repo = {
+    ...selection,
+    sourceKind: "repository" as const,
+    previousTag: undefined,
+    documentationPaths: paths,
+  };
+  for (const [sizes, expected] of [
+    [
+      [16000, 16000, 2000],
+      [11000, 11000, 2000],
+    ],
+    [
+      [16000, 16000, 16000],
+      [8000, 8000, 8000],
+    ],
+    [
+      [200, 20, 16000],
+      [200, 20, 12000],
+    ],
+    [
+      [200, 20, 10],
+      [200, 20, 10],
+    ],
+  ]) {
+    const h = reader();
+    const r = await readPreparationEvidence(
+      repo,
+      env,
+      "w",
+      async (url, init) => {
+        const path = new URL(String(url)).pathname.split("/").at(-1)!;
+        const index = paths.indexOf(path);
+        if (index === -1) return h.send(url, init);
+        return Response.json({
+          type: "file",
+          encoding: "base64",
+          content: btoa(String(index).repeat(sizes[index])),
+        });
+      },
+    );
+    assert.deepEqual(
+      r.evidence.map((e) => e.id),
+      ["doc-0", "doc-1", "doc-2"],
+    );
+    assert.deepEqual(
+      r.evidence.map((e) => e.text.length),
+      expected,
+    );
+    assert.equal(r.gaps.length, sizes.filter((n, i) => n > expected[i]).length);
+  }
+});
