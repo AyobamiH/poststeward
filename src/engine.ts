@@ -1,4 +1,4 @@
-import {assertSponsorRoute, assertSponsoredReadback, checkSponsoredSchedule, matchesPolicy, matchesRoute, permits, type Sponsorship} from "./sponsored.ts";
+import {assertSponsorRoute, assertSponsoredReadback, checkSponsoredSchedule, matchesDelivery, matchesPolicy, matchesRoute, permits, type Sponsorship} from "./sponsored.ts";
 import { checkScheduleCapacity } from "./schedule-capacity.ts";
 import { destinationLimit, automationLimit } from "./commercial.ts";
 import { recordAdvancedSloEvent } from "./slo-telemetry.ts";
@@ -64,6 +64,7 @@ export interface EngineOptions {
   source: (profile: Profile) => Promise<{ sha: string }>;
   billing: BillingPort;
   sponsor?: Sponsorship | null;
+  sponsoredProviders?: ProviderAPI;
   preparationEvidence?: PreparationOptions["evidence"];
   preparationModel?: PreparationOptions["model"];
   preparationSend?: typeof fetch;
@@ -929,6 +930,13 @@ export class Engine {
       throw e;
     }
   }
+  private deliveryProviders(delivery: Delivery) {
+    const { sponsor, sponsoredProviders } = this.options;
+    if (!sponsor || !sponsoredProviders || !matchesDelivery(sponsor, delivery))
+      return this.providers;
+    assertSponsorRoute(sponsor, this.store);
+    return sponsoredProviders;
+  }
   private async deliveryPublication(delivery: Delivery) {
     return delivery.publication
       ? validateFrozenPublication(delivery.provider, delivery.publication)
@@ -950,7 +958,7 @@ export class Engine {
     let url = delivery.url;
     for (let index = 0; index < publication.parts.length; index++) {
       const part = publication.parts[index];
-      const evidence = await this.providers.verify(
+      const evidence = await this.deliveryProviders(delivery).verify(
         {
           ...(await effectPart(delivery, publication, index)),
           postId: ids[index],
@@ -1754,8 +1762,9 @@ export class Engine {
         "Captured publication no longer matches its text digest.",
         409,
       );
+      const providers = this.deliveryProviders(d);
       const credential = await this.credential(a),
-        identity = await this.providers.identity(
+        identity = await providers.identity(
           d.provider,
           credential,
           providerActorForIdentity(d.provider, d.identity),
@@ -1791,7 +1800,7 @@ export class Engine {
             phase: "container_create",
             claimUntil: this.now() + 60000,
           });
-          const containerId = await this.providers.createContainer(
+          const containerId = await providers.createContainer(
             await effectPart(d, publication, completedParts),
             credential,
             { text: part.text, ...(replyToId ? { replyToId } : {}) },
@@ -1806,7 +1815,7 @@ export class Engine {
           });
           return;
         }
-        const status = await this.providers.containerStatus(
+        const status = await providers.containerStatus(
           d.containerId,
           credential,
         );
@@ -1878,7 +1887,7 @@ export class Engine {
         );
       }
       this.update(d, { phase: "publish", claimUntil: this.now() + 60000 });
-      const published = await this.providers.publish(
+      const published = await providers.publish(
         await effectPart(d, publication, completedParts),
         credential,
         {
@@ -1902,7 +1911,7 @@ export class Engine {
       });
       let verified = false;
       try {
-        const evidence = await this.providers.verify(
+        const evidence = await providers.verify(
           {
             ...(await effectPart(d, publication, completedParts)),
             postId: published.id,

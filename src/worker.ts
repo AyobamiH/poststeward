@@ -1,4 +1,4 @@
-import { assertSponsoredReadback, currentSponsor, permits, sponsorMeter, matchesDelivery, matchesPolicy, type Sponsorship } from "./sponsored.ts";
+import { assertSponsoredReadback, currentSponsor, permits, sponsorMeter, matchesRefresh, matchesSource, matchesDelivery, matchesPolicy, type Sponsorship } from "./sponsored.ts";
 import { chatGPTAuth } from "./chatgpt.ts";
 import { ownerTest, trialActive, testActor, nativeTestActor } from "./owner-test.ts";
 import { DurableObject } from "cloudflare:workers";
@@ -300,7 +300,10 @@ export class Workspace extends DurableObject<Env> {
         workspace,
         actor ? { kind: "interactive", actor } : { kind: "background" },this.env,
       );
-    const baseProviders = new SocialProviders(fetch,this.env.LINKEDIN_VERSION,
+    const baseProviders = new SocialProviders(fetch, this.env.LINKEDIN_VERSION, standardFunding);
+    // No workspace-wide subsidy. Only an exact delivery or bound OAuth refresh
+    // may opt in. All other work retains the ordinary provider funding guard.
+    const scopedProviders = sponsor && new SocialProviders(fetch,this.env.LINKEDIN_VERSION,
       async (url,method,initiator,effect) => {
         const target=new URL(url);
         if(sponsor && target.hostname==="graph.threads.net" &&
@@ -341,10 +344,15 @@ export class Workspace extends DurableObject<Env> {
     const authorized = (actor: Actor) => isAuthorized(actor, this.env);
     const engine = new Engine(this.store, this.env, providers, {
       sponsor,
+      sponsoredProviders: scopedProviders
+        ? new EffectLedgerProviders(scopedProviders, this.env.IDENTITY, workspace)
+        : undefined,
       wake: (at) => this.wake(at),
       authorized,
       source: async (profile) => {await meter(this.env,workspace,"source");return readGitHubSource(profile, this.env, workspace)},
-      preparationEvidence: async (selection) => {if(sponsor && selection.repository===sponsor.repository) await sponsorMeter(this.env,sponsor,"source");
+      preparationEvidence: async (selection, job) => {
+        if (sponsor && selection.repository === sponsor.repository && matchesSource(sponsor, this.store, job))
+          await sponsorMeter(this.env, sponsor, "source");
         else await meter(this.env,workspace,"source");
         return readPreparationEvidence(selection, this.env, workspace)},
       beforeModel:()=>meter(this.env,workspace,"model"),
@@ -386,6 +394,16 @@ export class Workspace extends DurableObject<Env> {
       this.store,
       this.env,
       baseProviders,
+      Date.now,
+      fetch,
+      (account) => {
+        if (!sponsor || !scopedProviders || account.provider !== "threads") return baseProviders;
+        // Active sponsorship excludes a paid period. Do not rotate another
+        // Threads credential when its identity probe has no funding.
+        requireValue(matchesRefresh(sponsor, this.store, account),
+          "SERVICE_LIMIT", "No active paid capacity for this connection.", 402);
+        return scopedProviders;
+      },
     );
     return { billing, engine, pilot, oauth };
   }

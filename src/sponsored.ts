@@ -1,5 +1,6 @@
 import { requireValue } from "./common.ts";
 import type { Actor, Account, Env, Store, Project, Delivery } from "./types.ts";
+import type { PreparationJob } from "./preparation.ts";
 import type { StandingAuthority } from "./autonomy.ts";
 
 export type Sponsorship = {
@@ -55,6 +56,22 @@ export function matchesPolicy(s: Sponsorship, p: StandingAuthority) {
     p.maxDailyDeliveries <= 2 &&
     p.stockFloor === 1
   );
+}
+export function matchesRefresh(s: Sponsorship, store: Store, account: Account) {
+  return account.active && account.provider === "threads" &&
+    account.alias === s.account && account.identity.id === s.identity &&
+    account.version === s.binding && !!matchesRoute(s, store);
+}
+export function matchesSource(
+  s: Sponsorship, store: Store,
+  job: Pick<PreparationJob, "actor" | "producer" | "project" | "standingRevision">,
+) {
+  const policy = store.get<StandingAuthority>("autonomy:" + s.project);
+  return job.actor.workspace === s.workspace && job.actor.grant === s.producer &&
+    job.producer === "external_agent" && job.project === s.project &&
+    policy?.enabled && policy.sponsoredStart === s.starts &&
+    policy.revision === job.standingRevision && !!matchesPolicy(s, policy) &&
+    !!matchesRoute(s, store);
 }
 export function permits(
   s: Sponsorship,

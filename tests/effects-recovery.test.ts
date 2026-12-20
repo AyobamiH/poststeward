@@ -15,7 +15,7 @@ import {
   recoveryStatus,
   requireRecoveryPlan,
 } from "../src/recovery.ts";
-import type { Credential, ProviderAPI } from "../src/providers.ts";
+import { SocialProviders, type Credential, type ProviderAPI } from "../src/providers.ts";
 import type { Delivery } from "../src/types.ts";
 import { runtime } from "./runtime-fixture.ts";
 
@@ -173,6 +173,33 @@ test("provider HTTP 429 after a write is uncertain and cannot release either dur
   } finally {
     await mf.dispose();
   }
+});
+
+test("sponsorship refusal before fetch leaves no uncertain effect or reusable publication", async t => {
+  const { mf, db } = await runtime();
+  t.after(() => mf.dispose());
+  let requests = 0;
+  const api = new SocialProviders(async () => {
+    requests++;
+    return Response.json({ id: "must-not-be-used" });
+  }, "202608", async (_url, method) => {
+    assert.equal(method, "POST");
+    throw new Fault(refusal, "Funding rejected before dispatch", 403);
+  });
+  const guarded = new EffectLedgerProviders(api, db, "workspace-a");
+  const seed = new EffectLedgerProviders(provider(), db, "workspace-a");
+  const thread = { ...delivery(), provider: "threads" as const };
+  let refusal = "SPONSOR_SCOPE";
+  await assert.rejects(guarded.createContainer(thread, credential), { code: refusal });
+  assert.equal((await effectSummary(db, "workspace-a")).containerUncertain, 0);
+  thread.containerId = await seed.createContainer(thread, credential);
+  refusal = "SPONSOR_LIMIT";
+  await assert.rejects(guarded.publish(thread, credential), { code: refusal });
+  const summary = await effectSummary(db, "workspace-a");
+  assert.equal(summary.intent, 0);
+  assert.equal(summary.uncertain, 0);
+  assert.equal(summary.containerCreated, 1);
+  assert.equal(requests, 0);
 });
 
 test("known no-effect rejection removes only the provisional fence so a later reviewed retry can proceed", async () => {

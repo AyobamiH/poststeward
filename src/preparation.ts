@@ -165,7 +165,10 @@ export interface PreparationOptions {
   now: () => number;
   wake: (at: number) => Promise<void>;
   authorized: (actor: Actor) => Promise<boolean>;
-  evidence?: (selection: Selection) => Promise<{
+  evidence?: (
+    selection: Selection,
+    job: Pick<PreparationJob, "actor" | "producer" | "project" | "standingRevision">,
+  ) => Promise<{
     sha: string;
     evidence: Evidence[];
     gaps: string[];
@@ -747,7 +750,7 @@ export class Preparation {
       job.claim = claim;
       job.claimUntil = this.options.now() + 120000;
       this.save(job);
-      const source = await this.options.evidence(job.selection);
+      const source = await this.options.evidence(job.selection, job);
       requireValue(
         source.evidence.length > 0,
         "PREPARATION_SOURCE_REQUIRED",
@@ -1183,7 +1186,7 @@ export class Preparation {
           "The release evidence reader is unavailable.",
           503,
         );
-        const result = await this.options.evidence(job.selection);
+        const result = await this.options.evidence(job.selection, job);
         if (!(await remainsCurrent())) return;
         job.sha = result.sha;
         job.evidence = result.evidence;
@@ -1908,7 +1911,7 @@ export class Preparation {
       "Evidence reader unavailable.",
       503,
     );
-    const current = await this.options.evidence(job.selection);
+    const current = await this.options.evidence(job.selection, job);
     requireValue(
       current.sha === job.sha &&
         current.evidence.length > 0 &&
