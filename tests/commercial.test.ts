@@ -22,6 +22,7 @@ import { stripeWebhook } from "../src/billing.ts";
 import { createHmac } from "node:crypto";
 import { closeStoppedOrder } from "../src/allowance.ts";
 import { Billing } from "../src/billing.ts";
+import { invalidateRestoredAuthority } from "../src/recovery-local.ts";
 import { MemoryStore, environment } from "./helpers.ts";
 import type { Env } from "../src/types.ts";
 const w = "00000000-0000-4000-8000-000000000001",
@@ -179,10 +180,9 @@ test("charge cannot fund a second invoice, a refund arriving first wins and stal
     { code: "SERVICE_PAYMENT_BLOCKED" },
   );
 });
-test("subscription reconciliation grants Professional only from paid evidence and revokes after partial refund", async (t) => {
-  const { db, mf } = await runtime();
-  t.after(() => mf.dispose());
+async function paidSubscription(db: D1Database) {
   const store = new MemoryStore();
+  store.put("workspace", w);
   const client: any = {
     checkout: {
       sessions: {
@@ -218,6 +218,65 @@ test("subscription reconciliation grants Professional only from paid evidence an
     quote: "approved",
     status: "pending",
   });
+  return { billing, client, store };
+}
+
+test("stale Stripe replies cannot restore deleted billing state or replace a newer purchase", async (t) => {
+  const { db, mf } = await runtime();
+  t.after(() => mf.dispose());
+  const { billing, client, store } = await paidSubscription(db);
+  const session = client.checkout.sessions.retrieve;
+  client.checkout.sessions.retrieve = async () => {
+    store.data.clear();
+    return session();
+  };
+  await assert.rejects(billing.reconcile(), { code: "BILLING_RECOVERY_CHANGED" });
+  assert.equal(store.data.size, 0);
+  assert.equal(await db.prepare("SELECT count(*) n FROM stripe_customers").first("n"), 0);
+
+  for (const restore of [false, true]) {
+    const h = await paidSubscription(db);
+    const replacement = { quote: "next", session: "cs_next", mode: "subscription", status: "pending" };
+    h.client.paymentIntents.retrieve = async () => {
+      if (restore) {
+        // Same workspace and attempt after recovery, with a new restore nonce.
+        const original = h.store.get("billing:attempt");
+        await invalidateRestoredAuthority(h.store, env(db), w, Date.now(), "new-restore");
+        h.store.put("billing:attempt", original);
+        h.store.put("billing:recovery-complete", { at: Date.now() });
+      } else h.store.put("billing:attempt", replacement);
+      return intent;
+    };
+    await assert.rejects(h.billing.reconcile(), {
+      code: restore ? "BILLING_RECOVERY_CHANGED" : "BILLING_ATTEMPT_CHANGED",
+    });
+    assert.equal(h.store.get("entitlement"), undefined);
+    if (!restore) assert.deepEqual(h.store.get("billing:attempt"), replacement);
+    assert.equal(await db.prepare("SELECT count(*) n FROM service_periods").first("n"), 0);
+  }
+});
+
+test("D1 blocks stale customer mapping and paid capacity when recovery starts during Stripe I/O", async (t) => {
+  const { db, mf } = await runtime();
+  t.after(() => mf.dispose());
+  const { billing, client, store } = await paidSubscription(db);
+  const session = client.checkout.sessions.retrieve;
+  client.checkout.sessions.retrieve = async () => {
+    await db.prepare("INSERT INTO workspace_controls(workspace,publishing_quarantined,reason,quarantined_at,updated_at) VALUES (?,1,'fixture',?,?)")
+      .bind(w, Date.now(), Date.now()).run();
+    return session();
+  };
+  await assert.rejects(billing.reconcile(), { code: "BILLING_RECOVERY_CHANGED" });
+  assert.equal(store.get("billing:customer"), undefined);
+  assert.equal(await db.prepare("SELECT count(*) n FROM stripe_customers").first("n"), 0);
+  await assert.rejects(period(db), { code: "SERVICE_PAYMENT_BLOCKED" });
+  assert.equal(await db.prepare("SELECT count(*) n FROM service_periods").first("n"), 0);
+});
+
+test("subscription reconciliation grants Professional only from paid evidence and revokes after partial refund", async (t) => {
+  const { db, mf } = await runtime();
+  t.after(() => mf.dispose());
+  const { billing, client, store } = await paidSubscription(db);
   client.subscriptions.retrieve = async () => ({
     ...sub,
     latest_invoice: {

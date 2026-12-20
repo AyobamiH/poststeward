@@ -10,11 +10,11 @@ Staging is live at [poststeward-staging.woeinvests.workers.dev](https://poststew
 
 ## ChatGPT connection
 
-Add the production MCP URL `https://app.poststeward.com/mcp` in a supported ChatGPT web workspace using OAuth and CIMD. See [connection and consent](public/chatgpt-setup.html). Only the pinned ChatGPT client and exact callback are supported by this OAuth server. Existing bearer clients keep their own transport.
+Add the production MCP URL `https://app.poststeward.com/mcp` in a supported ChatGPT web workspace using OAuth and CIMD. See [connection and consent](public/chatgpt-setup.html). Each supported ChatGPT client is pinned to its own exact callback. The sample workspace offers seven read operations. If consent is interrupted, inspect existing grants in PostSteward before starting a fresh connection in ChatGPT. Existing bearer clients keep their own transport.
 
 The connection offers a limited hosted producer toolset. Check `workspace_status` for grant identity, expiry, executor and plan. Select the matching external producer under the project policy. A connection alone grants no standing authority. PostSteward schedules admitted work independently. The client must run again to research and supply new material. Host confirmations can still apply.
 
-Apply additive migration 0029 separately before deploying. An older Worker ignores these tables. Parent grant expiry, revocation and workspace deletion govern the OAuth records. Replayed refresh tokens revoke the family.
+Verify the full migration ledger before deployment. OAuth uses migration 0029 and [restricted sponsorship](docs/sponsored-autonomy.md) uses 0030. Both are separately applied additive migrations. Neither migration issues a grant. Parent grant expiry, revocation and workspace deletion govern the OAuth records. Replayed refresh tokens revoke the family.
 
 ## What runs
 
@@ -130,14 +130,10 @@ The historical Inspect-only HTTP/remote-MCP grant/revoke proof is already accept
 
 See [deployment](docs/deployment.md), [private GitHub source authority](docs/private-github-sources.md), [provenance](docs/provenance.md), [operating runbook](docs/operations-runbook.md), [security model](docs/security.md), the [provider connection audit](docs/provider-connection-audit-2026-09-19.md) and the generated [current release gates](docs/current-readiness.md).
 
-## Current execution order
+## Release and acceptance boundaries
 
-1. Preserve every accepted live receipt. Do not repeat Google sign-in, Threads OAuth, Threads publication/readback, Inspect-only grant/revoke, Stripe sandbox, private GitHub, recovery, production-edge, alert, capacity or cross-tenant effects merely for newer evidence.
-2. If X is in release scope, complete one real owner X OAuth grant and inspect stable identity, scopes and refresh authority. A configured X application is not a connected account.
-3. If LinkedIn is in release scope, configure the application and complete owner consent for the exact Page `urn:li:organization:146607525` with organization publish/read scopes. Member-profile readback is a separate optional capability.
-4. Keep the existing Threads owner connection healthy. A combined OAuth-connection-to-publication receipt is optional strengthening, not a reason to repeat an unnecessary public post.
-5. Close native WebMCP only when the authenticated page's read-only `workspace_status` execution succeeds. Keep approximate-time PITR parked while the hosted primitive remains unavailable.
-6. Before enabling Advanced, run its live source-change -> inventory/allocation -> provider/readback -> scheduled-metrics path without repeating the accepted Stripe lifecycle.
-7. Public launch remains separately blocked by restricted signup and support/abuse/incident policy, regardless of production infrastructure gates already marked `live_verified`.
-
-MPP does not block Free or subscription-based Advanced unless it is deliberately added to launch scope.
+1. Check the signed source, deployment workflow and live readiness for each environment. The production request stages the exact revision first. Public signup and both GBP offers are configured in production. Restricted staging uses separate credentials and sandbox payments. Verify actual workspace entitlement and provider funding before a live action.
+2. Preserve prior receipts. Do not repeat sign-in, publication, subscription, source, recovery or revocation effects solely to refresh evidence. Distinguish a provider acknowledgement from verified content, author and destination.
+3. Confirm Professional review and scheduling separately from Autonomous replenishment, automatic execution, metrics, pause and recovery. Test unattended supply with a real external producer and independent trigger evidence. A running alarm only demonstrates scheduling of supplied work.
+4. Keep LinkedIn member publishing, restricted readback and organisation approval separate. An unavailable Page capability does not prevent authorised member publishing. X usage requires customer funding. MPP remains disabled.
+5. Follow [customer acceptance #197](https://github.com/AyobamiH/poststeward/issues/197) for actual customer onboarding, installation, rollback, operational evidence and unresolved support obligations. Check both public release channels and the agent catalogue after each deployment.

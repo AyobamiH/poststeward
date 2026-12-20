@@ -55,3 +55,33 @@ test("production sitemap includes machine discovery paths", async () => {
   }
   assert.match(source, /\.\.\.publicDiscoveryPaths/);
 });
+
+test("hosted discovery leads to the scoped ChatGPT producer journey", async () => {
+  for (const path of ["public/index.html", "public/docs/index.html", "public/docs/agent-guide.html"]) {
+    assert.match(await text(path), /href="\/chatgpt-setup"/, path);
+  }
+  const setup = await text("public/chatgpt-setup.html");
+  assert.ok(setup.includes("https://app.poststeward.com/mcp"));
+  for (const path of ["public/llms.txt", "public/agents.txt"]) {
+    const discovery = await text(path);
+    assert.match(discovery, /\/chatgpt-setup/, path);
+    assert.match(discovery, /OAuth/, path);
+    assert.match(discovery, /Bearer/, path);
+  }
+  const guide = await text("public/docs/agent-guide.html");
+  const cycle = guide.split('id="external-producer"')[1]?.split("</section>")[0];
+  assert.ok(cycle);
+  const names = JSON.parse(await text("public/catalog.json")).map(op => op.name);
+  for (const op of ["autonomy_list", "autonomy_request", "preparation_export", "autonomy_submit", "receipt_get"]) {
+    assert.ok(names.includes(op) && cycle.includes(`<code>${op}</code>`), op);
+  }
+  assert.match(cycle, /does not wake a closed chat/);
+});
+
+test("docs use release-controlled pricing and direct owners to their quote", async () => {
+  const docs = await text("public/docs/index.html");
+  assert.match(docs, /id="subscription-terms"/);
+  assert.match(docs, /href="\/plans\.json"/);
+  assert.match(docs, /href="\/app#advanced"/);
+  assert.doesNotMatch(docs, /purchases open when|price .*remains to be confirmed|New checkout is unavailable/i);
+});

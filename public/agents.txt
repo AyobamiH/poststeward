@@ -5,13 +5,13 @@ Purpose: let autonomous agents and their operators discover the public PostStewa
 ## Canonical discovery
 
 - Website: https://poststeward.com/
-- Agent guide: https://poststeward.com/docs/agent-guide
-- Install guide: https://poststeward.com/docs/install
-- Machine operation catalogue: https://poststeward.com/help.json
-- OpenAPI: https://poststeward.com/openapi.json
-- Plans: https://poststeward.com/plans.json
-- LLM context: https://poststeward.com/llms.txt
-- Sitemap: https://poststeward.com/sitemap.xml
+- Agent guide: https://app.poststeward.com/docs/agent-guide
+- Install guide: https://app.poststeward.com/docs/install
+- Machine operation catalogue: https://app.poststeward.com/help.json
+- OpenAPI: https://app.poststeward.com/openapi.json
+- Plans: https://app.poststeward.com/plans.json
+- LLM context: https://app.poststeward.com/llms.txt
+- Sitemap: https://app.poststeward.com/sitemap.xml
 
 ## Capability
 
@@ -20,7 +20,8 @@ PostSteward provides controlled social publishing for AI agents. Public operatio
 ## Agent transports
 
 - HTTP: POST /api/operations/{operation_name}
-- Remote MCP: /mcp with an owner-issued scoped Bearer token
+- ChatGPT: https://app.poststeward.com/chatgpt-setup uses OAuth with CIMD for hosted producer tools. The connection does not wake a closed chat.
+- Other remote MCP clients: /mcp with an owner-issued scoped Bearer token
 - Browser WebMCP: signed-in owner session where supported
 - Local runtime: pair an authorised installation and inspect its current command surface
 
@@ -29,12 +30,12 @@ The live machine catalogue is authoritative for exact operations, scopes, input 
 ## Authority and evidence
 
 - Discovery does not grant account, workspace or publishing authority.
-- Agent access requires an owner-issued scoped token or authorised owner session.
+- Agent access requires a scoped OAuth grant, an owner-issued scoped token or an authorised owner session.
 - Reservation and provider-request acceptance are not publication proof.
 - Read the resulting receipt and preserve ambiguous effects rather than blindly retrying.
 - Publishing, scheduling, automation and billing are separate authority classes.
 - Workspace data, credentials, receipts and authenticated routes are not public discovery data.
-- Advanced price and availability must be read from the live plans/billing surface; do not infer them.
+- Check Professional and Autonomous availability in the live plans and workspace quote before purchase.
 
 ## Crawl boundary
 

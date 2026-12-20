@@ -13,7 +13,7 @@ import {
 } from "./auth.ts";
 import {enforced,meter,spending} from "./commercial.ts";
 import {checkoutAllowance,offer,closeStoppedOrder} from "./allowance.ts";
-import { Billing, stripeWebhook } from "./billing.ts";
+import { Billing, billingLifecycle, stripeWebhook } from "./billing.ts";
 import {
   digest,
   errorResponse,
@@ -293,7 +293,8 @@ export class Workspace extends DurableObject<Env> {
       403,
     );
     if (!known) this.store.put("workspace", workspace);
-    const billing = new Billing(this.store, this.env, workspace);
+    const billing = new Billing(this.store, this.env, workspace, undefined,
+      commit => this.exclusive(commit));
     const standardFunding = fundingGuard(
         this.env.IDENTITY,
         workspace,
@@ -383,16 +384,16 @@ export class Workspace extends DurableObject<Env> {
   }
   private async schedule(engine: Engine, oauth: ProviderOAuthConnections) {
     const workspace = this.store.get<string>("workspace");
-    if (
-      !workspace ||
-      (await executorStatus(this.env.IDENTITY, workspace)).executorMode ===
-        "hosted"
-    )
-      await engine.scheduleNext();
+    const current = billingLifecycle(this.store);
+    if (!workspace || !current()) return;
+    const executor = await executorStatus(this.env.IDENTITY, workspace);
+    if (!current()) return;
+    if (executor.executorMode === "hosted") await engine.scheduleNext();
+    if (!current()) return;
     const nextOAuth = oauth.nextWake();
     // Preparation is cloud editorial work, independent of the publishing executor.
     await engine.preparation.scheduleNext();
-    if (nextOAuth !== undefined)
+    if (current() && nextOAuth !== undefined)
       await this.wake(Math.max(Date.now() + 1000, nextOAuth));
   }
   private ownerOnly(actor: Actor) {
@@ -502,12 +503,12 @@ export class Workspace extends DurableObject<Env> {
       // actorless internal reconciliation contract. A quarantined event stays
       // incomplete in D1 and receives non-2xx so Stripe can retry it later.
       if (path === "/billing/reconcile") {
+        const current = billingLifecycle(this.store);
         const control = await workspaceQuarantined(
           this.env.IDENTITY,
           data.workspace,
         );
-        const { engine, billing, oauth } = this.services(data.workspace);
-        if (control.quarantined)
+        if (!current() || control.quarantined)
           return json(
             {
               error: {
@@ -518,7 +519,10 @@ export class Workspace extends DurableObject<Env> {
             },
             503,
           );
+        const { engine, billing, oauth } = this.services(data.workspace);
+        const active = billingLifecycle(this.store);
         await billing.reconcile();
+        requireValue(active(), "BILLING_RECOVERY_CHANGED", "Workspace changed during reconciliation.", 409);
         await this.schedule(engine, oauth);
         return json({ reconciled: true });
       }
@@ -999,7 +1003,9 @@ export class Workspace extends DurableObject<Env> {
   async alarm() {
     const workspace = this.store.get<string>("workspace");
     if (!workspace) return;
+    const current = billingLifecycle(this.store);
     const control = await workspaceQuarantined(this.env.IDENTITY, workspace);
+    if (!current()) return;
     if (control.quarantined) {
       await this.ctx.storage.deleteAlarm();
       console.warn(
@@ -1010,7 +1016,9 @@ export class Workspace extends DurableObject<Env> {
       );
       return;
     }
-    const { engine, billing, oauth } = this.services(workspace,undefined,enforced(this.env) ? await currentSponsor(this.env,workspace) : null);
+    const sponsor = enforced(this.env) ? await currentSponsor(this.env,workspace) : null;
+    if (!current()) return;
+    const { engine, billing, oauth } = this.services(workspace, undefined, sponsor);
     // A watchdog survives interruption during provider I/O and reclaims only according to receipt phase.
     await this.ctx.storage.setAlarm(Date.now() + 60000);
     try {
@@ -1018,17 +1026,21 @@ export class Workspace extends DurableObject<Env> {
       // unrelated customer reads. Manual publications are reserved first and
       // therefore reach this alarm before their provider write.
       await oauth.refreshDue();
+      if (!current()) return;
       const next = this.store.get<number>("billing:next") || 0;
       if (next <= Date.now()) {
         try {
           await billing.reconcile();
+          if (!current()) return;
           this.store.put("billing:next", Date.now() + 3600000);
         } catch {
           // Stripe availability must not block unrelated maintenance.
+          if (!current()) return;
           this.store.put("billing:next", Date.now() + 60000);
         }
       }
       const executor = await executorStatus(this.env.IDENTITY, workspace);
+      if (!current()) return;
       if (executor.executorMode === "hosted") {
         await engine.tick();
       } else {
@@ -1043,19 +1055,19 @@ export class Workspace extends DurableObject<Env> {
       }
       // Existing due publication receives priority. At most one bounded
       // preparation phase runs; it cannot publish or alter executor authority.
-      await engine.preparation.tick();
+      if (current()) await engine.preparation.tick();
     } finally {
-      await this.ctx.storage.deleteAlarm();
-      await this.schedule(engine, oauth);
-      for (const native of [false,true]) if (trialActive(this.store,native)) {
+      if (current()) await this.ctx.storage.deleteAlarm();
+      if (current()) await this.schedule(engine, oauth);
+      for (const native of [false,true]) if (current() && trialActive(this.store,native)) {
         try {
           await ownerTest(this.store, this.env, workspace, { billing, wake: (at) => this.wake(at) },undefined,native);
         } catch (error) {
           console.warn("owner_test_held", error instanceof Fault ? error.code : "unavailable");
-          if (trialActive(this.store,native)) await this.wake(Date.now() + 60000);
+          if (current() && trialActive(this.store,native)) await this.wake(Date.now() + 60000);
         }
       }
-      if (this.store.get("billing:attempt"))
+      if (current() && this.store.get("billing:attempt"))
         await this.wake(
           this.store.get<number>("billing:next") || Date.now() + 60000,
         );

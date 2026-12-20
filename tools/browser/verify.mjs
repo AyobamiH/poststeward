@@ -1,3 +1,4 @@
+import { consentChecks } from "./consent-browser.mjs";
 /** Real local Worker rendering plus synthetic owner records; no live external effects. */
 import assert from "node:assert/strict";
 import { createServer } from "node:http";
@@ -186,6 +187,7 @@ async function audit(page) {
 }
 
 try {
+  await consentChecks({browser, check, origin});
   await check("API failures stay JSON even when HTML is accepted", async () => {
     for (const path of ["/api/not-a-route", "/mcp", "/payments/not-a-route"]) {
       const response = await fetch(origin + path, {

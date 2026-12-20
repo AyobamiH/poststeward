@@ -37,6 +37,19 @@ type Attempt = {
   credentialHash?: string;
   retried?: boolean;
 };
+// A restore can replace the workspace without changing its public identifier.
+// Capture the durable restore nonce and retain compatibility with older markers.
+export function billingLifecycle(store: Store) {
+  const workspace = store.get("workspace");
+  const generation = () => JSON.stringify([
+    store.get("billing:recovery-generation"),
+    store.get("recovery:authority-invalidated"),
+  ]);
+  const original = generation();
+  return () => !store.get("lifecycle:deleting") &&
+    store.get("workspace") === workspace && generation() === original;
+}
+
 export class Billing implements BillingPort {
   private stripe?: Stripe;
   constructor(
@@ -44,6 +57,7 @@ export class Billing implements BillingPort {
     private env: Env,
     private workspace: string,
     client?: Stripe,
+    private exclusive: (commit: () => Promise<void>) => Promise<void> = commit => commit(),
   ) {
     if (client) this.stripe = client;
     else if (env.STRIPE_SECRET_KEY)
@@ -184,15 +198,16 @@ export class Billing implements BillingPort {
     return { cleared: true, subscriptions: subscriptions.data.length };
   }
   private recoveryRequired() {
-    return Boolean(this.store.get("recovery:authority-invalidated") && !this.store.get("billing:recovery-complete"));
+    return Boolean((this.store.get("billing:recovery-generation") || this.store.get("recovery:authority-invalidated")) &&
+      !this.store.get("billing:recovery-complete"));
   }
   private async recoverCheckout() {
     if (!this.recoveryRequired() || this.store.get("billing:attempt")) return;
     requireValue(this.env.MPP_ENABLED !== "true", "BILLING_RECOVERY_PENDING", "Machine-payment inventory requires separate recovery evidence before another purchase.", 409);
     requireValue(this.stripe && stripeCredentialAllowed(this.env), "BILLING_RECOVERY_PENDING", "Current Stripe evidence is required before another purchase.", 503);
-    const recoveryGeneration = JSON.stringify(this.store.get("recovery:authority-invalidated"));
+    const current = billingLifecycle(this.store);
     const demandRecovery = () => requireValue(
-      !this.store.get("lifecycle:deleting") && JSON.stringify(this.store.get("recovery:authority-invalidated")) === recoveryGeneration,
+      current() && this.recoveryRequired(),
       "BILLING_RECOVERY_CHANGED", "Workspace recovery changed during Stripe inspection.", 409);
     const mapping = await this.env.IDENTITY.prepare("SELECT customer FROM stripe_customers WHERE workspace=?")
       .bind(this.workspace).first<{ customer: string }>();
@@ -569,22 +584,41 @@ export class Billing implements BillingPort {
   }
 
   async reconcile() {
-    await this.reconcileService();
-    if (this.stripe && enforced(this.env)) await refreshAllowances(this.env,this.stripe,this.workspace);
+    const current = billingLifecycle(this.store);
+    const demandCurrent = () => requireValue(current(), "BILLING_RECOVERY_CHANGED",
+      "Workspace changed during billing reconciliation.", 409);
+    demandCurrent();
+    await this.reconcileService(demandCurrent);
+    demandCurrent();
+    if (this.stripe && enforced(this.env)) {
+      await refreshAllowances(this.env,this.stripe,this.workspace);
+      demandCurrent();
+    }
   }
-  private async reconcileService() {
+  private async reconcileService(demandCurrent: () => void) {
     if (!this.stripe) return;
     requireValue(stripeCredentialAllowed(this.env), "BILLING_MODE_MISMATCH",
       "Stripe credentials do not match this deployment.", 409);
     await this.recoverCheckout();
+    demandCurrent();
     const a = this.store.get<Attempt>("billing:attempt");
     if (!a) return;
+    const entitlement = JSON.stringify(this.store.get("entitlement"));
+    // Re-read after each asynchronous boundary. Compare the entire attempt so
+    // a late result cannot undo a retry, a newer session or a refund.
+    const demandAttempt = () => {
+      demandCurrent();
+      requireValue(JSON.stringify(this.store.get("billing:attempt")) === JSON.stringify(a) &&
+        JSON.stringify(this.store.get("entitlement")) === entitlement,
+        "BILLING_ATTEMPT_CHANGED", "Billing evidence changed. Inspect the current purchase.", 409);
+    };
     if (a.mode === "pass") {
       if (!a.paymentIntent) {
         const found = await this.stripe.paymentIntents.search({
           query: `metadata['workspace']:'${this.workspace}' AND metadata['quote']:'${a.quote}'`,
           limit: 2,
         });
+        demandAttempt();
         if (found.data.length === 1) a.paymentIntent = found.data[0].id;
         else return;
         this.store.put("billing:attempt", a);
@@ -592,6 +626,7 @@ export class Billing implements BillingPort {
       const pi = await this.stripe.paymentIntents.retrieve(a.paymentIntent, {
         expand: ["latest_charge"],
       });
+      demandAttempt();
       await this.grantPass(pi, a);
       return;
     }
@@ -600,6 +635,7 @@ export class Billing implements BillingPort {
         limit: 100,
         created: { gte: Math.floor(a.startedAt / 1000) - 60 },
       });
+      demandAttempt();
       const match = sessions.data.find(
         (s) =>
           s.client_reference_id === this.workspace &&
@@ -618,6 +654,7 @@ export class Billing implements BillingPort {
       this.store.put("billing:attempt", a);
     }
     const session = await this.stripe.checkout.sessions.retrieve(a.session);
+    demandAttempt();
     requireValue(
       session.client_reference_id === this.workspace &&
         session.metadata?.quote === a.quote,
@@ -637,12 +674,23 @@ export class Billing implements BillingPort {
       return;
     }
     if (typeof session.customer === "string") {
-      this.store.put("billing:customer", session.customer);
-      await this.env.IDENTITY.prepare(
-        "INSERT INTO stripe_customers(customer,workspace) VALUES (?,?) ON CONFLICT(workspace) DO UPDATE SET customer=excluded.customer",
-      )
-        .bind(session.customer, this.workspace)
-        .run();
+      const customer = session.customer;
+      // Only the D1 commit runs inside the workspace gate, never Stripe I/O.
+      await this.exclusive(async () => {
+        demandAttempt();
+        const result = await this.env.IDENTITY.prepare(
+          `INSERT INTO stripe_customers(customer,workspace)
+           SELECT ?1,?2 WHERE NOT EXISTS(SELECT 1 FROM workspace_deletions WHERE workspace=?2)
+           AND NOT EXISTS(SELECT 1 FROM workspace_controls WHERE workspace=?2 AND publishing_quarantined=1)
+           AND NOT EXISTS(SELECT 1 FROM workspace_recovery_plans WHERE workspace=?2 AND state IN ('prepared','armed'))
+           ON CONFLICT(workspace) DO UPDATE SET customer=excluded.customer`,
+        ).bind(customer, this.workspace).run();
+        demandAttempt();
+        requireValue(result.success && result.meta.changes === 1, "BILLING_RECOVERY_CHANGED",
+          "Workspace cannot accept a billing mapping.", 409);
+        this.store.put("billing:customer", customer);
+      });
+      demandAttempt();
     }
     if (!session.subscription) return;
     const sub: any = await this.stripe.subscriptions.retrieve(
@@ -655,6 +703,7 @@ export class Billing implements BillingPort {
         ],
       },
     );
+    demandAttempt();
     requireValue(
       sub.metadata.workspace === this.workspace,
       "BILLING_MAPPING_MISMATCH",
@@ -686,6 +735,7 @@ export class Billing implements BillingPort {
       const id = typeof reference === "string" ? reference : reference?.id;
       requireValue(id, "BILLING_RECONCILIATION_PENDING", "Invoice payment requires verification.", 503);
       const intent = await this.stripe.paymentIntents.retrieve(id, { expand: ["latest_charge"] });
+      demandAttempt();
       requireValue(intent.id === id && intent.livemode === session.livemode &&
         intent.status === "succeeded" && intent.currency === expected.currency &&
         intent.latest_charge && typeof intent.latest_charge === "object",
@@ -723,7 +773,11 @@ export class Billing implements BillingPort {
           invoice.automatic_tax.status === "complete" && invoice.total === quoted.amount,
           "TAX_UNVERIFIED", "Subscription tax or the inclusive total needs reconciliation.", 409,
         );
-        await recordPeriod(this.env.IDENTITY,this.workspace,quoted.plan??"autonomous",sub,sub.customer,item,paymentIntents,quoted.amount);
+        await this.exclusive(async () => {
+          demandAttempt();
+          await recordPeriod(this.env.IDENTITY,this.workspace,quoted.plan??"autonomous",sub,sub.customer,item,paymentIntents,quoted.amount);
+        });
+        demandAttempt();
       }
       const until = Number(item.current_period_end) * 1000;
       if (Number.isFinite(until))
@@ -739,6 +793,7 @@ export class Billing implements BillingPort {
       this.store.put("billing:attempt", a);
     } else if (invalid) {
       if(enforced(this.env))for(const pi of paymentIntents)await revokeCharge(this.env.IDENTITY,pi.latest_charge.id);
+      demandAttempt();
       const e = this.store.get<Entitlement>("entitlement");
       if (e && e.reference === sub.id) {
         e.revoked = true;

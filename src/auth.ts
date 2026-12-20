@@ -1,6 +1,7 @@
 import * as oauth from "oauth4webapi";
 import { approvedPublicLaunch } from "./billing-mode.ts";
 import { digest, Fault, json, requireValue, uid } from "./common.ts";
+import { assertWorkspaceNotDeleted } from "./lifecycle.ts";
 import { activeOwnerSession, ownerProofStatement } from "./owner-proof.ts";
 import { loginFailure, type LoginStage } from "./login-failure.ts";
 import type { Actor, Env, Scope } from "./types.ts";
@@ -141,7 +142,7 @@ export async function isAuthorized(actor: Actor, env: Env) {
       .bind(actor.id, actor.workspace)
       .first());
   const row = await env.IDENTITY.prepare(
-    "SELECT token_hash FROM grants WHERE token_hash=? AND workspace=? AND revoked_at IS NULL AND expires_at>?",
+    "SELECT token_hash FROM grants WHERE token_hash=? AND workspace=? AND revoked_at IS NULL AND expires_at>? AND NOT EXISTS (SELECT 1 FROM workspace_deletions d WHERE d.workspace=grants.workspace)",
   )
     .bind(actor.grant, actor.workspace, Date.now())
     .first();
@@ -519,7 +520,7 @@ export async function grants(
     actor = uid(),
     expires = Date.now() + hours * 3600000;
   const inserted = await env.IDENTITY.prepare(
-    "INSERT INTO grants SELECT ?,?,?,?,?,NULL WHERE (SELECT count(*) FROM grants WHERE workspace=? AND revoked_at IS NULL AND expires_at>?) < 50",
+    "INSERT INTO grants SELECT ?,?,?,?,?,NULL WHERE (SELECT count(*) FROM grants WHERE workspace=? AND revoked_at IS NULL AND expires_at>?) < 50 AND NOT EXISTS (SELECT 1 FROM workspace_deletions WHERE workspace=?) AND EXISTS (SELECT 1 FROM sessions WHERE token_hash=? AND workspace=? AND actor=? AND expires_at>unixepoch('subsec')*1000)",
   )
     .bind(
       hash,
@@ -529,8 +530,16 @@ export async function grants(
       expires,
       auth.actor.workspace,
       Date.now(),
+      auth.actor.workspace,
+      await digest(cookie(request, "__Host-session") || ""),
+      auth.actor.workspace,
+      auth.actor.id,
     )
     .run();
+  if (!inserted.meta.changes) {
+    await assertWorkspaceNotDeleted(env.IDENTITY, auth.actor.workspace);
+    await authenticate(request, env);
+  }
   requireValue(
     inserted.meta.changes === 1,
     "GRANT_LIMIT",

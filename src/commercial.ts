@@ -156,6 +156,8 @@ export async function recordPeriod(
  AND NOT EXISTS(SELECT 1 FROM service_charges WHERE charge=?9 AND invoice<>?1)
  AND NOT EXISTS(SELECT 1 FROM service_charges WHERE invoice=?1 AND charge<>?9)
  AND NOT EXISTS(SELECT 1 FROM workspace_deletions WHERE workspace=?2)
+ AND NOT EXISTS(SELECT 1 FROM workspace_controls WHERE workspace=?2 AND publishing_quarantined=1)
+ AND NOT EXISTS(SELECT 1 FROM workspace_recovery_plans WHERE workspace=?2 AND state IN ('prepared','armed'))
  ON CONFLICT(invoice) DO UPDATE SET checked=excluded.checked WHERE revoked IS NULL
  AND workspace=excluded.workspace AND subscription=excluded.subscription AND customer=excluded.customer
  AND plan=excluded.plan AND starts=excluded.starts AND ends=excluded.ends

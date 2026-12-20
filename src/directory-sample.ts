@@ -3,7 +3,7 @@ import { requireValue } from "./common.ts";
 import type { Actor, Env, Store } from "./types.ts";
 import { reviewWorkspace } from "./directory-login.ts";
 
-const readTools = new Set([
+export const sampleReadTools: ReadonlySet<string> = new Set([
   "accounts_list",
   "projects_list",
   "autonomy_list",
@@ -31,7 +31,7 @@ export async function sampleRead(
       actor.id.startsWith("ChatGPT-Sample-") &&
       actor.grant &&
       actor.scopes.includes("read") &&
-      readTools.has(name),
+      sampleReadTools.has(name),
     "SAMPLE_ONLY",
     "Only sample workspace, stock and delivery inspection are available.",
     403,
