@@ -1,0 +1,184 @@
+import { requireValue } from "./common.ts";
+import type { Actor, Account, Env, Store, Project, Delivery } from "./types.ts";
+import type { StandingAuthority } from "./autonomy.ts";
+
+export type Sponsorship = {
+  workspace: string;
+  project: string;
+  producer: string;
+  account: string;
+  identity: string;
+  binding: number;
+  repository: string;
+  starts: number;
+  ends: number;
+};
+const now = "CAST(unixepoch('subsec')*1000 AS INTEGER)";
+const day = "CAST(unixepoch()/86400 AS INTEGER)";
+const active = `workspace=?1 AND revoked IS NULL AND starts<=${now} AND ends>${now}
+  AND EXISTS(SELECT 1 FROM grants g WHERE g.workspace=?1 AND g.token_hash=sponsored_autonomy.producer
+    AND g.revoked_at IS NULL AND g.expires_at>${now})
+  AND NOT EXISTS(SELECT 1 FROM service_periods p WHERE p.workspace=?1 AND p.revoked IS NULL AND p.starts<=${now} AND p.ends>${now})
+  AND NOT EXISTS(SELECT 1 FROM workspace_deletions WHERE workspace=?1)`;
+export async function currentSponsor(env: Env, workspace: string) {
+  if (env.ADVANCED_ENABLED !== "true") return null;
+  return env.IDENTITY.prepare(
+    `SELECT workspace,project,producer,account,identity,binding,repository,starts,ends
+    FROM sponsored_autonomy WHERE ${active}`,
+  )
+    .bind(workspace)
+    .first<Sponsorship>();
+}
+export function matchesRoute(s: Sponsorship, store: Store) {
+  const a = store.get<Account>("account:" + s.account);
+  return (
+    a?.active &&
+    a.provider === "threads" &&
+    a.version === s.binding &&
+    a.identity.id === s.identity &&
+    a.identity.username.toLowerCase() === s.account.toLowerCase()
+  );
+}
+export function matchesPolicy(s: Sponsorship, p: StandingAuthority) {
+  return (
+    p.project === s.project &&
+    p.producer?.kind === "external_agent" &&
+    p.producer.grant === s.producer &&
+    p.accounts.length === 1 &&
+    p.accounts[0].alias === s.account &&
+    p.accounts[0].identity === s.identity &&
+    p.accounts[0].binding === s.binding &&
+    p.selection.repository === s.repository &&
+    p.window &&
+    p.window.endsAt <= s.ends &&
+    p.window.maxPosts <= 14 &&
+    p.maxDailyDeliveries <= 2 &&
+    p.stockFloor === 1
+  );
+}
+export function permits(
+  s: Sponsorship,
+  name: string,
+  input: any,
+  actor: Actor,
+) {
+  if (actor.workspace !== s.workspace || !input) return false;
+  if (actor.grant)
+    return (
+      actor.grant === s.producer &&
+      input.project === s.project &&
+      ["autonomy_request", "autonomy_submit"].includes(name)
+    );
+  if (!actor.scopes.includes("admin")) return false;
+  if (name === "preparation_project_put")
+    return (
+      input.id === s.project &&
+      input.accounts?.length === 1 &&
+      input.accounts[0] === s.account
+    );
+  return (
+    name === "autonomy_configure" &&
+    input.project === s.project &&
+    input.producer?.kind === "external_agent" &&
+    input.producer.grant === s.producer &&
+    input.selection?.repository === s.repository &&
+    input.window?.maxPosts <= 14 &&
+    input.window?.durationHours <= 168 &&
+    input.maxDailyDeliveries <= 2 &&
+    input.stockFloor === 1
+  );
+}
+export function assertSponsorRoute(s: Sponsorship, store: Store) {
+  const p = store.get<Project>("project:" + s.project);
+  requireValue(
+    matchesRoute(s, store) &&
+      p?.accounts.length === 1 &&
+      p.accounts[0] === s.account,
+    "SPONSOR_ROUTE_CHANGED",
+    "The sponsored destination has changed.",
+    403,
+  );
+}
+export function matchesDelivery(s: Sponsorship, d?: Delivery) {
+  return (
+    d?.project === s.project &&
+    d.standing &&
+    d.provider === "threads" &&
+    d.identity.id === s.identity &&
+    d.account === s.account &&
+    d.binding === s.binding &&
+    d.publication?.parts.length === 1 &&
+    d.dueAt >= s.starts &&
+    d.dueAt < s.ends
+  );
+}
+const limits = {
+  requests: 200,
+  source: 200,
+  provider: 500,
+  deliveries: 14,
+} as const;
+export async function sponsorMeter(
+  env: Env,
+  s: Sponsorship,
+  meter: keyof typeof limits,
+) {
+  const writes = meter === "deliveries";
+  const result = await env.IDENTITY.prepare(
+    `UPDATE sponsored_autonomy
+    SET ${meter}=${meter}+1 ${writes ? `,day_used=CASE WHEN last_day=${day} THEN day_used+1 ELSE 1 END,last_day=${day}` : ""}
+    WHERE ${active} AND producer=?2 AND project=?3 AND account=?4 AND identity=?5
+    AND binding=?6 AND repository=?7 AND starts=?8 AND ends=?9
+    AND ${meter}<min(?10,coalesce((SELECT cap FROM service_limits WHERE workspace=?1 AND meter=?11),?10))
+    ${writes ? `AND (last_day<${day} OR (last_day=${day} AND day_used<2))` : ""}`,
+  )
+    .bind(
+      s.workspace,
+      s.producer,
+      s.project,
+      s.account,
+      s.identity,
+      s.binding,
+      s.repository,
+      s.starts,
+      s.ends,
+      limits[meter],
+      meter,
+    )
+    .run();
+  requireValue(
+    result.meta.changes === 1,
+    "SPONSOR_LIMIT",
+    "Sponsored capacity expired, changed or reached its limit.",
+    402,
+  );
+}
+
+export async function checkSponsoredSchedule(
+  env: Env,
+  s: Sponsorship,
+  at: number,
+  aliases: string[],
+) {
+  const row = await env.IDENTITY.prepare(
+    `SELECT 1 FROM sponsored_autonomy
+    WHERE ${active} AND producer=?2 AND starts=?3 AND ends=?4 AND ends>?5 AND deliveries<14
+    AND provider<500 AND EXISTS(SELECT 1 FROM grants WHERE token_hash=?2 AND expires_at>?5)
+    AND NOT EXISTS(SELECT 1 FROM service_limits WHERE workspace=?1 AND
+    ((meter='deliveries' AND cap<=deliveries) OR (meter='provider' AND cap<=provider)))`,
+  )
+    .bind(
+      s.workspace,
+      s.producer,
+      s.starts,
+      s.ends,
+      Math.max(Date.now(), at) + 60000,
+    )
+    .first();
+  requireValue(
+    row && aliases.length === 1 && aliases[0] === s.account,
+    "SPONSOR_SCHEDULE",
+    "No sponsored capacity through the requested slot.",
+    402,
+  );
+}

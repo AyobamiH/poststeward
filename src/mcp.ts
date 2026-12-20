@@ -146,6 +146,8 @@ export async function mcp(
                     ? "Hosted production requires the hosted executor."
                     : status.publishingPaused
                       ? "Publishing is paused."
+                      : status.sponsoredAutonomy
+                        ? "Inspect autonomy_list for the time-limited project. Check receipts and refill only an authorised deficit."
                       : status.plan !== "advanced"
                         ? "Standing production requires Autonomous."
                         : "Check autonomy_list for an enabled external producer matching this grant and inspect stock before requesting work.",

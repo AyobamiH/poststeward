@@ -1,3 +1,4 @@
+import { currentSponsor, permits, sponsorMeter, matchesDelivery, matchesPolicy, type Sponsorship } from "./sponsored.ts";
 import { chatGPTAuth } from "./chatgpt.ts";
 import { ownerTest, trialActive, testActor, nativeTestActor } from "./owner-test.ts";
 import { DurableObject } from "cloudflare:workers";
@@ -283,7 +284,7 @@ export class Workspace extends DurableObject<Env> {
     );
     return storage;
   }
-  private services(workspace: string, actor?: Actor) {
+  private services(workspace: string, actor?: Actor, sponsor?: Sponsorship | null) {
     const known = this.store.get<string>("workspace");
     requireValue(
       !known || known === workspace,
@@ -293,15 +294,37 @@ export class Workspace extends DurableObject<Env> {
     );
     if (!known) this.store.put("workspace", workspace);
     const billing = new Billing(this.store, this.env, workspace);
-    const baseProviders = new SocialProviders(
-      fetch,
-      this.env.LINKEDIN_VERSION,
-      fundingGuard(
+    const standardFunding = fundingGuard(
         this.env.IDENTITY,
         workspace,
         actor ? { kind: "interactive", actor } : { kind: "background" },this.env,
-      ),
-    );
+      );
+    const baseProviders = new SocialProviders(fetch,this.env.LINKEDIN_VERSION,
+      async (url,method,initiator,effect) => {
+        const target=new URL(url);
+        if(sponsor && target.hostname==="graph.threads.net" &&
+          (method==="POST" || (method==="GET" && /^\/v1\.0\/(me|[0-9]+)$/.test(target.pathname)))){
+          if(method==="POST"){
+            const policy=this.store.get<import("./autonomy.ts").StandingAuthority>("autonomy:"+sponsor.project);
+            requireValue(policy?.enabled && policy.sponsoredStart===sponsor.starts && matchesPolicy(sponsor,policy) &&
+              matchesDelivery(sponsor,effect) && policy.revision===effect?.standing?.revision &&
+              (target.pathname==="/v1.0/"+sponsor.identity+"/threads" ||
+               target.pathname==="/v1.0/"+sponsor.identity+"/threads_publish"),
+              "SPONSOR_SCOPE","The publication does not match this sponsored run.",403);
+          }
+          await sponsorMeter(this.env,sponsor,"provider");
+          if(method==="POST" && target.pathname.endsWith("/threads_publish")){
+            await sponsorMeter(this.env,sponsor,"deliveries");
+            const current=this.store.get<import("./autonomy.ts").StandingAuthority>("autonomy:"+sponsor.project);
+            requireValue(current?.enabled && current.revision===effect?.standing?.revision &&
+              current.window && Date.now()<current.window.endsAt &&
+              !this.store.get("paused") && this.env.PUBLISHING_PAUSED!=="true",
+              "SPONSOR_SCOPE","Standing authority ended before publication.",403);
+          }
+          return;
+        }
+        await standardFunding(url,method,initiator,effect);
+      });
     const providers = new EffectLedgerProviders(
       baseProviders,
       this.env.IDENTITY,
@@ -309,10 +332,13 @@ export class Workspace extends DurableObject<Env> {
     );
     const authorized = (actor: Actor) => isAuthorized(actor, this.env);
     const engine = new Engine(this.store, this.env, providers, {
+      sponsor,
       wake: (at) => this.wake(at),
       authorized,
       source: async (profile) => {await meter(this.env,workspace,"source");return readGitHubSource(profile, this.env, workspace)},
-      preparationEvidence: async (selection) => {await meter(this.env,workspace,"source");return readPreparationEvidence(selection, this.env, workspace)},
+      preparationEvidence: async (selection) => {if(sponsor && selection.repository===sponsor.repository) await sponsorMeter(this.env,sponsor,"source");
+        else await meter(this.env,workspace,"source");
+        return readPreparationEvidence(selection, this.env, workspace)},
       beforeModel:()=>meter(this.env,workspace,"model"),
       billing,
       engagementReader: threadsReplyReader(async (alias) => {
@@ -812,6 +838,7 @@ export class Workspace extends DurableObject<Env> {
       const { engine, billing, pilot, oauth } = this.services(
         data.workspace,
         data.actor,
+        ["/operation","/hosted-inspection"].includes(path) && enforced(this.env) ? await currentSponsor(this.env,data.workspace) : null,
       );
       if (path === "/owner-test" || path === "/native-test") {
         return json(await ownerTest(this.store, this.env, data.workspace,
@@ -983,7 +1010,7 @@ export class Workspace extends DurableObject<Env> {
       );
       return;
     }
-    const { engine, billing, oauth } = this.services(workspace);
+    const { engine, billing, oauth } = this.services(workspace,undefined,enforced(this.env) ? await currentSponsor(this.env,workspace) : null);
     // A watchdog survives interruption during provider I/O and reclaims only according to receipt phase.
     await this.ctx.storage.setAlarm(Date.now() + 60000);
     try {
@@ -1046,7 +1073,12 @@ async function invoke(
 ) {
   if (path === "/operation") {
     if(!riskReducingOperations.has(name)&&!["runtime_schedule_cancel","delivery_reject","projects_list","preparations_list","campaign_get","publishing_capabilities","workspace_status","workspace_export","receipt_get","receipts_list","preparation_export","billing_status","billing_portal","billing_quote","billing_checkout","runtime_inspect","runtime_command_get","accounts_list","model_status","automation_inspect","autonomy_list"].includes(name))
-      await meter(env,actor.workspace,"requests");
+    {
+      const sponsor=enforced(env) && ["preparation_project_put","autonomy_configure","autonomy_submit","autonomy_request"].includes(name)
+        ? await currentSponsor(env,actor.workspace) : null;
+      if(sponsor && permits(sponsor,name,input,actor)) await sponsorMeter(env,sponsor,"requests");
+      else await meter(env,actor.workspace,"requests");
+    }
     if (runtimeOperations.has(name) || name === "runtime_command_get")
       return json(await bridgeOperation(env, actor, name, input));
     const executor = await executorStatus(env.IDENTITY, actor.workspace);

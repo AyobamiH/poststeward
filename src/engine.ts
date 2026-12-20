@@ -1,3 +1,4 @@
+import {assertSponsorRoute, checkSponsoredSchedule, matchesPolicy, matchesRoute, permits, type Sponsorship} from "./sponsored.ts";
 import { checkScheduleCapacity } from "./schedule-capacity.ts";
 import { destinationLimit, automationLimit } from "./commercial.ts";
 import { recordAdvancedSloEvent } from "./slo-telemetry.ts";
@@ -62,6 +63,7 @@ export interface EngineOptions {
   ) => Promise<Actor | undefined>;
   source: (profile: Profile) => Promise<{ sha: string }>;
   billing: BillingPort;
+  sponsor?: Sponsorship | null;
   preparationEvidence?: PreparationOptions["evidence"];
   preparationModel?: PreparationOptions["model"];
   preparationSend?: typeof fetch;
@@ -151,7 +153,12 @@ export class Engine {
             scopes: scopes as Actor["scopes"],
           };
         }),
-      paid: () => this.paid() || this.options.ownerTest?.active() === true,
+      sponsor: options.sponsor,
+      paid: (policy) => policy.sponsoredStart === undefined ?
+        this.paid() || this.options.ownerTest?.active() === true :
+        !!options.sponsor && options.sponsor.starts===policy.sponsoredStart &&
+        this.now()<options.sponsor.ends && !!matchesPolicy(options.sponsor,policy) &&
+        !!matchesRoute(options.sponsor,this.store),
       paused: () => this.paused(),
       reserve: (campaign, at, actor, admission) =>
         this.reserve(campaign, at, "UTC", actor, true, undefined, admission),
@@ -181,6 +188,10 @@ export class Engine {
       workspace_status: (_input, actor) => ({
         workspace: actor.workspace,
         release: env.RELEASE_SHA,
+        ...(options.sponsor && (!actor.grant || actor.grant === options.sponsor.producer) ? {
+          sponsoredAutonomy: {project:options.sponsor.project, endsAt:options.sponsor.ends,
+            account:options.sponsor.account, maxPosts:14, maxDailyDeliveries:2}
+        } : {}),
         preparationProjects: this.store.list<Project>("project:"),
         plan: this.paid() ? "advanced" : this.professional() ? "professional" : "free",
         entitlement: this.store.get("entitlement") || null,
@@ -813,8 +824,11 @@ export class Engine {
         400,
         parsed.error.issues.map((i) => ({ path: i.path, message: i.message })),
       );
+    const sponsor=this.options.sponsor;
+    const sponsored = sponsor && permits(sponsor,name,parsed.data,actor);
+    if(sponsored && name!=="preparation_project_put") assertSponsorRoute(sponsor!,this.store);
     requireValue(
-      operation.tier === "free" || this.paid() ||
+      operation.tier === "free" || this.paid() || sponsored ||
         (["autonomy_configure", "autonomy_list", "autonomy_request", "autonomy_submit", "preparation_export"].includes(name) && this.options.ownerTest?.active() === true),
       "ADVANCED_REQUIRED",
       "This operation requires active Autonomous access. Check the workspace plan before publishing.",
@@ -1093,7 +1107,9 @@ export class Engine {
   ): Promise<Delivery[]> {
     await this.validate(c);
     if (standing) await this.autonomy.assertAdmission(c, standing);
-    if (standing && this.options.ownerTest) {
+    if (standing && this.options.sponsor && this.autonomy.assertCurrent(c.project,standing.revision).sponsoredStart!==undefined) {
+      await checkSponsoredSchedule(this.env,this.options.sponsor,at,aliases);
+    } else if (standing && this.options.ownerTest) {
       this.options.ownerTest.capacity(at, aliases);
     } else if (automatic || at > this.now()) {
       await checkScheduleCapacity(

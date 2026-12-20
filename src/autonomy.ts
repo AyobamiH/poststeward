@@ -1,3 +1,4 @@
+import { matchesPolicy, type Sponsorship } from "./sponsored.ts";
 import { Fault, requireValue, uid } from "./common.ts";
 import type { Context, Selection } from "./preparation-contracts.ts";
 import type {
@@ -30,6 +31,7 @@ export interface StandingAuthority {
   intervalMinutes: number;
   stockFloor: number;
   maxDailyDeliveries: number;
+  sponsoredStart?: number;
   window?: { endsAt: number; maxPosts: number; reserved: number };
   authority: Actor;
   nextRun: number;
@@ -56,7 +58,8 @@ export class Autonomy {
         grant: string,
         workspace: string,
       ) => Promise<Actor | undefined>;
-      paid: () => boolean;
+      paid: (policy: StandingAuthority) => boolean;
+      sponsor?: Sponsorship | null;
       paused: () => boolean;
       reserve: (
         campaign: string,
@@ -234,7 +237,9 @@ export class Autonomy {
     const previous = this.store.get<StandingAuthority>(
       "autonomy:" + project.id,
     );
+    const sponsor = this.options.sponsor;
     const policy: StandingAuthority = {
+      ...(sponsor ? {sponsoredStart:sponsor.starts} : {}),
       project: project.id,
       producer,
       ...(producerAuthority ? { producerAuthority } : {}),
@@ -246,13 +251,15 @@ export class Autonomy {
       stockFloor: input.stockFloor,
       maxDailyDeliveries: input.maxDailyDeliveries,
       ...(input.window ? {window: {
-        endsAt: this.options.now() + input.window.durationHours * 3600000,
+        endsAt: Math.min(sponsor?.ends ?? Infinity, this.options.now() + input.window.durationHours * 3600000),
         maxPosts: input.window.maxPosts, reserved: 0,
       }} : {}),
       accounts,
       authority: actor,
       nextRun: this.options.now(),
     };
+    requireValue(!sponsor || (matchesPolicy(sponsor,policy) && this.options.paid(policy)),
+      "SPONSOR_SCOPE","This configuration is outside the sponsored project.",403);
     this.store.put("autonomy:" + project.id, policy);
     return this.public(policy);
   }
@@ -277,7 +284,7 @@ export class Autonomy {
       policy?.enabled &&
         policy.revision === revision &&
         this.windowState(policy) !== "expired" &&
-        this.options.paid() &&
+        this.options.paid(policy) &&
         !this.options.paused(),
       "STANDING_AUTHORITY_CHANGED",
       "Standing publishing authority is paused, expired or changed.",
@@ -363,9 +370,9 @@ export class Autonomy {
   }
   async scheduleNext() {
     const policies = this.policies().filter(
-      (p) => p.enabled && !p.error && this.runnable(p),
+      (p) => p.enabled && !p.error && this.options.paid(p) && this.runnable(p),
     );
-    if (policies.length && this.options.paid() && !this.options.paused())
+    if (policies.length && !this.options.paused())
       await this.options.wake(
         Math.max(
           this.options.now() + 1000,
@@ -559,12 +566,12 @@ export class Autonomy {
     });
   }
   async tick() {
-    if (!this.options.paid() || this.options.paused()) return;
+    if (this.options.paused()) return;
     // Fair round-robin by due time, at most one project per alarm.
     const policy = this.policies()
       .filter(
         (p) =>
-          p.enabled &&
+          p.enabled && this.options.paid(p) &&
           !p.error &&
           this.runnable(p) &&
           p.nextRun <= this.options.now(),

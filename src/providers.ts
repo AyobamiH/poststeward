@@ -346,7 +346,7 @@ export class SocialProviders implements ProviderAPI {
           auto_publish_text: "false",
           ...(content.replyToId ? { reply_to_id: content.replyToId } : {}),
         }),
-      },
+      },false,d.actor,d,
     );
     requireValue(
       validId(data.id),
@@ -425,7 +425,7 @@ export class SocialProviders implements ProviderAPI {
           method: "POST",
           body: new URLSearchParams({ creation_id: d.containerId }),
         },
-        true,
+        true,d.actor,d,
       );
       requireValue(
         validId(data.id),
