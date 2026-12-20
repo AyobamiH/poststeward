@@ -492,7 +492,17 @@ export class EffectLedgerProviders implements ProviderAPI {
     const at = this.now();
     const changed = await this.db
       .prepare(
-        "UPDATE external_effects SET status=?,url=COALESCE(?,url),reason=?,updated_at=?,first_verified_at=COALESCE(first_verified_at,?) WHERE workspace=? AND fingerprint=? AND delivery_id=? AND post_id=? AND provider=? AND text_digest=? AND binding_digest=?",
+        // Only the matching effect can be updated. A read begun before a
+        // successful recovery may finish later, so protect that evidence in
+        // the statement itself rather than trusting the pre-fetch snapshot.
+        `UPDATE external_effects SET
+          status=CASE WHEN status='verified' THEN status ELSE ? END,
+          url=CASE WHEN status='verified' THEN url ELSE COALESCE(?,url) END,
+          reason=CASE WHEN status='verified' THEN reason ELSE ? END,
+          updated_at=CASE WHEN status='verified' THEN updated_at ELSE ? END,
+          first_verified_at=COALESCE(first_verified_at,?)
+         WHERE workspace=? AND fingerprint=? AND delivery_id=? AND post_id=?
+           AND provider=? AND text_digest=? AND binding_digest=?`,
       )
       .bind(
         result.verified ? "verified" : "unverified",

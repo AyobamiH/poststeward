@@ -17,6 +17,54 @@ const USER_INSTALLATION_PAGES = 10;
 
 type Send = typeof fetch;
 
+// Keep untrusted GitHub bodies, request paths and credentials out of durable
+// errors. Only a confirmed throttle carries a retry floor for this source.
+async function sourceFailure(
+  response: Response,
+  resource: string,
+  linked: boolean,
+  now: number,
+): Promise<never> {
+  const { status, headers } = response;
+  const mode = linked ? "linked" : "anonymous";
+  const prefix = `GitHub ${mode} ${resource} read returned HTTP ${status}.`;
+  const unavailable = "PREPARATION_SOURCE_UNAVAILABLE";
+  if (status === 403 || status === 429) {
+    const exhausted = headers.get("x-ratelimit-remaining") === "0";
+    const delay = headers.get("retry-after") ?? "";
+    const reset = headers.get("x-ratelimit-reset") ?? "";
+    let limited = status === 429 || exhausted || /^\d+$/.test(delay);
+    if (!limited) {
+      try {
+        const data = await boundedJson(response, 16384);
+        limited =
+          typeof data?.message === "string" &&
+          /secondary rate limit|API rate limit exceeded/i.test(data.message);
+      } catch {
+        // A non-JSON refusal or oversized body is not proof of throttling.
+      }
+    }
+    if (limited) {
+      const retryAt = Math.max(
+        now + 60000,
+        /^\d{1,10}$/.test(delay) ? now + Number(delay) * 1000 : 0,
+        exhausted && /^\d{1,10}$/.test(reset) ? Number(reset) * 1000 : 0,
+      );
+      throw new Fault(
+        unavailable,
+        `${prefix} Rate limited. Retry no earlier than ${new Date(retryAt).toISOString()}.`,
+        429,
+        { retryAt },
+      );
+    }
+    const action = linked
+      ? "Check the selected repository and GitHub App permissions."
+      : "Check public access or link this repository in the workspace.";
+    throw new Fault(unavailable, `${prefix} ${action}`, 502);
+  }
+  throw new Fault(unavailable, prefix, 502);
+}
+
 /** Explicit owner-selected release snapshot. No arbitrary hosts, draft discovery,
  * secret files or unbounded repository traversal. Private data needs separate
  * owner disclosure consent and the existing workspace-linked GitHub authority.
@@ -29,33 +77,41 @@ export async function readPreparationEvidence(
   now = Date.now(),
 ) {
   const link = await linkedRepository(env, workspace, selection.repository);
-  requireValue(
-    !link?.private || selection.allowPrivate,
-    "PRIVATE_SOURCE_REVIEW_REQUIRED",
-    "Approve disclosure of this selected private source to the configured producer first.",
-    403,
-  );
+  const checkVisibility = (isPrivate: boolean) =>
+    requireValue(
+      !isPrivate || selection.allowPrivate,
+      "PRIVATE_SOURCE_REVIEW_REQUIRED",
+      "Approve disclosure of this selected private source to the configured producer first.",
+      403,
+    );
   let token: string | undefined;
   if (link) {
+    checkVisibility(!!link.private);
     const credential = await activeCredential(env, link, send, now);
-    await verifyLinkedRepositoryStillAccessible(
+    const current = await verifyLinkedRepositoryStillAccessible(
       env,
       link,
       credential,
       send,
       now,
     );
+    // Access to a newly private repository does not authorise disclosure.
+    checkVisibility(current.private);
     token = credential.accessToken;
   }
   const base = `https://api.github.com/repos/${selection.repository.split("/").map(encodeURIComponent).join("/")}`;
   const get = async (suffix: string) => {
     const response = await apiGet(new URL(base + suffix), token, send);
-    requireValue(
-      response.ok,
-      "PREPARATION_SOURCE_UNAVAILABLE",
-      `The selected release source returned HTTP ${response.status}.`,
-      502,
-    );
+    if (!response.ok) {
+      const resource = suffix.startsWith("/contents/")
+        ? "document"
+        : suffix.startsWith("/commits/")
+          ? "commit"
+          : suffix.startsWith("/compare/")
+            ? "comparison"
+            : "release";
+      return sourceFailure(response, resource, !!link, Date.now());
+    }
     return boundedJson(response, 512000);
   };
   const repositoryOnly = selection.sourceKind === "repository";
@@ -107,6 +163,7 @@ export async function readPreparationEvidence(
     kind: Evidence["kind"],
     text: string,
     url: string,
+    limit = 12000,
   ) => {
     if (unsafe.test(text)) {
       gaps.push(
@@ -114,7 +171,7 @@ export async function readPreparationEvidence(
       );
       return;
     }
-    const clipped = text.slice(0, Math.min(remaining, 12000));
+    const clipped = text.slice(0, Math.min(remaining, limit, 12000));
     if (clipped.length < text.length)
       gaps.push(`${id}: truncated; omitted text is not evidence.`);
     if (clipped.trim()) {
@@ -193,6 +250,8 @@ export async function readPreparationEvidence(
         "Large release: only the release notes, selected commit and bounded patches are included. Narrow the campaign or review omitted commits/files.",
       );
   }
+  const documents: { id: string; text: string; url: string; limit: number }[] =
+    [];
   for (const [index, path] of selection.documentationPaths.entries()) {
     requireValue(
       !sensitivePath.test(path),
@@ -225,13 +284,31 @@ export async function readPreparationEvidence(
         422,
       );
     }
-    add(
-      `doc-${index}`,
-      "documentation",
+    documents.push({
+      id: `doc-${index}`,
       text,
-      `${origin}/blob/${commit.sha}/${path.split("/").map(encodeURIComponent).join("/")}`,
-    );
+      url: `${origin}/blob/${commit.sha}/${path.split("/").map(encodeURIComponent).join("/")}`,
+      limit: 12000,
+    });
   }
+  // Share bounded repository evidence across all usable paths. Allocate short
+  // documents first, then emit in the original selection order for stable IDs.
+  if (repositoryOnly) {
+    const usable = documents
+      .filter(({ text }) => text.trim() && !unsafe.test(text))
+      .sort((a, b) => a.text.length - b.text.length);
+    let budget = remaining;
+    for (const [index, doc] of usable.entries()) {
+      doc.limit = Math.min(
+        doc.limit,
+        doc.text.length,
+        Math.floor(budget / (usable.length - index)),
+      );
+      budget -= doc.limit;
+    }
+  }
+  for (const doc of documents)
+    add(doc.id, "documentation", doc.text, doc.url, doc.limit);
   requireValue(
     repositoryOnly
       ? evidence.some((item) => item.kind === "documentation")

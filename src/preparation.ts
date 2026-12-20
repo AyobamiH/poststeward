@@ -117,7 +117,7 @@ export type PreparationJob = {
     estimatedUsd: number | null;
   }[];
   reservationDay: string;
-  error?: { code: string; message: string };
+  error?: { code: string; message: string; retryAt?: number };
   approvedBy?: string;
   approvedAt?: number;
   campaign?: string;
@@ -805,10 +805,17 @@ export class Preparation {
         (claim && current.claim !== claim)
       )
         return;
+      const throttle =
+        error instanceof Fault &&
+        error.code === "PREPARATION_SOURCE_UNAVAILABLE" &&
+        error.status === 429
+          ? z.object({ retryAt: z.number().int().positive() }).safeParse(error.details)
+          : undefined;
       this.fail(
         current,
         error instanceof Fault ? error.code : "PREPARATION_SOURCE_FAILED",
         error instanceof Error ? error.message : "Source inspection failed.",
+        throttle?.data?.retryAt,
       );
     }
   }
@@ -984,10 +991,15 @@ export class Preparation {
       }
     });
   }
-  private fail(job: PreparationJob, code: string, message: string) {
+  private fail(
+    job: PreparationJob,
+    code: string,
+    message: string,
+    retryAt?: number,
+  ) {
     this.releaseBudget(job);
     job.status = code.includes("UNCERTAIN") ? "uncertain" : "failed";
-    job.error = { code, message };
+    job.error = { code, message, ...(retryAt ? { retryAt } : {}) };
     job.claim = undefined;
     job.claimUntil = undefined;
     this.save(job);
@@ -1500,6 +1512,11 @@ export class Preparation {
       "Refresh the current unadmitted source revision; active or immutable handoff cannot be replaced.",
       409,
     );
+    if (job.error?.retryAt && this.options.now() < job.error.retryAt) {
+      throw new Fault("GITHUB_RATE_LIMITED", job.error.message, 429, {
+        retryAt: job.error.retryAt,
+      });
+    }
     await this.wakeExternalCommit();
     this.options.standingCurrent?.(job.project, job.standingRevision);
     return this.store.tx(() => {

@@ -523,3 +523,38 @@ test("each frozen part has a distinct D1 fence and exact readback across a repla
     assert.equal((await effectSummary(db,"workspace-a")).verified,2);
   }finally{await mf.dispose();}
 });
+
+test("a late read cannot erase verified D1 evidence or replace its permalink", async (t) => {
+  const { mf, db } = await runtime();
+  t.after(() => mf.dispose());
+  let start!: () => void;
+  let finish!: () => void;
+  const started = new Promise<void>((resolve) => { start = resolve; });
+  const release = new Promise<void>((resolve) => { finish = resolve; });
+  let reads = 0;
+  const ledger = new EffectLedgerProviders(provider({
+    verify: async () => {
+      if (++reads === 1) {
+        start();
+        await release;
+        return { verified: false, url: "https://x.com/stale" };
+      }
+      return { verified: true, url: "https://x.com/verified" };
+    },
+  }), db, "workspace-a");
+  const d = delivery();
+  d.postId = (await ledger.publish(d, credential)).id;
+  const read = () => db.prepare(
+    "SELECT status, url, reason, first_verified_at, updated_at FROM external_effects WHERE workspace=? AND fingerprint=?",
+  ).bind("workspace-a", d.fingerprint).first();
+  const initial = ledger.verify(d, credential);
+  await started;
+  await ledger.verify(d, credential);
+  const recovered = await read();
+  assert.equal(recovered?.status, "verified");
+  assert.equal(recovered?.url, "https://x.com/verified");
+  finish();
+  assert.equal((await initial).verified, false);
+  assert.deepEqual(await read(), recovered);
+  assert.equal(reads, 2);
+});
