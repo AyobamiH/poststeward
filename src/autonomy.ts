@@ -30,6 +30,7 @@ export interface StandingAuthority {
   intervalMinutes: number;
   stockFloor: number;
   maxDailyDeliveries: number;
+  window?: { endsAt: number; maxPosts: number; reserved: number };
   authority: Actor;
   nextRun: number;
   job?: string;
@@ -90,10 +91,17 @@ export class Autonomy {
       };
     });
   }
+  private windowState(policy: StandingAuthority) {
+    if (!policy.window) return undefined;
+    if (this.options.now() >= policy.window.endsAt) return "expired";
+    if (policy.window.reserved >= policy.window.maxPosts) return "exhausted";
+    return "open";
+  }
   private public(policy: StandingAuthority) {
     const { authority, producerAuthority, ...value } = policy;
     return {
       ...value,
+      ...(policy.window ? {windowState: this.windowState(policy)} : {}),
       stock: this.stock(policy),
       request: policy.job
         ? {
@@ -172,6 +180,7 @@ export class Autonomy {
     return current;
   }
   private runnable(policy: StandingAuthority) {
+    if (policy.window && this.windowState(policy) !== "open") return false;
     return (
       policy.producer?.kind !== "external_agent" ||
       (policy.job &&
@@ -196,6 +205,8 @@ export class Autonomy {
       "Choose a project with one to three connected destinations.",
       409,
     );
+    requireValue(!input.window || project.accounts.length === 1,
+      "WINDOW_SINGLE_ACCOUNT", "Choose one destination for a limited run.", 422);
     const producer: StandingProducer = input.producer || {
       kind: "workspace_model",
     };
@@ -234,6 +245,10 @@ export class Autonomy {
       intervalMinutes: input.intervalMinutes,
       stockFloor: input.stockFloor,
       maxDailyDeliveries: input.maxDailyDeliveries,
+      ...(input.window ? {window: {
+        endsAt: this.options.now() + input.window.durationHours * 3600000,
+        maxPosts: input.window.maxPosts, reserved: 0,
+      }} : {}),
       accounts,
       authority: actor,
       nextRun: this.options.now(),
@@ -261,6 +276,7 @@ export class Autonomy {
     requireValue(
       policy?.enabled &&
         policy.revision === revision &&
+        this.windowState(policy) !== "expired" &&
         this.options.paid() &&
         !this.options.paused(),
       "STANDING_AUTHORITY_CHANGED",
@@ -284,6 +300,23 @@ export class Autonomy {
       409,
     );
     return policy;
+  }
+  // Called inside the same transaction as the delivery and fingerprint.
+  // Never free a slot on cancellation, timeout or an ambiguous write.
+  commitReservation(prepared: Delivery[], admission: StandingAdmission) {
+    const policy = this.assertCurrent(prepared[0].project, admission.revision);
+    requireValue(policy.job === admission.preparation, "AUTONOMY_JOB_CHANGED",
+      "The request has already been consumed or replaced.", 409);
+    if (policy.window) {
+      requireValue(this.windowState(policy) === "open" && prepared.length === 1 &&
+        prepared[0].publication?.parts.length === 1 &&
+        prepared[0].dueAt < policy.window.endsAt,
+        "AUTONOMY_WINDOW_LIMIT", "Only a single post within the authorised run can be reserved.", 409);
+      policy.window.reserved++;
+    }
+    policy.job = undefined;
+    policy.nextRun = this.options.now() + 1000;
+    this.store.put("autonomy:" + policy.project, policy);
   }
   async assertAdmission(campaign: Campaign, admission: StandingAdmission) {
     const policy = this.assertCurrent(campaign.project, admission.revision);
@@ -364,6 +397,8 @@ export class Autonomy {
       await this.assertProducer(policy, actor);
     else this.preparation.assertRequestAuthority(actor, policy.selection);
     policy = this.assertCurrent(policy.project, policy.revision);
+    requireValue(this.windowState(policy) !== "exhausted", "AUTONOMY_WINDOW_LIMIT",
+      "All slots for this run have been reserved.", 409);
     if (policy.job) return { id: policy.job, reused: true };
     const id = uid();
     const input = {
@@ -441,6 +476,7 @@ export class Autonomy {
       await this.assertProducer(policy, actor);
     this.assertCurrent(project, current.revision);
     const latest = this.store.get<StandingAuthority>("autonomy:" + project)!;
+    if (this.windowState(latest) === "exhausted") return { project, status: "exhausted" };
     if (latest.deferred && latest.nextRun > this.options.now())
       return { project, status: "budget_deferred", nextRun: latest.nextRun };
     if (latest.job) return { project, preparation: latest.job, reused: true };
@@ -645,8 +681,8 @@ export class Autonomy {
             preparation: job.id,
             digest: result.digest!,
           });
-          policy.job = undefined;
-          policy.nextRun = this.options.now() + 1000;
+          // reserve has atomically consumed this job. Never write the stale policy back.
+          return;
         }
       } else {
         const active = this.store
