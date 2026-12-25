@@ -13,6 +13,7 @@ run-name: Deploy production revision ${{ github.sha }}
 # Deployment request: 2026-12-20-consent-billing-and-customer-discovery
 # Deployment request: 2026-12-20-sponsored-owner-project-routing
 # Deployment request: 2026-12-20-sponsored-receipt-recovery
+# Deployment request: 2026-12-20-verified-receipts-and-repository-evidence
 on:
   push:
     branches: [main]
