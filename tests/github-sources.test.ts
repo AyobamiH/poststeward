@@ -164,7 +164,8 @@ async function startAndSetup(
 }
 
 test("owner GitHub App flow verifies installation ownership and stores only encrypted refreshable authority", async () => {
-  const { mf, db } = await runtime(githubOutbound(), ownerRuntimeBindings, 100);
+  const repositories = [repo()];
+  const { mf, db } = await runtime(githubOutbound({ repositories }), ownerRuntimeBindings, 100);
   try {
     const owner = await seedOwner(db);
     const state = await startAndSetup(mf, owner);
@@ -211,6 +212,34 @@ test("owner GitHub App flow verifies installation ownership and stores only encr
     });
     assert.equal(status.status, 200, await status.clone().text());
     const statusValue: any = await status.json();
+    const refresh = (who: typeof owner, installationId: number) =>
+      mf.dispatchFetch(origin + "/api/sources/github/refresh", {
+        method: "POST", headers: ownerHeaders(who), body: JSON.stringify({ installationId }),
+      });
+    assert.equal((await refresh(await seedOwner(db, "-other"), 42)).status, 404);
+    assert.equal((await refresh(owner, 999)).status, 404);
+    repositories.push(repo(100, "acme/public-docs", false));
+    const renewed = await refresh(owner, 42);
+    assert.equal(renewed.status, 200, await renewed.clone().text());
+    const authUrl = new URL((await renewed.json() as any).installationUrl);
+    assert.equal(authUrl.pathname, "/login/oauth/authorize");
+    assert.equal(authUrl.searchParams.get("code_challenge_method"), "S256");
+    const nextState = authUrl.searchParams.get("state");
+    assert.ok(nextState && nextState !== state);
+    const finish = () => mf.dispatchFetch(origin + "/sources/github/callback?code=github-code&state=" + nextState, {
+      redirect: "manual",
+      headers: { Cookie: "__Host-session=" + owner.session + "; __Host-github-source=" + nextState },
+    });
+    const refreshed = await finish();
+    assert.equal(refreshed.status, 302, await refreshed.clone().text());
+    assert.equal((await finish()).status, 400);
+    const synced = await db.prepare(
+      "SELECT full_name,private FROM github_repository_links WHERE workspace=? ORDER BY repository_id",
+    ).bind(owner.workspace).all();
+    assert.deepEqual(synced.results, [
+      { full_name: "acme/private-repo", private: 1 },
+      { full_name: "acme/public-docs", private: 0 },
+    ]);
     assert.equal(statusValue.configuration.ownerOnly, true);
     assert.equal(statusValue.configuration.repositorySelection, "selected_only");
     assert.equal(statusValue.repositories[0].full_name, "acme/private-repo");

@@ -19,7 +19,7 @@ const probeInput = z.strictObject({
   path: z.string().min(1).max(300),
 });
 
-const unlinkInput = z.strictObject({
+const installationInput = z.strictObject({
   installationId: z.number().int().positive().safe(),
 });
 
@@ -93,9 +93,17 @@ export async function githubSourceRoute(request: Request, env: Env) {
     return startGitHubSourceLink(env, owner);
   }
 
+  if (path === "/api/sources/github/refresh" && request.method === "POST") {
+    const now = Date.now();
+    demandFreshOwner(owner, now);
+    const parsed = installationInput.safeParse(await request.json());
+    requireValue(parsed.success, "INVALID_INPUT", "Choose a linked installation.", 400);
+    return startGitHubSourceLink(env, owner, now, parsed.data.installationId);
+  }
+
   if (path === "/api/sources/github/unlink" && request.method === "POST") {
     demandFreshOwner(owner, Date.now());
-    const parsed = unlinkInput.safeParse(await request.json());
+    const parsed = installationInput.safeParse(await request.json());
     requireValue(
       parsed.success,
       "INVALID_INPUT",

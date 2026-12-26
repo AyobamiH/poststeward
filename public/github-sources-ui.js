@@ -91,6 +91,14 @@ function render(status) {
       row,
       `${installation.status}${installation.last_error ? ` · ${installation.last_error}` : ""} · selected repositories only`,
     );
+    installButton(row, "Refresh selected repositories", async () => {
+      const started = await api("/api/sources/github/refresh", {
+        installationId: installation.installation_id,
+      });
+      const destination = trustedExternal(started.installationUrl, ["github.com"]);
+      if (!destination) throw new Error("Unexpected GitHub authorisation destination.");
+      location.assign(destination);
+    });
     installButton(row, "Unlink", async () => {
       await api("/api/sources/github/unlink", {
         installationId: installation.installation_id,
