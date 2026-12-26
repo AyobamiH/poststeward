@@ -13,7 +13,7 @@ import {
 } from "./auth.ts";
 import {enforced,meter,spending} from "./commercial.ts";
 import {checkoutAllowance,offer,closeStoppedOrder} from "./allowance.ts";
-import { Billing, billingLifecycle, stripeWebhook } from "./billing.ts";
+import { Billing, billingLifecycle, stripeWebhook, subscriptionWake } from "./billing.ts";
 import {
   digest,
   errorResponse,
@@ -412,6 +412,9 @@ export class Workspace extends DurableObject<Env> {
     const current = billingLifecycle(this.store);
     if (!workspace || !current()) return;
     const executor = await executorStatus(this.env.IDENTITY, workspace);
+    if (!current()) return;
+    const refresh = subscriptionWake(this.store);
+    if (refresh !== undefined) await this.wake(refresh);
     if (!current()) return;
     if (executor.executorMode === "hosted") await engine.scheduleNext();
     if (!current()) return;

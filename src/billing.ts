@@ -50,6 +50,18 @@ export function billingLifecycle(store: Store) {
     store.get("workspace") === workspace && generation() === original;
 }
 
+// A paid workspace can have no other scheduled work after Checkout.
+// Bootstrap the same reconciliation loop used by the durable alarm.
+export function subscriptionWake(store: Store, now = Date.now()) {
+  const attempt = store.get<Attempt>("billing:attempt");
+  const entitlement = store.get<Entitlement>("entitlement");
+  if (attempt?.mode !== "subscription" || attempt.status !== "paid" ||
+      !attempt.session || entitlement?.kind !== "subscription" ||
+      entitlement.revoked || !(entitlement.until > now)) return;
+  const next = store.get<number>("billing:next");
+  return next && next > now ? Math.min(next, now + 3600000) : now + 60000;
+}
+
 export class Billing implements BillingPort {
   private stripe?: Stripe;
   constructor(
