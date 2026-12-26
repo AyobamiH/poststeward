@@ -1,3 +1,4 @@
+import { deliveryDeadline } from "./delivery-deadline.ts";
 import { matchesPolicy, type Sponsorship } from "./sponsored.ts";
 import { Fault, requireValue, uid } from "./common.ts";
 import type { Context, Selection } from "./preparation-contracts.ts";
@@ -73,16 +74,22 @@ export class Autonomy {
   private policies() {
     return this.store.list<StandingAuthority>("autonomy:");
   }
-  private stock(policy: StandingAuthority) {
-    const active = this.store
-      .list<Delivery>("delivery:")
-      .filter(
-        (delivery) =>
-          delivery.project === policy.project &&
-          ["scheduled", "executing", "waiting_container"].includes(
-            delivery.status,
-          ),
-      );
+  private activeStock(policy: StandingAuthority) {
+    return this.store.list<Delivery>("delivery:").filter((d) => {
+      if (d.project !== policy.project ||
+          !policy.accounts.some((account) => account.alias === d.account)) return false;
+      if (d.status === "executing" || d.status === "waiting_container") return true;
+      if (d.status !== "scheduled") return false;
+      // An untouched reservation from a superseded policy cannot dispatch.
+      // Preserve its ledger entry for spacing, daily limits and audit. Treat
+      // any possible provider work as occupied until reconciled.
+      return !d.standing || d.standing.revision === policy.revision ||
+        !!(d.claimId || d.claimUntil || d.containerId || d.postId || d.partIds?.length ||
+          d.verifiedParts || d.failedPartIndex != null || d.containerChecks || d.nextCheck ||
+          (d.phase && d.phase !== "identity"));
+    });
+  }
+  private stock(policy: StandingAuthority, active = this.activeStock(policy)) {
     return policy.accounts.map(({ alias }) => {
       const available = active.filter(
         (delivery) => delivery.account === alias,
@@ -692,20 +699,12 @@ export class Autonomy {
           return;
         }
       } else {
-        const active = this.store
-          .list<Delivery>("delivery:")
-          .filter(
-            (d) =>
-              d.project === policy.project &&
-              ["scheduled", "waiting_container", "executing"].includes(
-                d.status,
-              ),
-          );
-        if (this.stock(policy).some((target) => target.deficit > 0)) {
+        const active = this.activeStock(policy);
+        if (this.stock(policy, active).some((target) => target.deficit > 0)) {
           const result = await this.beginRequest(policy, policy.authority);
           policy.job = result.id;
           policy.nextRun = this.options.now() + 1000;
-        } else policy.nextRun = Math.min(...active.map((d) => d.dueAt + 1000));
+        } else policy.nextRun = Math.min(...active.map((d) => deliveryDeadline(d, this.options.now()) + 1000));
       }
       if (currentRequest())
         this.store.put("autonomy:" + policy.project, policy);

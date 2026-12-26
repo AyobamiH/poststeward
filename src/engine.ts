@@ -1,3 +1,4 @@
+import { deliveryDeadline } from "./delivery-deadline.ts";
 import {assertSponsorRoute, assertSponsoredReadback, checkSponsoredSchedule, matchesDelivery, matchesPolicy, matchesRoute, permits, type Sponsorship} from "./sponsored.ts";
 import { checkScheduleCapacity } from "./schedule-capacity.ts";
 import { destinationLimit, automationLimit } from "./commercial.ts";
@@ -2106,13 +2107,7 @@ export class Engine {
       .filter((d) =>
         ["scheduled", "waiting_container", "executing"].includes(d.status),
       )
-      .map((d) =>
-        d.status === "scheduled"
-          ? d.dueAt
-          : d.status === "waiting_container"
-            ? d.nextCheck!
-            : d.claimUntil!,
-      );
+      .map((d) => deliveryDeadline(d, this.now()));
     times.push(
       ...this.store
         .list<Profile>("profile:")

@@ -48,13 +48,18 @@ test("sponsored capacity is atomic, isolated, revocable and cannot fund a paid p
     (await race()).filter((r) => r.status === "fulfilled").length,
     2,
   );
-  await db
-    .prepare("UPDATE sponsored_autonomy SET last_day=last_day-1,deliveries=13")
-    .run();
-  assert.equal(
-    (await race()).filter((r) => r.status === "fulfilled").length,
-    1,
-  );
+  // Move the previous day's marker only. Never seed the cumulative count.
+  for (let day = 2; day <= 7; day++) {
+    await db.prepare("UPDATE sponsored_autonomy SET last_day=last_day-1").run();
+    await checkSponsoredSchedule(env, s, Date.now(), ["account"]);
+    assert.equal((await race()).filter((r) => r.status === "fulfilled").length, 2);
+    assert.deepEqual(
+      await db.prepare("SELECT deliveries,day_used FROM sponsored_autonomy").first(),
+      { deliveries: day * 2, day_used: 2 },
+    );
+  }
+  await db.prepare("UPDATE sponsored_autonomy SET last_day=last_day-1").run();
+  assert.equal((await race()).filter((r) => r.status === "fulfilled").length, 0);
   await assert.rejects(checkSponsoredSchedule(env, s, Date.now(), ["account"]));
   await db.prepare("UPDATE grants SET revoked_at=?").bind(Date.now()).run();
   assert.equal(await currentSponsor(env, owner.workspace), null);

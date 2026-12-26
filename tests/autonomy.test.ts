@@ -482,3 +482,47 @@ test("seven simulated days replenish one at a time and never request a fifteenth
   assert.equal((await h.run("autonomy_list"))[0].windowState, "expired");
   assert.equal(h.calls.publish, 14);
 });
+
+test("supply follows publisher deadlines and keeps the earlier publisher alarm", async () => {
+  const h = await fixture();
+  await h.configure();
+  const now = h.options.now();
+  const original = h.store.get<any>("autonomy:project");
+  const row = { project: "project", account: "account", dueAt: now - 60000 };
+  for (const [status, fields, delay] of [
+    ["waiting_container", { nextCheck: now + 120000 }, 120000],
+    ["executing", { claimUntil: now + 60000 }, 60000],
+    ["scheduled", { dueAt: now + 30000 }, 30000],
+  ] as const) {
+    h.store.put("autonomy:project", original);
+    h.store.put("delivery:one", { ...row, id: "one", status, ...fields });
+    h.alarms.length = 0;
+    await h.engine.tick();
+    assert.equal(h.store.get<any>("autonomy:project").nextRun, now + delay + 1000);
+    assert.equal(Math.min(...h.alarms), now + delay);
+    assert.equal(h.calls.publish, 0);
+  }
+});
+
+test("superseded untouched stock cannot suppress supply or refund reservations", async () => {
+  const h = await fixture();
+  await h.configure();
+  const policy = h.store.get<any>("autonomy:project");
+  const row = { id: "old", project: "project", account: "account", status: "scheduled",
+    standing: { revision: policy.revision - 1 }, dueAt: h.options.now() + 900000 };
+  for (const fields of [
+    { standing: undefined }, { standing: { revision: policy.revision } },
+    { status: "executing" }, { status: "waiting_container" }, { claimId: "claim" },
+    { postId: "post" }, { partIds: ["part"] }, { phase: "publish" }, { containerId: "container" },
+  ]) {
+    h.store.put("delivery:old", { ...row, ...fields });
+    assert.equal((await h.run("autonomy_list"))[0].stock[0].available, 1);
+  }
+  h.store.put("delivery:old", row);
+  assert.equal((await h.run("autonomy_list"))[0].stock[0].deficit, 1);
+  await h.produce();
+  const [old, fresh] = h.store.list<any>("delivery:");
+  assert.deepEqual(old, row);
+  assert.ok(fresh.dueAt >= row.dueAt + 3600000);
+  assert.equal(h.calls.publish, 0);
+});
