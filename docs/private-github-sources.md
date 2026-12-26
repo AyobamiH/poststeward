@@ -72,6 +72,7 @@ Owner browser endpoints:
 - `GET /api/sources/github/status`
 - `POST /api/sources/github/start`
 - `POST /api/sources/github/unlink`
+- `POST /api/sources/github/refresh` ? use **Refresh selected repositories** on a linked installation after editing its selection in GitHub. A fresh owner session starts a new PKCE flow. The callback revalidates the installation and replaces the local list atomically. Existing access stays in place if authorisation is cancelled.
 - `GET /sources/github/setup`
 - `GET /sources/github/callback`
 

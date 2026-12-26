@@ -1028,12 +1028,31 @@ async function githubUser(token: string, send: Send) {
   return { id: data.id as number, login: data.login as string };
 }
 
+async function githubAuthorization(env: Env, state: string, verifier: string) {
+  const authorizationUrl = new URL("https://github.com/login/oauth/authorize");
+  authorizationUrl.search = new URLSearchParams({
+    client_id: requireApp(env).clientId,
+    redirect_uri: env.PUBLIC_ORIGIN + "/sources/github/callback",
+    state,
+    code_challenge: await oauth.calculatePKCECodeChallenge(verifier),
+    code_challenge_method: "S256",
+  }).toString();
+  return authorizationUrl;
+}
+
 export async function startGitHubSourceLink(
   env: Env,
   owner: OwnerAuthority,
   now = Date.now(),
+  existingInstallation?: number,
 ) {
   const config = requireApp(env);
+  if (existingInstallation !== undefined) {
+    const linked = await env.IDENTITY.prepare(
+      "SELECT 1 FROM github_installations WHERE workspace=? AND installation_id=? AND repository_selection='selected'",
+    ).bind(owner.proof.workspace, existingInstallation).first();
+    requireValue(linked, "GITHUB_INSTALLATION_NOT_LINKED", "Select an installation linked to this workspace.", 404);
+  }
   const state = oauth.generateRandomState();
   const verifier = oauth.generateRandomCodeVerifier();
   const stateHash = await digest(state);
@@ -1044,7 +1063,7 @@ export async function startGitHubSourceLink(
     .bind(now)
     .run();
   const inserted = await env.IDENTITY.prepare(
-    "INSERT INTO github_install_states(state_hash,session_hash,workspace,actor,verifier,installation_id,expires_at,created_at) SELECT ?,?,?,?,?,NULL,?,? WHERE (SELECT count(*) FROM github_install_states WHERE session_hash=? AND expires_at>?)<?",
+    "INSERT INTO github_install_states(state_hash,session_hash,workspace,actor,verifier,installation_id,expires_at,created_at) SELECT ?,?,?,?,?,?,?,? WHERE (SELECT count(*) FROM github_install_states WHERE session_hash=? AND expires_at>?)<?",
   )
     .bind(
       stateHash,
@@ -1052,6 +1071,7 @@ export async function startGitHubSourceLink(
       owner.proof.workspace,
       owner.proof.subject,
       verifier,
+      existingInstallation ?? null,
       expiresAt,
       now,
       owner.sessionHash,
@@ -1065,6 +1085,12 @@ export async function startGitHubSourceLink(
     "Too many GitHub repository connection attempts are already pending.",
     429,
   );
+  if (existingInstallation !== undefined) {
+    const authorizationUrl = await githubAuthorization(env, state, verifier);
+    return json({ installationUrl: authorizationUrl.href, expiresAt }, 200, {
+      "Set-Cookie": stateCookie(state, STATE_TTL / 1000),
+    });
+  }
   const installationUrl = new URL(
     `https://github.com/apps/${config.slug}/installations/new`,
   );
@@ -1080,7 +1106,7 @@ export async function continueGitHubSourceSetup(
   owner: OwnerAuthority,
   now = Date.now(),
 ) {
-  const config = requireApp(env);
+  requireApp(env);
   const url = new URL(request.url);
   const state = url.searchParams.get("state");
   requireValue(
@@ -1123,14 +1149,7 @@ export async function continueGitHubSourceSetup(
     "GitHub repository connection state is unavailable. Restart connection.",
     400,
   );
-  const authorizationUrl = new URL("https://github.com/login/oauth/authorize");
-  authorizationUrl.search = new URLSearchParams({
-    client_id: config.clientId,
-    redirect_uri: env.PUBLIC_ORIGIN + "/sources/github/callback",
-    state,
-    code_challenge: await oauth.calculatePKCECodeChallenge(pending.verifier),
-    code_challenge_method: "S256",
-  }).toString();
+  const authorizationUrl = await githubAuthorization(env, state, pending.verifier);
   return new Response(null, {
     status: 302,
     headers: {
