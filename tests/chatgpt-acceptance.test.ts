@@ -6,7 +6,8 @@ import {
   trialStore,
 } from "../src/owner-test.ts";
 import { runtime } from "./runtime-fixture.ts";
-import { MemoryStore } from "./helpers.ts";
+import { mcp } from "../src/mcp.ts";
+import { MemoryStore, environment, owner } from "./helpers.ts";
 import { digest } from "../src/common.ts";
 import type { Env } from "../src/types.ts";
 
@@ -72,4 +73,35 @@ test("ChatGPT acceptance isolates both queues and only narrows one redeemed gran
     .run();
   assert.equal(await shrink("b"), 0);
   await assert.rejects(narrowChatGPTGrant(env, "one", "b", until + 1, now));
+});
+
+test("cached native instructions stay valid when a trial is replaced by a distinct grant", async (t) => {
+  const { mf, db } = await runtime();
+  t.after(() => mf.dispose());
+  const discover = async (id: string, method = "initialize") => {
+    const response = await mcp(
+      new Request("https://publish.example/mcp", {
+        method: "POST",
+        headers: { Accept: "application/json, text/event-stream", "Content-Type": "application/json" },
+        body: JSON.stringify({
+          jsonrpc: "2.0", id: 1, method,
+          params: method === "initialize" ? {
+            protocolVersion: "2025-06-18", capabilities: {},
+            clientInfo: { name: "discovery", version: "1" },
+          } : {},
+        }),
+      }),
+      { ...environment, IDENTITY: db },
+      { ...owner, id, grant: id, scopes: [] },
+      async () => assert.fail("Discovery must not execute an operation"),
+    );
+    assert.equal(response.status, 200);
+    return (await response.json() as any).result;
+  };
+  const cached = await discover(nativeTestActor);
+  assert.equal(cached.instructions, (await discover("ChatGPT-" + crypto.randomUUID())).instructions);
+  assert.doesNotMatch(cached.instructions, /Stop after two|@poststeward/i);
+  const trial = await discover(nativeTestActor, "tools/list");
+  assert.equal(trial.tools.length, 7);
+  assert.ok(!trial.tools.some((tool: { name: string }) => tool.name === "autonomy_configure"));
 });

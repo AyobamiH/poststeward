@@ -124,7 +124,7 @@ export async function connectChatGPT({
     assert.equal((await token(exchange)).status, 400);
     return issued;
   };
-  const list = async (access: string) =>
+  const list = async (access: string, initialize = false) =>
     mf.dispatchFetch(resource, {
       method: "POST",
       headers: {
@@ -135,8 +135,12 @@ export async function connectChatGPT({
       body: JSON.stringify({
         jsonrpc: "2.0",
         id: 44,
-        method: "tools/list",
-        params: {},
+        method: initialize ? "initialize" : "tools/list",
+        params: initialize ? {
+          protocolVersion: "2025-06-18",
+          capabilities: {},
+          clientInfo: { name: "acceptance", version: "1" },
+        } : {},
       }),
     });
   const renew = (refresh_token: string) =>
@@ -151,6 +155,9 @@ export async function connectChatGPT({
   assert.equal((await consent(true)).status, 409, "Cannot revive revoked consent");
   query = new URLSearchParams({ ...params, state: "fresh-connection" }).toString();
   const live = await allow();
+  const init: any = await (await list(live.access_token, true)).json();
+  assert.match(init.result.instructions, /maxDailyDeliveries.*window\.maxPosts/);
+  assert.doesNotMatch(init.result.instructions, /Stop after two|@poststeward/i);
   const tools: any = await (await list(live.access_token)).json();
   const names = tools.result.tools.map((t: any) => t.name);
   assert.equal(names.length, 11);
