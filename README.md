@@ -68,7 +68,7 @@ signal while retaining cloud lease and single-executor fences. See
 
 ## Agent contract
 
-Remote agents authenticate with owner-issued, scoped, expiring, revocable Bearer tokens. HTTP and remote MCP use the same operation catalogue and workspace authority checks. OAuth-compatible MCP authorization discovery/bootstrap is **not** claimed for the current release; discovery must never mint or broaden authority.
+Supported ChatGPT clients use [OAuth with PKCE and CIMD](#chatgpt-connection). Each client must use its registered callback and obtain owner consent. Discovery alone grants no access. Other remote agents use scoped, expiring bearer tokens that the owner can revoke. HTTP and remote MCP share the same workspace authority checks. Each client sees only the operations available to it.
 
 PostSteward also installs a real local publishing runtime rather than a thin API
 wrapper. The runtime is the A–K-proven Post-Once-derived engine adopted into this
