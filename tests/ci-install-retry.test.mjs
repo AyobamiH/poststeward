@@ -188,3 +188,32 @@ test('a second complete locked install can recover missing optional binary witho
   assert.deepEqual(waits, [1000]);
   assert.match(io.get(), /POSTSTEWARD_CI_INSTALL_OK mode=npm-root attempts=2/);
 });
+
+test('installer waits for group exit before returning to its caller', { skip: process.platform !== 'linux' }, async () => {
+  for (const status of [0, 17, 0, 17]) {
+    const result = await spawnBoundedInstall('bash', ['-c',
+      'sleep 10 >/dev/null 2>&1 & echo $!; exit ' + status], { timeout: 2000 });
+    assert.equal(result.status, status);
+    const pid = Number(result.stdout.trim());
+    assert.ok(pid > 0);
+    // Do not spawn ps here. That delay can mask a still-runnable descendant.
+    try {
+      const stat = readFileSync('/proc/' + pid + '/stat', 'utf8');
+      assert.match(stat.slice(stat.lastIndexOf(') ') + 2), /^[ZX]/);
+    } catch (error) {
+      if (!['ENOENT', 'ESRCH'].includes(error.code)) throw error;
+    }
+  }
+});
+
+test('an unconfirmed cleanup cannot be retried as a transport failure', async () => {
+  const io = pipes();
+  let calls = 0;
+  const code = await runInstall('npm-root', { ...io, run: async () => {
+    calls++;
+    return { status: null, error: { code: 'INSTALL_GROUP_UNCONFIRMED' }, stderr: 'npm error code ENETUNREACH' };
+  }, sleep: async () => {} });
+  assert.equal(code, 1);
+  assert.equal(calls, 1);
+  assert.match(io.get(), /classification=installer_group_unconfirmed/);
+});

@@ -139,12 +139,32 @@ export function spawnBoundedInstall(command, args, { env = process.env, timeout 
       stopGroup('SIGTERM');
       escalation = setTimeout(() => stopGroup('SIGKILL'), 2000);
     }, timeout);
-    child.once('close', (status, signal) => {
+    child.once('close', async (status, signal) => {
       clearTimeout(watchdog);
       if (escalation) clearTimeout(escalation);
       // Fence descendants even if the parent exits zero; no background
       // installer may outlive this attempt or overlap a later CI phase.
       stopGroup('SIGKILL');
+      // Signal delivery is asynchronous. Probe only this attempt's process
+      // group and never re-signal a group whose numeric ID could be reused.
+      if (child.pid) {
+        const deadline = performance.now() + 2000;
+        for (;;) {
+          try { process.kill(-child.pid, 0); }
+          catch (failure) {
+            if (failure.code === 'ESRCH') break;
+            error = failure;
+          }
+          if (error || performance.now() >= deadline) {
+            resolve({ status: null, signal, stdout, stderr,
+              error: Object.assign(new Error('Cannot confirm installer process group exit'), {
+                code: 'INSTALL_GROUP_UNCONFIRMED'
+              }) });
+            return;
+          }
+          await delay(10);
+        }
+      }
       resolve({ status: timedOut ? null : status, signal, stdout, stderr,
         error: timedOut ? Object.assign(new Error('CI installer deadline exceeded'), { code: 'ETIMEDOUT' }) : error });
     });
@@ -188,6 +208,11 @@ export async function runInstall(mode, {
     });
     stdout.write(String(result.stdout || ''));
     stderr.write(String(result.stderr || ''));
+    if (result.error?.code === 'INSTALL_GROUP_UNCONFIRMED') {
+      stderr.write('POSTSTEWARD_CI_INSTALL_FAILED mode=' + mode + ' attempts=' + attempt +
+        ' classification=installer_group_unconfirmed\n');
+      return 1;
+    }
     if (result.status === 0) {
       if (beforeLock && createHash('sha256').update(readFileSync(lockPath)).digest('hex') !== beforeLock) {
         stderr.write('POSTSTEWARD_CI_INSTALL_FAILED mode=' + mode +
