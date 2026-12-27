@@ -63,18 +63,21 @@ export function recoveryPolicy(config, env, phase) {
   const c = config?.vars || {};
   const bps = Number(c.ADVANCED_CANARY_BPS);
   const active = phase === "active";
+  const scoped = active && env.POSTSTEWARD_ADVANCED_ROLLOUT_REQUEST === "start_workspace" &&
+    c.ADVANCED_ROLLOUT_MODE === "workspace" && bps === 0 && c.STRIPE_SANDBOX_GBP === "true" &&
+    c.STRIPE_SANDBOX_ENABLED === "true" && !!c.STAGING_WORKSPACE_SCOPE;
   demand(["active", "stopped"].includes(phase) &&
     env.DEPLOY_ENV === "staging" && config.name === "poststeward-staging" &&
     c.DEPLOY_ENV === "staging" && c.RELEASE_SHA === env.GITHUB_SHA &&
     typeof env.POSTSTEWARD_CONFIGURED_ORIGIN === "string" && env.POSTSTEWARD_CONFIGURED_ORIGIN.length > 0 &&
     c.PUBLIC_ORIGIN === env.POSTSTEWARD_CONFIGURED_ORIGIN && (!env.APP_ORIGIN || c.PUBLIC_ORIGIN === env.APP_ORIGIN) &&
     c.SIGNUP_MODE === "restricted" && c.ADVANCED_ENABLED === String(active) &&
-    c.ADVANCED_ROLLOUT_MODE === (active ? "canary" : "disabled") &&
+    (scoped || (c.ADVANCED_ROLLOUT_MODE === (active ? "canary" : "disabled") &&
     (active ? [100, 500, 1000].includes(bps) &&
-      env.POSTSTEWARD_ADVANCED_ROLLOUT_REQUEST === "start_" + bps + "bps" : c.ADVANCED_CANARY_BPS === "0"),
+      env.POSTSTEWARD_ADVANCED_ROLLOUT_REQUEST === "start_" + bps + "bps" : c.ADVANCED_CANARY_BPS === "0"))),
     "Recovery must retain the reviewed exact restricted staging identity and bounded rollout.");
   return { environment: "staging", release: c.RELEASE_SHA, signup: "restricted",
-    enabled: active, mode: active ? "canary" : "disabled", bps };
+    enabled: active, mode: scoped ? "workspace" : active ? "canary" : "disabled", bps };
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {

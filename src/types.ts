@@ -204,7 +204,8 @@ export interface Env {
   OPERATIONAL_ALERT_WEBHOOK_URL?: string;
   OPERATIONAL_ALERT_WEBHOOK_TOKEN?: string;
   ADVANCED_ENABLED: string;
-  ADVANCED_ROLLOUT_MODE?: "disabled" | "canary" | "global";
+  ADVANCED_ROLLOUT_MODE?: "disabled" | "canary" | "global" | "workspace";
+  STAGING_WORKSPACE_SCOPE?: string;
   ADVANCED_CANARY_BPS?: string;
   ADVANCED_CANARY_SEED?: string;
   MPP_ENABLED: string;

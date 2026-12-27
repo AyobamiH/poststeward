@@ -116,6 +116,15 @@ export async function recordCanaryBoundary(env = process.env, sendQuery = query,
   demand(/^[a-f0-9-]{36}$/.test(databaseId), "D1_ID is required.");
   demand(token.length >= 20, "CLOUDFLARE_API_TOKEN is required.");
   const config = JSON.parse(readFileSync("wrangler.jsonc", "utf8"));
+  if (config.vars?.ADVANCED_ROLLOUT_MODE === "workspace") {
+    // This rollout must never be counted as a random cohort in SLO data.
+    const policy = recoveryPolicy(config, env, "active");
+    await verifyServingPolicy(config.vars.PUBLIC_ORIGIN, policy, send);
+    const rows = await sendQuery(accountId, databaseId, token,
+      "SELECT id FROM advanced_canary_runs WHERE stopped_at IS NULL LIMIT 1", []);
+    demand(rows.length === 0, "Close the prior percentage cohort first.");
+    return {state:"workspace",release:policy.release};
+  }
   const boundary = canaryBoundaryFromConfig(config);
 
   if (boundary.state === "stopped") {

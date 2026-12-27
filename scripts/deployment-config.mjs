@@ -205,6 +205,7 @@ export function buildConfiguration(base, env) {
     X_ALLOWANCE_MICROS: env.X_ALLOWANCE_MICROS || "",
     ADVANCED_ENABLED: advanced.enabled,
     ADVANCED_ROLLOUT_MODE: advanced.mode,
+    ...(advanced.mode === "workspace" ? { STAGING_WORKSPACE_SCOPE: env.STAGING_WORKSPACE_SCOPE || "" } : {}),
     ADVANCED_CANARY_BPS: advanced.bps,
     ADVANCED_CANARY_SEED: advanced.seed,
     MPP_ENABLED: "false",
@@ -329,7 +330,7 @@ export function validateConfiguration(c) {
   const canarySeed = c.vars.ADVANCED_CANARY_SEED || "";
   demand(
     ["true", "false"].includes(c.vars.ADVANCED_ENABLED) &&
-      ["disabled", "canary", "global"].includes(rolloutMode) &&
+      ["disabled", "canary", "global", "workspace"].includes(rolloutMode) &&
       Number.isInteger(canaryBps) &&
       canaryBps >= 0 &&
       canaryBps <= 10000 &&
@@ -338,6 +339,14 @@ export function validateConfiguration(c) {
       !/[\s\x00-\x1f]/.test(canarySeed),
     "Advanced rollout configuration is invalid.",
   );
+  const scope = /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}:([0-9]{13})$/.exec(c.vars.STAGING_WORKSPACE_SCOPE || "");
+  const scoped = rolloutMode === "workspace" && advancedEnabled && environment === "staging" &&
+    c.vars.SIGNUP_MODE === "restricted" && c.vars.STRIPE_SANDBOX_ENABLED === "true" &&
+    c.vars.STRIPE_SANDBOX_GBP === "true" && c.vars.COMMERCIAL_CONTROLS === "enforced" &&
+    canaryBps === 0 && !canarySeed && scope && Number(scope[1]) > Date.now() &&
+    Number(scope[1]) <= Date.now() + 6 * 3600000;
+  demand(scoped || (!c.vars.STAGING_WORKSPACE_SCOPE && rolloutMode !== "workspace"),
+    "Workspace rollout requires exactly one restricted GBP sandbox workspace for at most six hours.");
   if (!advancedEnabled)
     demand(
       rolloutMode === "disabled" && canaryBps === 0,
@@ -345,7 +354,7 @@ export function validateConfiguration(c) {
     );
   else
     demand(
-      (environment === "production" && rolloutMode === "global" && canaryBps === 0 && c.workers_dev === false) ||
+      scoped || (environment === "production" && rolloutMode === "global" && canaryBps === 0 && c.workers_dev === false) ||
       (environment === "staging" &&
         rolloutMode === "canary" &&
         canaryBps >= 1 &&
@@ -357,8 +366,8 @@ export function validateConfiguration(c) {
   demand(["true","false"].includes(c.vars.STRIPE_SANDBOX_GBP || "false") &&
     (c.vars.STRIPE_SANDBOX_GBP !== "true" ||
       (environment === "staging" && c.vars.STRIPE_SANDBOX_ENABLED === "true" &&
-        c.vars.SIGNUP_MODE === "restricted" && c.vars.ADVANCED_ENABLED === "false")),
-    "GBP sandbox requires restricted test-only staging with automation off.");
+        c.vars.SIGNUP_MODE === "restricted" && (c.vars.ADVANCED_ENABLED === "false" || scoped))),
+    "GBP sandbox requires restricted staging with automation off or one expiring workspace.");
   if(c.vars.STRIPE_SANDBOX_GBP==="true" || c.vars.PROFESSIONAL_PRICE_ID || c.vars.PROFESSIONAL_PRICE_AMOUNT_PENCE) {
     demand((environment==="production" || c.vars.STRIPE_SANDBOX_GBP==="true") &&
       /^[1-9][0-9]{0,6}$/.test(price) && /^[1-9][0-9]{0,6}$/.test(c.vars.PROFESSIONAL_PRICE_AMOUNT_PENCE || "") &&

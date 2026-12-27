@@ -5,6 +5,7 @@ const requests = Object.freeze({
   environment: null,
   enable_production: null,
   public_free: null,
+  start_workspace: null,
   start_100bps: 100,
   start_500bps: 500,
   start_1000bps: 1000,
@@ -67,6 +68,15 @@ export function resolveAdvancedRolloutRequest(request, env = process.env) {
     "Advanced rollout changes require AyobamiH on reviewed main.",
   );
 
+  if (selected === "start_workspace") {
+    demand(env.GITHUB_EVENT_NAME === "workflow_dispatch" &&
+      env.GITHUB_WORKFLOW_REF === "AyobamiH/poststeward/.github/workflows/staging-advanced-canary.yml@refs/heads/main" &&
+      env.SIGNUP_MODE === "restricted" && env.STRIPE_SANDBOX_GBP === "true" &&
+      env.STRIPE_SANDBOX_ENABLED === "true" && env.STAGING_WORKSPACE_SCOPE,
+      "Workspace rollout requires a restricted, reviewed staging dispatch.");
+    return { request: selected, ADVANCED_ENABLED: "true", ADVANCED_ROLLOUT_MODE: "workspace",
+      ADVANCED_CANARY_BPS: "0", ADVANCED_CANARY_SEED: "" };
+  }
   if (selected === "stop")
     return {
       request: selected,

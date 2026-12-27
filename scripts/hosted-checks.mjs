@@ -186,7 +186,7 @@ export async function verifyHosted(c, { send = fetch, sleep = delay } = {}) {
         b.access?.publicSignup === (c.vars.SIGNUP_MODE === "public") &&
         b.payments?.sandboxEnabled ===
           (c.vars.STRIPE_SANDBOX_ENABLED === "true" &&
-            !expectedAdvanced.enabled) &&
+            (!expectedAdvanced.enabled || expectedAdvanced.mode === "workspace")) &&
         b.payments?.advancedEnabled === expectedAdvanced.enabled &&
         b.payments?.mppEnabled === false &&
         b.runtimeCapabilities?.policies?.advancedEnabled ===

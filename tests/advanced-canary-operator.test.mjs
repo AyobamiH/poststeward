@@ -153,3 +153,17 @@ test("workflow has no global option and routes start-stop through the reviewed d
   assert.ok(resolveAt >= 0 && configureAt > resolveAt);
   assert.match(deploy, /node scripts\/advanced-rollout-request\.mjs/);
 });
+
+test("single workspace requires the staging workflow and supports a normal stop", () => {
+  const env = {...reviewed, GITHUB_EVENT_NAME:"workflow_dispatch",
+    GITHUB_WORKFLOW_REF:"AyobamiH/poststeward/.github/workflows/staging-advanced-canary.yml@refs/heads/main",
+    SIGNUP_MODE:"restricted", STRIPE_SANDBOX_ENABLED:"true", STRIPE_SANDBOX_GBP:"true",
+    STAGING_WORKSPACE_SCOPE:"00000000-0000-4000-8000-000000000001:"+(Date.now()+3600000)};
+  const active = resolveAdvancedRolloutRequest("start_workspace",env);
+  assert.equal(active.ADVANCED_ROLLOUT_MODE,"workspace");
+  assert.equal(active.ADVANCED_CANARY_SEED,"");
+  for (const change of [{GITHUB_EVENT_NAME:"push"},{GITHUB_WORKFLOW_REF:""},
+    {SIGNUP_MODE:"public"},{DEPLOY_ENV:"production"},{STAGING_WORKSPACE_SCOPE:""}])
+    assert.throws(()=>resolveAdvancedRolloutRequest("start_workspace",{...env,...change}));
+  assert.equal(resolveAdvancedRolloutRequest("stop",{...env,...active}).ADVANCED_ENABLED,"false");
+});

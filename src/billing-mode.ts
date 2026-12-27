@@ -1,3 +1,4 @@
+import { scopedWorkspace } from "./advanced-rollout.ts";
 import type { Env } from "./types.ts";
 
 export function stripeCredentialAllowed(env: Env) {
@@ -12,7 +13,7 @@ export function stripeCredentialAllowed(env: Env) {
 export function sandboxBillingEnabled(env: Env) {
   return env.STRIPE_SANDBOX_ENABLED === "true" &&
     env.DEPLOY_ENV === "staging" && env.SIGNUP_MODE === "restricted" &&
-    env.ADVANCED_ENABLED === "false" && env.MPP_ENABLED === "false" &&
+    (env.ADVANCED_ENABLED === "false" || !!scopedWorkspace(env)) && env.MPP_ENABLED === "false" &&
     stripeCredentialAllowed(env) &&
     Boolean(env.STRIPE_PRICE_ID && env.STRIPE_WEBHOOK_SECRET);
 }

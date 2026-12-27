@@ -97,3 +97,21 @@ test("global mode exists in runtime semantics but remains a deployment-policy co
     true,
   );
 });
+
+test("only the named staging workspace can execute before expiry", () => {
+  const scoped = env({
+    ADVANCED_ENABLED:"true", ADVANCED_ROLLOUT_MODE:"workspace", DEPLOY_ENV:"staging",
+    SIGNUP_MODE:"restricted", STRIPE_SANDBOX_ENABLED:"true", STRIPE_SANDBOX_GBP:"true",
+    MPP_ENABLED:"false", COMMERCIAL_CONTROLS:"enforced",
+    STAGING_WORKSPACE_SCOPE:workspace + ":" + (Date.now()+3600000)
+  });
+  assert.equal(advancedRolloutDecision(scoped,workspace).eligible,true);
+  assert.equal(advancedRolloutDecision(scoped,workspace.slice(0,-1)+"2").eligible,false);
+  for(const change of [{ADVANCED_ENABLED:"false"},{ADVANCED_ROLLOUT_MODE:"global"},
+    {DEPLOY_ENV:"production"},{SIGNUP_MODE:"public"},{ADVANCED_CANARY_BPS:"100"},
+    {MPP_ENABLED:"true"},{STRIPE_SANDBOX_ENABLED:"false"},{STRIPE_SANDBOX_GBP:"false"},
+    {STAGING_WORKSPACE_SCOPE:workspace+":"+Date.now()},
+    {STAGING_WORKSPACE_SCOPE:workspace+":"+(Date.now()+7*3600000)},
+    {STAGING_WORKSPACE_SCOPE:scoped.STAGING_WORKSPACE_SCOPE+","+workspace}])
+    assert.equal(advancedRolloutDecision({...scoped,...change},workspace).eligible,false);
+});

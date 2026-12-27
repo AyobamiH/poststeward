@@ -1,6 +1,6 @@
 import type { Env } from "./types.ts";
 
-export type AdvancedRolloutMode = "disabled" | "canary" | "global";
+export type AdvancedRolloutMode = "disabled" | "canary" | "global" | "workspace";
 
 export interface AdvancedRolloutDecision {
   masterEnabled: boolean;
@@ -23,7 +23,7 @@ export function advancedCanaryBucket(workspace: string, seed: string) {
 }
 
 function mode(env: Env): AdvancedRolloutMode {
-  return ["disabled", "canary", "global"].includes(
+  return ["disabled", "canary", "global", "workspace"].includes(
     env.ADVANCED_ROLLOUT_MODE || "disabled",
   )
     ? (env.ADVANCED_ROLLOUT_MODE as AdvancedRolloutMode)
@@ -33,6 +33,18 @@ function mode(env: Env): AdvancedRolloutMode {
 function canaryBps(env: Env) {
   const value = Number(env.ADVANCED_CANARY_BPS || "0");
   return Number.isInteger(value) && value >= 0 && value <= 10000 ? value : 0;
+}
+
+// A temporary, single-workspace release is separate from percentage cohorts.
+// The normal paid entitlement, grant and provider checks still apply.
+export function scopedWorkspace(env: Env, now = Date.now()) {
+  const scope = /^([a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}):([0-9]{13})$/.exec(env.STAGING_WORKSPACE_SCOPE || "");
+  if (!scope || env.ADVANCED_CANARY_SEED || env.DEPLOY_ENV !== "staging" || env.SIGNUP_MODE !== "restricted" ||
+      env.STRIPE_SANDBOX_ENABLED !== "true" || env.STRIPE_SANDBOX_GBP !== "true" ||
+      env.MPP_ENABLED !== "false" || env.COMMERCIAL_CONTROLS !== "enforced" ||
+      env.ADVANCED_ROLLOUT_MODE !== "workspace" || env.ADVANCED_CANARY_BPS !== "0" ||
+      Number(scope[2]) <= now || Number(scope[2]) > now + 6 * 3600000) return;
+  return scope[1];
 }
 
 export function advancedRolloutDecision(
@@ -51,6 +63,9 @@ export function advancedRolloutDecision(
       eligible: false,
     };
 
+  if (rolloutMode === "workspace" || env.STAGING_WORKSPACE_SCOPE)
+    return { masterEnabled, mode: rolloutMode, canaryBps: bps,
+      eligible: scopedWorkspace(env) === workspace && !!workspace };
   if (rolloutMode === "global")
     return {
       masterEnabled,
