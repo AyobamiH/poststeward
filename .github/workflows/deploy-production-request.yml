@@ -16,6 +16,7 @@ run-name: Deploy production revision ${{ github.sha }}
 # Deployment request: 2026-12-20-verified-receipts-and-repository-evidence
 # Deployment request: 2026-12-26-refresh-selected-github-repositories
 # Deployment request: 2026-12-26-native-grant-discovery
+# Deployment request: 2026-12-27-idle-subscription-recovery
 on:
   push:
     branches: [main]

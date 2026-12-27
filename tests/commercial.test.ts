@@ -1143,3 +1143,30 @@ test("invoice lineage lookup uses the additive non-unique index", async (t) => {
     plan.some((r) => r.detail.includes("service_charges_invoice_lookup")),
   );
 });
+
+test("idle recovery requests a wake without refreshing or reinstating paid capacity", async () => {
+  const {recoverIdleSubscriptions} = await import("../src/billing.ts");
+  const {mf,db} = await runtime();
+  try {
+    const calls: string[] = [];
+    const local = env(db);
+    local.WORKSPACES = {
+      idFromName:(name:string)=>name,
+      get:(name:string)=>({fetch:async(url:string)=>{
+        assert.equal(url,"https://workspace.internal/billing/wake");
+        calls.push(name);
+        return new Response(null,{status:204});
+      }}),
+    } as unknown as Env["WORKSPACES"];
+    await period(db);
+    await recoverIdleSubscriptions(local);
+    assert.deepEqual(calls,[]);
+    await db.prepare("UPDATE service_periods SET checked=checked-9000000").run();
+    await recoverIdleSubscriptions(local);
+    assert.deepEqual(calls,[w]);
+    await assert.rejects(meter(local,w,"requests"));
+    await revokeCharge(db,charge.id);
+    await recoverIdleSubscriptions(local);
+    assert.deepEqual(calls,[w]);
+  } finally {await mf.dispose();}
+});

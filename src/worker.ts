@@ -13,7 +13,7 @@ import {
 } from "./auth.ts";
 import {enforced,meter,spending} from "./commercial.ts";
 import {checkoutAllowance,offer,closeStoppedOrder} from "./allowance.ts";
-import { Billing, billingLifecycle, stripeWebhook } from "./billing.ts";
+import { Billing, billingLifecycle, stripeWebhook, subscriptionWake, recoverIdleSubscriptions } from "./billing.ts";
 import {
   digest,
   errorResponse,
@@ -413,6 +413,9 @@ export class Workspace extends DurableObject<Env> {
     if (!workspace || !current()) return;
     const executor = await executorStatus(this.env.IDENTITY, workspace);
     if (!current()) return;
+    const refresh = subscriptionWake(this.store);
+    if (refresh !== undefined) await this.wake(refresh);
+    if (!current()) return;
     if (executor.executorMode === "hosted") await engine.scheduleNext();
     if (!current()) return;
     const nextOAuth = oauth.nextWake();
@@ -528,7 +531,7 @@ export class Workspace extends DurableObject<Env> {
       // It intentionally has no user Actor envelope, so preserve the original
       // actorless internal reconciliation contract. A quarantined event stays
       // incomplete in D1 and receives non-2xx so Stripe can retry it later.
-      if (path === "/billing/reconcile") {
+      if (path === "/billing/reconcile" || path === "/billing/wake") {
         const current = billingLifecycle(this.store);
         const control = await workspaceQuarantined(
           this.env.IDENTITY,
@@ -545,6 +548,12 @@ export class Workspace extends DurableObject<Env> {
             },
             503,
           );
+        if (path === "/billing/wake") {
+          const eligible = this.store.get("workspace") === data.workspace &&
+            subscriptionWake(this.store) !== undefined;
+          if (eligible) await this.wake(Date.now() + 60000);
+          return json({ eligible });
+        }
         const { engine, billing, oauth } = this.services(data.workspace);
         const active = billingLifecycle(this.store);
         await billing.reconcile();
@@ -1094,7 +1103,14 @@ export class Workspace extends DurableObject<Env> {
       if (current()) await engine.preparation.tick();
     } finally {
       if (current()) await this.ctx.storage.deleteAlarm();
-      if (current()) await this.schedule(engine, oauth);
+      try {
+        if (current()) await this.schedule(engine, oauth);
+      } catch (error) {
+        // Deleting an alarm cancels platform retries. Preserve any earlier
+        // delivery deadline and restore the watchdog on rescheduling failure.
+        if (current()) await this.wake(Date.now() + 60000);
+        throw error;
+      }
       for (const native of [false,true]) if (current() && trialActive(this.store,native)) {
         try {
           await ownerTest(this.store, this.env, workspace, { billing, wake: (at) => this.wake(at) },undefined,native);
@@ -2175,6 +2191,7 @@ async function route(
 export default {
   async scheduled(_controller: ScheduledController, env: Env) {
     await expireIdentity(env);
+    await recoverIdleSubscriptions(env);
   },
   async fetch(request: Request, env: Env, ctx: ExecutionContext) {
     const requestId = crypto.randomUUID();
