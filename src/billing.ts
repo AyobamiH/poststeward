@@ -1152,3 +1152,29 @@ export async function stripeWebhook(
     .run();
   return json({ received: true });
 }
+
+// Previously idle subscriptions may have no alarm at all. The hourly sweep
+// only requests a wake. Only normal Stripe reconciliation can refresh capacity.
+export async function recoverIdleSubscriptions(env: Env) {
+  if (!enforced(env) || !billingConfigured(env)) return;
+  const now = Date.now();
+  const rows = await env.IDENTITY.prepare(`
+    SELECT DISTINCT p.workspace FROM service_periods p
+    WHERE p.starts<=?1 AND p.ends>?1 AND p.revoked IS NULL AND p.checked<=?2
+    AND NOT EXISTS (SELECT 1 FROM workspace_deletions d WHERE d.workspace=p.workspace)
+    AND NOT EXISTS (SELECT 1 FROM workspace_controls c WHERE c.workspace=p.workspace AND c.publishing_quarantined=1)
+    AND (SELECT COUNT(*) FROM service_charges s WHERE s.invoice=p.invoice)=1
+    AND NOT EXISTS (SELECT 1 FROM service_charges s JOIN payment_blocks b USING(charge) WHERE s.invoice=p.invoice)
+    ORDER BY random() LIMIT 8`).bind(now, now - 90 * 60000).all<{workspace:string}>();
+  for (const {workspace} of rows.results) {
+    try {
+      const response = await env.WORKSPACES.get(env.WORKSPACES.idFromName(workspace))
+        .fetch("https://workspace.internal/billing/wake", {
+          method: "POST", body: JSON.stringify({ workspace }),
+        });
+      if (!response.ok) throw Error("Wake rejected");
+    } catch {
+      console.warn("billing_wake_deferred");
+    }
+  }
+}
