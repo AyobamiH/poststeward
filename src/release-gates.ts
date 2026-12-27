@@ -1,3 +1,4 @@
+import { scopedWorkspace } from "./advanced-rollout.ts";
 import type { Env } from "./types.ts";
 
 export type ReleaseGateState =
@@ -294,7 +295,7 @@ export function releaseGateMap() {
 }
 
 function rolloutMode(env: Env) {
-  return ["disabled", "canary", "global"].includes(
+  return ["disabled", "canary", "global", "workspace"].includes(
     env.ADVANCED_ROLLOUT_MODE || "disabled",
   )
     ? env.ADVANCED_ROLLOUT_MODE || "disabled"
@@ -387,6 +388,8 @@ export function releasePolicyViolations(env: Env) {
   if (!advanced) {
     if (mode !== "disabled" || bps !== 0)
       violations.push("advanced_disabled_policy_drift");
+  } else if (mode === "workspace") {
+    if (!scopedWorkspace(env)) violations.push("advanced_workspace_policy_invalid");
   } else if (mode === "global") {
     if (env.DEPLOY_ENV !== "production" || bps !== 0) violations.push("advanced_global_policy_invalid");
     if (!reviewedGateAccepted("advanced_rollout"))

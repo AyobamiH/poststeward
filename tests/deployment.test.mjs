@@ -456,3 +456,19 @@ test("only staging deploy and rollback steps can receive extra invitations", () 
   assert.ok(steps[1].includes("id: recovery_deploy"));
   for (const step of steps) assert.ok(step.includes(entry));
 });
+
+test("GBP staging scope is bounded and removed on stop", () => {
+  const e = {...environment,SIGNUP_MODE:"restricted",ADVANCED_ENABLED:"true",
+    ADVANCED_ROLLOUT_MODE:"workspace",ADVANCED_CANARY_BPS:"0",STRIPE_SANDBOX_ENABLED:"true",
+    STRIPE_SANDBOX_GBP:"true",STRIPE_SANDBOX_PRICE_ID:"price_auto",ADVANCED_PRICE_AMOUNT_PENCE:"2900",
+    PROFESSIONAL_PRICE_ID:"price_pro",PROFESSIONAL_PRICE_AMOUNT_PENCE:"1200",
+    STAGING_WORKSPACE_SCOPE:"00000000-0000-4000-8000-000000000001:"+(Date.now()+3600000)};
+  const config = buildConfiguration(base,e);
+  validateConfiguration(config);
+  assert.equal(config.vars.STAGING_WORKSPACE_SCOPE,e.STAGING_WORKSPACE_SCOPE);
+  for(const scope of ["","invalid",e.STAGING_WORKSPACE_SCOPE.slice(0,37)+Date.now()])
+    assert.throws(()=>buildConfiguration(base,{...e,STAGING_WORKSPACE_SCOPE:scope}));
+  assert.throws(()=>buildConfiguration(base,{...e,DEPLOY_ENV:"production"}));
+  const stopped = buildConfiguration(base,{...e,ADVANCED_ENABLED:"false",ADVANCED_ROLLOUT_MODE:"disabled"});
+  assert.equal(stopped.vars.STAGING_WORKSPACE_SCOPE,undefined);
+});
