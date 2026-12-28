@@ -179,6 +179,7 @@ for (const native of [false,true]) test(
       {
         OIDC_ISSUER:"https://accounts.google.com",
         DEPLOY_ENV: "staging",
+        RELEASE_SHA: "a".repeat(40),
         ADVANCED_ENABLED: "true",
         ADVANCED_ROLLOUT_MODE: "global",
         COMMERCIAL_CONTROLS: "enforced",
@@ -506,6 +507,11 @@ for (const native of [false,true]) test(
       JSON.stringify(receipts),
     );
     assert.equal(receipts[0].approval, undefined);
+    assert.equal(receipts[0].actor, undefined);
+    const attribution = await db.prepare("SELECT activation_role, length(activation_proof) AS proof, activation_invoice FROM external_effects WHERE delivery_id=? AND post_id=?").bind(receipts[0].id,posts[0].id).first();
+    assert.equal(attribution?.activation_role,"external_producer");
+    assert.equal(attribution?.proof,64);
+    assert.ok(attribution?.activation_invoice);
     assert.equal(posts.length, 1);
     assert.equal(posts[0].text, copy);
     assert.equal(

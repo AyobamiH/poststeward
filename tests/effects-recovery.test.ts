@@ -1,3 +1,4 @@
+import { readFileSync } from "node:fs";
 import assert from "node:assert/strict";
 import test from "node:test";
 import { Fault } from "../src/common.ts";
@@ -557,4 +558,122 @@ test("a late read cannot erase verified D1 evidence or replace its permalink", a
   assert.equal((await initial).verified, false);
   assert.deepEqual(await read(), recovered);
   assert.equal(reads, 2);
+});
+
+test("commercial activation needs exact paid, scoped, verified evidence at the original fence", async () => {
+  const { mf, db } = await runtime();
+  try {
+    const workspace = "workspace-a",
+      now = Date.now(),
+      release = "a".repeat(40);
+    const run = (sql: string, ...values: (string | number)[]) =>
+      db
+        .prepare(sql)
+        .bind(...values)
+        .run();
+    await run(
+      "INSERT INTO service_periods VALUES('invoice',?,'sub','customer','professional',?,?,NULL,?)",
+      workspace,
+      now - 10000,
+      now + 100000,
+      now,
+    );
+    await run("INSERT INTO service_charges VALUES('charge','invoice')");
+    await run(
+      "INSERT INTO workspace_admissions VALUES(?,?,'public')",
+      workspace,
+      now,
+    );
+    await run("INSERT INTO principals VALUES('owner',?,?)", workspace, now);
+    await run(
+      "INSERT INTO grants VALUES('key',?,'agent',?, ?,NULL)",
+      workspace,
+      JSON.stringify(["publish"]),
+      now + 100000,
+    );
+    const report = async () => {
+      const rows = await db
+        .prepare(readFileSync("scripts/commercial-activation.sql", "utf8"))
+        .all<any>();
+      return rows.results.find((row) => row.plan === "professional");
+    };
+    const ledger = new EffectLedgerProviders(
+      provider(),
+      db,
+      workspace,
+      Date.now,
+      { release },
+    );
+    let seq = 0;
+    const request = () => {
+      const d = delivery(String(++seq), seq.toString(16).padStart(64, "0"));
+      d.actor = {
+        workspace,
+        id: "agent",
+        grant: "key",
+        scopes: ["publish"],
+        deliveryScope: "publish",
+      };
+      return d;
+    };
+    const deliver = async (d: Delivery, via = ledger) => {
+      d.postId = (await via.publish(d, credential)).id;
+      await via.verify(d, credential);
+    };
+    const owner = request();
+    owner.actor = {
+      workspace,
+      id: "owner",
+      scopes: ["admin"],
+      deliveryScope: "publish",
+    };
+    await deliver(owner);
+    await deliver(
+      request(),
+      new EffectLedgerProviders(provider(), db, workspace, Date.now, {
+        release,
+        sponsored: true,
+      }),
+    );
+    assert.equal((await report()).owner_verified, 1);
+    assert.equal((await report()).unknown_verified, 0);
+    for (const patch of [
+      { id: "other" },
+      { grant: "other" },
+      { workspace: "other" },
+      { deliveryScope: undefined },
+      { scopes: ["schedule"] as const, deliveryScope: "schedule" as const },
+    ]) {
+      const d = request();
+      Object.assign(d.actor, patch);
+      await deliver(d);
+    }
+    await run("UPDATE grants SET expires_at=?", now - 1);
+    await deliver(request());
+    await run("UPDATE grants SET expires_at=?", now + 100000);
+    assert.equal((await report()).agent_verified, 0);
+    assert.equal((await report()).unknown_verified, 1);
+    const d = request();
+    d.postId = (await ledger.publish(d, credential)).id;
+    assert.equal((await report()).awaiting_readback, 1);
+    assert.equal((await report()).agent_verified, 0);
+    await run("UPDATE grants SET revoked_at=?", Date.now());
+    await deliver(request());
+    assert.equal((await report()).agent_verified, 0);
+    await ledger.publish({ ...d, actor: owner.actor }, credential);
+    await ledger.verify(d, credential);
+    assert.equal((await report()).public_agent_verified, 1);
+    assert.equal((await report()).standing_producer_verified, 0);
+    await run(
+      "UPDATE service_periods SET ends=(SELECT published_at FROM external_effects WHERE delivery_id=?)",
+      d.id,
+    );
+    assert.equal((await report()).agent_verified, 0);
+    await run("UPDATE service_periods SET ends=?", now + 100000);
+    await run("INSERT INTO payment_blocks VALUES('charge',?)", Date.now());
+    assert.equal((await report()).paid_workspaces, 0);
+    assert.equal((await report()).agent_verified, 0);
+  } finally {
+    await mf.dispose();
+  }
 });

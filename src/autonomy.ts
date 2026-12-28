@@ -690,7 +690,11 @@ export class Autonomy {
             "No authorised daily slot exists in the bounded allocation horizon.",
             409,
           );
-          await this.options.reserve(campaign.id, at, policy.authority, {
+          await this.options.reserve(campaign.id, at, {
+            ...policy.authority,
+            deliveryScope: "automation",
+            ...(job.producer === "external_agent" ? { deliveryProducer: job.actor } : {}),
+          }, {
             revision,
             preparation: job.id,
             digest: result.digest!,

@@ -340,12 +340,15 @@ export class Workspace extends DurableObject<Env> {
       baseProviders,
       this.env.IDENTITY,
       workspace,
+      Date.now,
+      { release: this.env.RELEASE_SHA },
     );
     const authorized = (actor: Actor) => isAuthorized(actor, this.env);
     const engine = new Engine(this.store, this.env, providers, {
       sponsor,
       sponsoredProviders: scopedProviders
-        ? new EffectLedgerProviders(scopedProviders, this.env.IDENTITY, workspace)
+        ? new EffectLedgerProviders(scopedProviders, this.env.IDENTITY, workspace, Date.now,
+            { release: this.env.RELEASE_SHA, sponsored: true })
         : undefined,
       wake: (at) => this.wake(at),
       authorized,
