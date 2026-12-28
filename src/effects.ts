@@ -1,3 +1,5 @@
+import { activationCandidate, type ActivationContext } from "./activation.ts";
+import { currentPeriod } from "./commercial.ts";
 import { Fault, requireValue, digest } from "./common.ts";
 import type {
   Credential,
@@ -202,6 +204,7 @@ export class EffectLedgerProviders implements ProviderAPI {
     private db: D1Database,
     private workspace: string,
     private now: () => number = Date.now,
+    private activation: ActivationContext = {},
   ) {}
 
   identity(
@@ -371,7 +374,23 @@ export class EffectLedgerProviders implements ProviderAPI {
     const now = this.now();
     const inserted = await this.db
       .prepare(
-        "INSERT INTO external_effects(workspace,fingerprint,delivery_id,provider,text_digest,binding_digest,status,claim_id,created_at,updated_at,published_at) SELECT ?,?,?,?,?,?,'intent',?,?,?,NULL WHERE COALESCE((SELECT publishing_quarantined FROM workspace_controls WHERE workspace=?),0)=0 AND NOT EXISTS (SELECT 1 FROM workspace_deletions WHERE workspace=?) AND NOT EXISTS (SELECT 1 FROM workspace_recovery_plans WHERE workspace=? AND state IN ('prepared','armed')) ON CONFLICT(workspace,fingerprint) DO NOTHING",
+        `INSERT INTO external_effects(workspace,fingerprint,delivery_id,provider,text_digest,binding_digest,status,claim_id,created_at,updated_at,published_at,
+          activation_invoice,activation_release,activation_role,activation_proof)
+        SELECT ?,?,?,?,?,?,'intent',?,?,?,NULL,
+          CASE WHEN ?14 IS NOT 'sponsored' THEN (SELECT invoice FROM (${currentPeriod})) END,
+          ?13, CASE WHEN ?14='owner' AND NOT EXISTS (
+            SELECT 1 FROM principals WHERE workspace=?1 AND subject=?15
+          ) THEN NULL ELSE ?14 END,
+          CASE WHEN ?14 IN ('agent','external_producer') AND EXISTS (
+            SELECT 1 FROM grants g WHERE g.workspace=?1 AND g.actor=?15 AND g.token_hash=?16
+            AND g.revoked_at IS NULL AND g.expires_at>CAST(unixepoch('subsec')*1000 AS INTEGER)
+            AND (SELECT count(DISTINCT value) FROM json_each(CASE WHEN json_valid(g.scopes) THEN CASE WHEN json_type(g.scopes)='array' THEN g.scopes ELSE '[]' END
+              ELSE '[]' END) WHERE value IN (SELECT value FROM json_each(?17)))=json_array_length(?17)
+          ) THEN ?18 END
+        WHERE COALESCE((SELECT publishing_quarantined FROM workspace_controls WHERE workspace=?10),0)=0
+          AND NOT EXISTS (SELECT 1 FROM workspace_deletions WHERE workspace=?11)
+          AND NOT EXISTS (SELECT 1 FROM workspace_recovery_plans WHERE workspace=?12 AND state IN ('prepared','armed'))
+        ON CONFLICT(workspace,fingerprint) DO NOTHING`,
       )
       .bind(
         this.workspace,
@@ -386,6 +405,7 @@ export class EffectLedgerProviders implements ProviderAPI {
         this.workspace,
         this.workspace,
         this.workspace,
+        ...(await activationCandidate(this.workspace, delivery, binding, this.activation)),
       )
       .run();
     if (inserted.meta.changes !== 1) {

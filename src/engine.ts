@@ -341,7 +341,7 @@ export class Engine {
       campaign_validate: async (i) =>
         this.validate(this.get<Campaign>("campaign:", i.campaign)),
       publish_now: async (i, a) =>
-        this.reserve(i.campaign, this.now(), "UTC", a),
+        this.reserve(i.campaign, this.now(), "UTC", { ...a, deliveryScope: "publish" }),
       schedule_create: async (i, a) => {
         const at = explicitTime(i.at);
         requireValue(
@@ -350,7 +350,7 @@ export class Engine {
           "Choose a future time.",
         );
         validZone(i.timezone);
-        return this.reserve(i.campaign, at, i.timezone, a);
+        return this.reserve(i.campaign, at, i.timezone, { ...a, deliveryScope: "schedule" });
       },
       schedule_cancel: (i) =>
         this.store.tx(() => {
@@ -494,7 +494,7 @@ export class Engine {
           c,
           at,
           i.timezone,
-          a,
+          { ...a, deliveryScope: "schedule" },
           false,
           undefined,
           [original.account],
@@ -1611,7 +1611,7 @@ export class Engine {
                 c,
                 slot,
                 "UTC",
-                p.authority,
+                { ...p.authority, deliveryScope: "automation" },
                 true,
                 p.id,
                 [alias],

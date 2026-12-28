@@ -1,0 +1,33 @@
+-- Run separately on each environment. Counts are distinct workspaces per plan.
+WITH plans(plan) AS (VALUES ('professional'),('autonomous')),
+paid AS (
+  SELECT p.*, a.admission_mode
+  FROM service_periods p LEFT JOIN workspace_admissions a USING(workspace)
+  WHERE p.revoked IS NULL AND p.starts<=CAST(unixepoch('subsec')*1000 AS INTEGER)
+    AND 1=(SELECT count(*) FROM service_charges c WHERE c.invoice=p.invoice)
+    AND NOT EXISTS (SELECT 1 FROM service_charges c JOIN payment_blocks b USING(charge) WHERE c.invoice=p.invoice)
+    AND NOT EXISTS (SELECT 1 FROM workspace_deletions d WHERE d.workspace=p.workspace)
+),
+observed AS (
+  SELECT p.plan,p.workspace,p.admission_mode,e.status,e.activation_role,
+    CASE WHEN e.status='verified' AND e.first_verified_at>=e.published_at
+      AND e.created_at>=p.starts AND e.published_at>=e.created_at AND length(e.post_id)>0
+      AND length(e.delivery_id)>0 AND length(e.fingerprint)=64
+      AND length(e.binding_digest)=64 AND length(e.text_digest)=64
+      AND e.activation_invoice=p.invoice AND length(e.activation_release)=40
+      AND e.activation_role IN ('agent','external_producer') AND length(e.activation_proof)=64
+    THEN 1 ELSE 0 END AS attributed
+  FROM paid p LEFT JOIN external_effects e ON e.workspace=p.workspace
+    AND e.published_at>=p.starts AND e.published_at<p.ends
+    AND e.activation_role IS NOT 'sponsored'
+    AND (e.activation_invoice IS NULL OR e.activation_invoice=p.invoice)
+)
+SELECT plans.plan,
+  count(DISTINCT workspace) AS paid_workspaces,
+  count(DISTINCT CASE WHEN status IN ('created','unverified') THEN workspace END) AS awaiting_readback,
+  count(DISTINCT CASE WHEN status='verified' AND activation_role='owner' THEN workspace END) AS owner_verified,
+  count(DISTINCT CASE WHEN status='verified' AND attributed=0 AND activation_role IS NOT 'owner' THEN workspace END) AS unknown_verified,
+  count(DISTINCT CASE WHEN attributed=1 THEN workspace END) AS agent_verified,
+  count(DISTINCT CASE WHEN attributed=1 AND activation_role='external_producer' THEN workspace END) AS standing_producer_verified,
+  count(DISTINCT CASE WHEN attributed=1 AND admission_mode='public' THEN workspace END) AS public_agent_verified
+FROM plans LEFT JOIN observed USING(plan) GROUP BY plans.plan ORDER BY plans.plan;

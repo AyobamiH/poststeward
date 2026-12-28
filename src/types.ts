@@ -17,6 +17,9 @@ export interface Actor {
   grant?: string;
   /** Internal, only for a session-bound controlled publication. Never exported. */
   ownerSession?: string;
+  /** Private reservation evidence. Never accepted from operation input. */
+  deliveryScope?: "publish" | "schedule" | "automation";
+  deliveryProducer?: Pick<Actor, "workspace" | "id" | "grant" | "scopes">;
 }
 export interface Identity {
   id: string;
