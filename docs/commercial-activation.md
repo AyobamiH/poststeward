@@ -1,7 +1,7 @@
 # Paid activation evidence
 
 Run the read-only query in scripts/commercial-activation.sql against the
-selected IDENTITY database after 0031. Record environment, observation time
+selected IDENTITY database after 0032. Record environment, observation time
 and deployed revision alongside the aggregate. Keep staging and production
 separate. Sandbox subscriptions are exercises only.
 
@@ -34,3 +34,26 @@ receipt or analytics export needs customer identifiers or grant material.
 
 Roll back the Worker through the existing release controls if needed.
 Leave the additive nullable columns intact. Older writers omit these fields.
+
+## Founder LinkedIn campaign (0032)
+
+The published link has source linkedin, medium organic_social and campaign
+ps_receipts_20261229. The website passes only the label to /app and
+/auth/login. The login state owns the temporary label. Only a successful
+new public registration can inherit it. Expiry, replay, restricted access,
+existing accounts and erasure cannot establish a new attribution.
+
+In the same aggregate report, campaign_signups_all_plans repeats the total
+on both rows. Never add those values together. campaign_paid counts distinct
+tagged workspaces per eligible plan. campaign_first_verified counts each
+workspace on the plan of its earliest eligible provider confirmation across
+both plans, including confirmed owner deliveries. campaign_agent_verified
+counts verified agent delivery separately per plan. A later refund, block or
+erasure can change cohort membership. Query after 0032 only.
+
+The tag identifies a link cohort. A copied link can be shared outside
+LinkedIn. The untagged preview card, earlier visits, OAuth abandonment and
+indirect visits are unattributed. Never infer a specific person or sale from
+timing, impressions or another workspace's receipt. The application stores
+no click identifier. Intent, acceptance and readback timestamps for new
+publications use the database clock that checks the service period.

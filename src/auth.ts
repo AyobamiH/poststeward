@@ -206,10 +206,14 @@ function publicAdmissionLimit(value: string, name: string, maximum: number) {
   return parsed;
 }
 
+// A tagged entry is a campaign cohort, never identity or authority.
+const founderCampaign = "ps_receipts_20261229";
+
 export async function resolveOwnerPrincipal(
   env: Env,
   subject: string,
   now = Date.now(),
+  campaign?: string,
 ) {
   const existing = await env.IDENTITY.prepare(
     "SELECT workspace,created_at FROM principals WHERE subject=?",
@@ -232,6 +236,13 @@ export async function resolveOwnerPrincipal(
     403,
   );
   const workspace = uid();
+  // Only the principal created with this request's new workspace can match.
+  // A competing login for the same subject cannot tag the winning workspace.
+  const attribution = campaign === founderCampaign && env.SIGNUP_MODE === "public"
+    ? [env.IDENTITY.prepare(
+        "INSERT INTO workspace_campaigns(workspace,campaign) SELECT workspace,? FROM principals WHERE subject=? AND workspace=?",
+      ).bind(founderCampaign, subject, workspace)]
+    : [];
   // Approved production signups need no table scan or shared quota.
   const unlimited = approvedPublicLaunch(env);
   if (env.SIGNUP_MODE !== "public" || unlimited) {
@@ -243,6 +254,7 @@ export async function resolveOwnerPrincipal(
         `INSERT OR IGNORE INTO workspace_admissions(workspace,created_at,admission_mode)
          SELECT workspace,created_at,? FROM principals WHERE subject=?`,
       ).bind(unlimited ? 'public' : 'restricted', subject),
+      ...attribution,
     ]);
   } else {
     const workspaceLimit = publicAdmissionLimit(
@@ -274,6 +286,7 @@ export async function resolveOwnerPrincipal(
         `INSERT OR IGNORE INTO workspace_admissions(workspace,created_at,admission_mode)
          SELECT workspace,created_at,'public' FROM principals WHERE subject=?`,
       ).bind(subject),
+      ...attribution,
     ]);
   }
 
@@ -335,6 +348,9 @@ export async function login(request: Request, env: Env): Promise<Response> {
   const stateHash = await digest(state);
   // Keep the old four-column table contract intact during deploy/rollback.
   // The optional return path commits with its login state in a separate table.
+  const tags = new URL(request.url).searchParams.getAll("campaign");
+  const tagged = tags.length === 1 && tags[0] === founderCampaign &&
+    returnPath === "/app" && env.SIGNUP_MODE === "public";
   const pending = await env.IDENTITY.batch([
     env.IDENTITY.prepare(
       "INSERT INTO login_states (state_hash,verifier,nonce,expires_at) SELECT ?,?,?,? WHERE (SELECT count(*) FROM login_states) < 10000",
@@ -342,6 +358,9 @@ export async function login(request: Request, env: Env): Promise<Response> {
     env.IDENTITY.prepare(
       "INSERT INTO login_return_paths (state_hash,return_path) SELECT state_hash,? FROM login_states WHERE state_hash=?",
     ).bind(returnPath, stateHash),
+    ...(tagged ? [env.IDENTITY.prepare(
+      "INSERT INTO login_campaigns(state_hash,campaign) SELECT state_hash,? FROM login_states WHERE state_hash=?",
+    ).bind(founderCampaign, stateHash)] : []),
   ]);
   requireValue(
     pending[0].meta.changes === 1,
@@ -381,8 +400,8 @@ export async function callback(request: Request, env: Env): Promise<Response> {
       400,
     );
     const stateHash = await digest(state);
-    const destination = await env.IDENTITY.prepare("SELECT return_path FROM login_return_paths WHERE state_hash=?")
-      .bind(stateHash).first<{ return_path: string }>();
+    const destination = await env.IDENTITY.prepare("SELECT return_path,campaign FROM login_return_paths LEFT JOIN login_campaigns USING(state_hash) WHERE state_hash=?")
+      .bind(stateHash).first<{ return_path: string; campaign?: string }>();
     // The consuming DELETE is the one-use gate. Concurrent callbacks may read
     // the fixed return path, but only the winner may exchange the authorization code.
     const record = await env.IDENTITY.prepare(
@@ -439,7 +458,7 @@ export async function callback(request: Request, env: Env): Promise<Response> {
     allowOwner(claims, env);
     stage = "principal";
     const subject = await digest({ issuer: as.issuer, subject: claims.sub });
-    const principal = await resolveOwnerPrincipal(env, subject);
+    const principal = await resolveOwnerPrincipal(env, subject, Date.now(), destination?.campaign);
     await env.IDENTITY.prepare(
       "INSERT OR IGNORE INTO workspace_registry(workspace) VALUES (?)",
     )

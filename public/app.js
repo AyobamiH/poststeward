@@ -1064,6 +1064,8 @@ function signInNotice(prefix = "") {
     ? location.pathname + location.search
     : "/app";
   a.href = "/auth/login?return=" + encodeURIComponent(returnPath);
+  if (returnPath === "/app" && location.search === "?campaign=ps_receipts_20261229")
+    a.href += "&campaign=ps_receipts_20261229";
   a.textContent = "Sign in to open your workspace";
   $("session-notice").append(a);
 }

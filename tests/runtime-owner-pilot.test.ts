@@ -67,11 +67,12 @@ async function googleFixture(bindings: Record<string, string> = {}) {
     }
     throw new Error("Unexpected outbound endpoint in isolated runtime fixture");
   }, { OIDC_ISSUER: "https://accounts.google.com", ...bindings }, 100);
-  async function begin(nextMode = "valid", previousCookie = "") {
+  async function begin(nextMode = "valid", previousCookie = "", query = "return=%2Fpilot") {
     mode = nextMode;
-    const response = await mf.dispatchFetch(origin + "/auth/login?return=%2Fpilot", { redirect: "manual" });
+    const response = await mf.dispatchFetch(origin + "/auth/login?" + query, { redirect: "manual" });
     assert.equal(response.status, 302);
     const location = new URL(response.headers.get("location")!);
+    assert.ok(!location.href.includes("ps_receipts_20261229"));
     nonce = location.searchParams.get("nonce")!; challenge = location.searchParams.get("code_challenge")!;
     const state = location.searchParams.get("state")!;
     const cookie = "__Host-login=" + state + (previousCookie ? "; " + previousCookie : "");
@@ -347,4 +348,32 @@ test("public admission globally bounds new workspace velocity", async () => {
     assert.equal(denied.status, 429);
     assert.equal((await denied.json() as any).error.code, "PUBLIC_SIGNUP_RATE_LIMIT");
   } finally { await f.mf.dispose(); }
+});
+
+test("campaign survives only the matching Google callback and first public admission", async t => {
+  const f = await googleFixture({SIGNUP_MODE:"public", ALLOWED_OWNER_EMAILS:"",
+    PUBLIC_WORKSPACE_LIMIT:"100", PUBLIC_SIGNUPS_PER_HOUR:"10"});
+  t.after(() => f.mf.dispose());
+  const tag = "campaign=ps_receipts_20261229";
+  const count = (table:string) => f.db.prepare("SELECT count(*) AS n FROM "+table).first("n");
+  for (const query of [tag+"&"+tag,"campaign=other","return=%2Fpilot&"+tag]) {
+    await f.begin("valid","",query);
+    assert.equal(await count("login_campaigns"),0);
+  }
+  const denied = await f.begin("unverified","",tag);
+  assert.equal((await denied()).status,403);
+  assert.equal(await count("workspace_campaigns"),0);
+  const callback = await f.begin("valid","","return=%2Fapp&"+tag);
+  assert.equal(await count("login_campaigns"),1);
+  const response = await callback();
+  assert.equal(response.status,302);
+  assert.equal(response.headers.get("location"),"/app");
+  assert.equal(await count("login_campaigns"),0);
+  assert.equal(await count("workspace_campaigns"),1);
+  assert.equal((await callback()).status,400);
+  await f.signin();
+  assert.equal(await count("workspace_campaigns"),1);
+  await f.db.prepare("DELETE FROM workspace_campaigns").run();
+  assert.equal((await (await f.begin("valid","",tag))()).status,302);
+  assert.equal(await count("workspace_campaigns"),0);
 });

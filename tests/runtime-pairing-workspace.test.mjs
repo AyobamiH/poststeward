@@ -156,3 +156,17 @@ test("an unexpected pairing failure is surfaced and does not claim a loaded work
   assert.deepEqual(state.replacements, []);
   assert.deepEqual(state.feedback, [{ message: "Synthetic inspect failure", failed: true }]);
 });
+
+test("workspace sign-in passes the fixed campaign but never unrelated query data", () => {
+  const login = sourceBetween("function signInNotice(", "async function openWorkspace()");
+  for (const search of ["?campaign=ps_receipts_20261229","?campaign=unknown","?campaign=ps_receipts_20261229&x=other",""]) {
+    const link = {};
+    const context = vm.createContext({
+      location: {pathname:"/app", search}, runtimePairingParams:()=>null,
+      document:{createElement:()=>link,createTextNode:()=>({})},
+      $:()=>({replaceChildren(){},append(){}}),
+    });
+    vm.runInContext(login+"\nsignInNotice();",context);
+    assert.equal(link.href,"/auth/login?return=%2Fapp"+(search==="?campaign=ps_receipts_20261229"?"&campaign=ps_receipts_20261229":""));
+  }
+});
