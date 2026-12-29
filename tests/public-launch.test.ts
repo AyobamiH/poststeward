@@ -47,8 +47,10 @@ test("D1 admits more than 100 owners within an hour and preserves existing acces
   assert.equal(attempts.filter(x=>x.status==="fulfilled").length,12);
   assert.equal(await db.prepare("SELECT count(*) n FROM principals").first("n"),13);
   assert.deepEqual(await resolveOwnerPrincipal(denied,"owner",now),original);
-  const repeated = await Promise.all(Array.from({length:5},()=>resolveOwnerPrincipal(env,"same",now)));
+  const repeated = await Promise.all(Array.from({length:5},()=>resolveOwnerPrincipal(env,"same",now,"ps_receipts_20261229")));
   assert.equal(new Set(repeated.map(x=>x.workspace)).size,1);
+  await resolveOwnerPrincipal(env,"owner",now,"ps_receipts_20261229");
+  assert.deepEqual((await db.prepare("SELECT workspace FROM workspace_campaigns").all()).results,[{workspace:repeated[0].workspace}]);
   assert.equal(await db.prepare("SELECT count(*) n FROM workspace_admissions WHERE admission_mode='public'").first("n"),114);
   assert.deepEqual(await resolveOwnerPrincipal(env,"owner",now+7200000),original);
 });

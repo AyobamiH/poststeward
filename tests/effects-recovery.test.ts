@@ -591,6 +591,7 @@ test("commercial activation needs exact paid, scoped, verified evidence at the o
       JSON.stringify(["publish"]),
       now + 100000,
     );
+    await run("INSERT INTO workspace_campaigns VALUES(?, 'ps_receipts_20261229')",workspace);
     const report = async () => {
       const rows = await db
         .prepare(readFileSync("scripts/commercial-activation.sql", "utf8"))
@@ -601,7 +602,7 @@ test("commercial activation needs exact paid, scoped, verified evidence at the o
       provider(),
       db,
       workspace,
-      Date.now,
+      () => now - 60000, // Simulate Worker clock skew outside the active D1 period.
       { release },
     );
     let seq = 0;
@@ -636,6 +637,10 @@ test("commercial activation needs exact paid, scoped, verified evidence at the o
       }),
     );
     assert.equal((await report()).owner_verified, 1);
+    assert.equal((await report()).campaign_signups_all_plans, 1);
+    assert.equal((await report()).campaign_paid, 1);
+    assert.equal((await report()).campaign_first_verified, 1);
+    assert.equal((await report()).campaign_agent_verified, 0);
     assert.equal((await report()).unknown_verified, 0);
     for (const patch of [
       { id: "other" },
@@ -663,6 +668,8 @@ test("commercial activation needs exact paid, scoped, verified evidence at the o
     await ledger.publish({ ...d, actor: owner.actor }, credential);
     await ledger.verify(d, credential);
     assert.equal((await report()).public_agent_verified, 1);
+    assert.equal((await report()).campaign_first_verified, 1);
+    assert.equal((await report()).campaign_agent_verified, 1);
     assert.equal((await report()).standing_producer_verified, 0);
     await run(
       "UPDATE service_periods SET ends=(SELECT published_at FROM external_effects WHERE delivery_id=?)",
@@ -672,6 +679,10 @@ test("commercial activation needs exact paid, scoped, verified evidence at the o
     await run("UPDATE service_periods SET ends=?", now + 100000);
     await run("INSERT INTO payment_blocks VALUES('charge',?)", Date.now());
     assert.equal((await report()).paid_workspaces, 0);
+    assert.equal((await report()).campaign_signups_all_plans, 1);
+    assert.equal((await report()).campaign_first_verified, 0);
+    await run("DELETE FROM principals WHERE workspace=?", workspace);
+    assert.equal((await report()).campaign_signups_all_plans, 0);
     assert.equal((await report()).agent_verified, 0);
   } finally {
     await mf.dispose();

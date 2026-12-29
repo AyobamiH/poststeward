@@ -371,25 +371,25 @@ export class EffectLedgerProviders implements ProviderAPI {
         409,
       );
     }
-    const now = this.now();
+    // Use the entitlement clock for intent, provider acknowledgement and first readback.
     const inserted = await this.db
       .prepare(
         `INSERT INTO external_effects(workspace,fingerprint,delivery_id,provider,text_digest,binding_digest,status,claim_id,created_at,updated_at,published_at,
           activation_invoice,activation_release,activation_role,activation_proof)
-        SELECT ?,?,?,?,?,?,'intent',?,?,?,NULL,
-          CASE WHEN ?14 IS NOT 'sponsored' THEN (SELECT invoice FROM (${currentPeriod})) END,
-          ?13, CASE WHEN ?14='owner' AND NOT EXISTS (
-            SELECT 1 FROM principals WHERE workspace=?1 AND subject=?15
-          ) THEN NULL ELSE ?14 END,
-          CASE WHEN ?14 IN ('agent','external_producer') AND EXISTS (
-            SELECT 1 FROM grants g WHERE g.workspace=?1 AND g.actor=?15 AND g.token_hash=?16
+        SELECT ?,?,?,?,?,?,'intent',?,CAST(unixepoch('subsec')*1000 AS INTEGER),CAST(unixepoch('subsec')*1000 AS INTEGER),NULL,
+          CASE WHEN ?12 IS NOT 'sponsored' THEN (SELECT invoice FROM (${currentPeriod})) END,
+          ?11, CASE WHEN ?12='owner' AND NOT EXISTS (
+            SELECT 1 FROM principals WHERE workspace=?1 AND subject=?13
+          ) THEN NULL ELSE ?12 END,
+          CASE WHEN ?12 IN ('agent','external_producer') AND EXISTS (
+            SELECT 1 FROM grants g WHERE g.workspace=?1 AND g.actor=?13 AND g.token_hash=?14
             AND g.revoked_at IS NULL AND g.expires_at>CAST(unixepoch('subsec')*1000 AS INTEGER)
             AND (SELECT count(DISTINCT value) FROM json_each(CASE WHEN json_valid(g.scopes) THEN CASE WHEN json_type(g.scopes)='array' THEN g.scopes ELSE '[]' END
-              ELSE '[]' END) WHERE value IN (SELECT value FROM json_each(?17)))=json_array_length(?17)
-          ) THEN ?18 END
-        WHERE COALESCE((SELECT publishing_quarantined FROM workspace_controls WHERE workspace=?10),0)=0
-          AND NOT EXISTS (SELECT 1 FROM workspace_deletions WHERE workspace=?11)
-          AND NOT EXISTS (SELECT 1 FROM workspace_recovery_plans WHERE workspace=?12 AND state IN ('prepared','armed'))
+              ELSE '[]' END) WHERE value IN (SELECT value FROM json_each(?15)))=json_array_length(?15)
+          ) THEN ?16 END
+        WHERE COALESCE((SELECT publishing_quarantined FROM workspace_controls WHERE workspace=?8),0)=0
+          AND NOT EXISTS (SELECT 1 FROM workspace_deletions WHERE workspace=?9)
+          AND NOT EXISTS (SELECT 1 FROM workspace_recovery_plans WHERE workspace=?10 AND state IN ('prepared','armed'))
         ON CONFLICT(workspace,fingerprint) DO NOTHING`,
       )
       .bind(
@@ -400,8 +400,6 @@ export class EffectLedgerProviders implements ProviderAPI {
         delivery.digest,
         binding,
         delivery.claimId || null,
-        now,
-        now,
         this.workspace,
         this.workspace,
         this.workspace,
@@ -442,16 +440,13 @@ export class EffectLedgerProviders implements ProviderAPI {
       const published = await this.inner.publish(delivery, credential, context);
       // This timestamp is persisted only after a provider-accepted write,
       // never at the earlier intent fence or after a later verification.
-      const publishedAt = this.now();
       const settled = await this.db
         .prepare(
-          "UPDATE external_effects SET status='created',post_id=?,url=?,reason=NULL,published_at=?,updated_at=? WHERE workspace=? AND fingerprint=? AND delivery_id=? AND binding_digest=? AND post_id IS NULL AND status IN ('intent','uncertain')",
+          "UPDATE external_effects SET status='created',post_id=?,url=?,reason=NULL,published_at=CAST(unixepoch('subsec')*1000 AS INTEGER),updated_at=CAST(unixepoch('subsec')*1000 AS INTEGER) WHERE workspace=? AND fingerprint=? AND delivery_id=? AND binding_digest=? AND post_id IS NULL AND status IN ('intent','uncertain')",
         )
         .bind(
           published.id,
           published.url || null,
-          publishedAt,
-          publishedAt,
           this.workspace,
           delivery.fingerprint,
           delivery.id,
@@ -509,7 +504,6 @@ export class EffectLedgerProviders implements ProviderAPI {
       );
     const result = await this.inner.verify(delivery, credential);
     if (!prior) return result; // Independent read-only lookup has no linked ledger entry.
-    const at = this.now();
     const changed = await this.db
       .prepare(
         // Only the matching effect can be updated. A read begun before a
@@ -519,8 +513,8 @@ export class EffectLedgerProviders implements ProviderAPI {
           status=CASE WHEN status='verified' THEN status ELSE ? END,
           url=CASE WHEN status='verified' THEN url ELSE COALESCE(?,url) END,
           reason=CASE WHEN status='verified' THEN reason ELSE ? END,
-          updated_at=CASE WHEN status='verified' THEN updated_at ELSE ? END,
-          first_verified_at=COALESCE(first_verified_at,?)
+          updated_at=CASE WHEN status='verified' THEN updated_at ELSE CAST(unixepoch('subsec')*1000 AS INTEGER) END,
+          first_verified_at=COALESCE(first_verified_at,CASE WHEN ?=1 THEN CAST(unixepoch('subsec')*1000 AS INTEGER) END)
          WHERE workspace=? AND fingerprint=? AND delivery_id=? AND post_id=?
            AND provider=? AND text_digest=? AND binding_digest=?`,
       )
@@ -528,8 +522,7 @@ export class EffectLedgerProviders implements ProviderAPI {
         result.verified ? "verified" : "unverified",
         result.url || null,
         result.verified ? null : "READBACK_NOT_MATCHED",
-        at,
-        result.verified ? at : null,
+        result.verified ? 1 : 0,
         this.workspace,
         delivery.fingerprint,
         delivery.id,
