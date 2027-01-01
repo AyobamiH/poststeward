@@ -36,9 +36,16 @@ export async function runtime(outboundService?: (request: Request) => Promise<an
   } satisfies Parameters<typeof convertV4MiniflareOptions>[0];
   const mf = new Miniflare(convertV4MiniflareOptions(options));
   const db = await mf.getD1Database("IDENTITY");
-  for (const file of readdirSync("migrations").filter((name) => /^\d+.*\.sql$/.test(name)).sort())
-    for (const statement of readFileSync("migrations/" + file, "utf8").split(";").map((part) => part.trim()).filter(Boolean))
-      await db.prepare(statement).run();
+  // One round trip per migration, keeping file order and a fresh D1 per fixture.
+  for (const file of readdirSync("migrations").filter((name) => /^\d+.*\.sql$/.test(name)).sort()) {
+    const statements = readFileSync("migrations/" + file, "utf8")
+      .split(";").map((part) => part.trim()).filter(Boolean)
+      .map((sql) => db.prepare(sql));
+    if (!statements.length) continue;
+    const results = await db.batch(statements);
+    if (results.length !== statements.length || results.some((result) => !result.success))
+      throw new Error("Incomplete fixture migration: " + file);
+  }
   return { mf, db, reconfigure: async (updated: Record<string, string>) => {
     Object.assign(options.bindings!, updated);
     await mf.setOptions(convertV4MiniflareOptions(options));
