@@ -1696,6 +1696,7 @@ export class Engine {
         await this.autonomy.freshSource(
           this.get<Campaign>("campaign:", d.campaign),
           d.standing,
+          d,
         );
       } catch (e) {
         this.update(d, {

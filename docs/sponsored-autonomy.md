@@ -19,8 +19,33 @@ cannot issue a sponsorship to itself.
    returned start and end times privately. A missing result requires readback.
    A retry cannot replace or extend an existing row.
 4. Configure one external producer through the owner interface. Use a stock
-   floor of one, a duration of at most 168 hours, a maximum of two single posts
+   floor of one by default, a duration of at most 168 hours, a maximum of two single posts
    per UTC day and a total of at most fourteen. The earlier expiry wins.
+
+## Cover a missed producer day
+
+For a fresh sponsorship only, the owner can choose a stock floor of three
+with a 720-minute interval and a public repository snapshot pinned to a full
+lowercase commit SHA. Keep both private and unreleased sources disabled.
+This schedules up to three separate single posts ahead. They consume the
+same daily and total limits. It does not let the producer change the policy.
+Do not reconfigure an active run to change the queue or recover slots.
+
+The owner must explicitly approve advance reservations. A daily delivery
+cap applies to each scheduled UTC date. An instruction to stop all requests
+once today's slots are full also prevents preparation for tomorrow. Honour
+that instruction if present and report the coverage gap. Never carry old
+permissions or producer grants into a fresh window.
+
+After the first verification, fill each remaining deficit with a distinct,
+checked submission. Check pending effects and the current receipt before
+each request. Stop on a hold, uncertain effect or unverified earlier post.
+Reconcile the scheduled receipt after each submission. A full queue allows
+the hosted executor to continue while the producer misses a day. Coverage
+depends on the actual times of the queued posts. A short queue, a source
+failure or an unresolved delivery can still interrupt publication. The
+dispatcher checks the selected source and authority again at execution.
+An unverified predecessor blocks the next buffered post.
 
 ## Operation and evidence
 

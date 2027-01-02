@@ -8,10 +8,12 @@ import { digest } from "../src/common.ts";
 import { owner } from "./helpers.ts";
 
 import { connectChatGPT } from "./chatgpt-fixture.ts";
-for (const scenario of ["verified", "recovery", "provider cap"] as const) test(
+for (const scenario of ["verified", "recovery", "provider cap", "buffered"] as const) test(
   "ChatGPT scoped sponsorship uses normal Threads dispatch without a paid period: " + scenario,
   { timeout: 90000 },
   async (t) => {
+    const buffered = scenario === "buffered";
+    const verifyNormally = buffered || scenario === "verified";
     const secondWorkspace = "00000000-0000-4000-8000-000000000002";
     const quoteText =
       "Records delivery failures and recovery steps in a diagnostic timeline.";
@@ -28,7 +30,7 @@ for (const scenario of ["verified", "recovery", "provider cap"] as const) test(
         const url = new URL(request.url);
         outbound.push(url.origin + url.pathname);
         if (url.hostname === "api.github.com") {
-          if (url.pathname === "/repos/example/product/commits/main")
+          if (url.pathname === "/repos/example/product/commits/" + (buffered ? sourceSha : "main"))
             return RuntimeResponse.json({ sha: sourceSha });
           if (
             url.pathname === "/repos/example/product/contents/README.md" &&
@@ -59,7 +61,7 @@ for (const scenario of ["verified", "recovery", "provider cap"] as const) test(
           }
           if (url.pathname.endsWith("/997")) {
             assert.equal(request.method, "GET");
-            if (++reads === 1 && scenario !== "verified")
+            if (++reads === 1 && !verifyNormally)
               return RuntimeResponse.json({ error: "unavailable" }, { status: 503 });
             return RuntimeResponse.json({
               id: "997",
@@ -191,7 +193,7 @@ for (const scenario of ["verified", "recovery", "provider cap"] as const) test(
     const selection = {
       sourceKind: "repository",
       repository: "example/product",
-      releaseTag: "main",
+      releaseTag: buffered ? sourceSha : "main",
       documentationPaths: ["README.md"],
       allowPrivate: false,
       allowUnreleased: false,
@@ -212,8 +214,8 @@ for (const scenario of ["verified", "recovery", "provider cap"] as const) test(
       selection,
       context,
       enabled: true,
-      intervalMinutes: 15,
-      stockFloor: 1,
+      intervalMinutes: buffered ? 720 : 15,
+      stockFloor: buffered ? 3 : 1,
       maxDailyDeliveries: 2,
       producer: { kind: "external_agent", grant: grant.id },
     };
@@ -340,7 +342,7 @@ for (const scenario of ["verified", "recovery", "provider cap"] as const) test(
     );
     assert.equal(
       receipts[0].status,
-      scenario === "verified" ? "published_verified" : "published_unverified",
+      verifyNormally ? "published_verified" : "published_unverified",
       JSON.stringify(receipts),
     );
     assert.equal(receipts[0].approval, undefined);
@@ -359,7 +361,7 @@ for (const scenario of ["verified", "recovery", "provider cap"] as const) test(
     assert.equal(reads, 1);
     const recovery = { delivery: receipts[0].id, idempotencyKey: "readback-001" };
     const recheck = "/api/operations/receipt_recheck";
-    if (scenario !== "verified") {
+    if (!verifyNormally) {
       const usage = async () => {
         const row = await db.prepare(
           "SELECT requests,provider,deliveries FROM sponsored_autonomy WHERE workspace=?",

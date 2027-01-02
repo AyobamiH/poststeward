@@ -19,6 +19,7 @@ run-name: Deploy production revision ${{ github.sha }}
 # Deployment request: 2026-12-27-idle-subscription-recovery
 # Deployment request: 2026-12-28-commercial-activation-evidence
 # Deployment request: 2026-12-29-first-public-signup-attribution
+# Deployment request: 2027-01-02-pinned-threads-continuity
 on:
   push:
     branches: [main]

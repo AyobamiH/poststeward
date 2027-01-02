@@ -101,6 +101,9 @@ test("cached native instructions stay valid when a trial is replaced by a distin
   const cached = await discover(nativeTestActor);
   assert.equal(cached.instructions, (await discover("ChatGPT-" + crypto.randomUUID())).instructions);
   assert.doesNotMatch(cached.instructions, /Stop after two|@poststeward/i);
+  assert.match(cached.instructions, /owner explicitly enables advance scheduling with stockFloor 3/);
+  assert.match(cached.instructions, /each scheduled UTC date/);
+  assert.match(cached.instructions, /Always honour narrower owner limits/);
   const trial = await discover(nativeTestActor, "tools/list");
   assert.equal(trial.tools.length, 7);
   assert.ok(!trial.tools.some((tool: { name: string }) => tool.name === "autonomy_configure"));
