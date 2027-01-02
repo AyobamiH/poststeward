@@ -31,6 +31,12 @@ This schedules up to three separate single posts ahead. They consume the
 same daily and total limits. It does not let the producer change the policy.
 Do not reconfigure an active run to change the queue or recover slots.
 
+The owner must explicitly approve advance reservations. A daily delivery
+cap applies to each scheduled UTC date. An instruction to stop all requests
+once today's slots are full also prevents preparation for tomorrow. Honour
+that instruction if present and report the coverage gap. Never carry old
+permissions or producer grants into a fresh window.
+
 After the first verification, fill each remaining deficit with a distinct,
 checked submission. Check pending effects and the current receipt before
 each request. Stop on a hold, uncertain effect or unverified earlier post.

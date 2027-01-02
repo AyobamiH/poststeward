@@ -1323,3 +1323,43 @@ test("a buffered post cannot overtake an unresolved predecessor", async t => {
   assert.equal(held.reason, "STANDING_PREDECESSOR_UNVERIFIED");
   noPublication(h);
 });
+
+// Trace shape: one publication, six successful producer wakes, eight missing,
+// then eight successful wakes. The producer has no authority to override an
+// owner instruction to wait for midnight, even when future capacity exists.
+for (const advance of [false, true]) test(
+  `buffered UTC-day rollover with advance permission = ${advance}`, async t => {
+    const h = await fixture(t);
+    await h.configure(bufferedPolicy);
+    const start = h.now();
+    const hour = 3600000;
+    let n = 0;
+    const rows = () => h.store.list<Delivery>("delivery:");
+    const day = (at: number) => Math.floor((at - start + 6 * hour) / (24 * hour));
+    const dispatchThrough = async (deadline: number) => {
+      for (const d of rows().filter(d => d.status === "scheduled" && d.dueAt <= deadline)) {
+        h.advance(Math.max(0, d.dueAt - h.now()));
+        await h.engine.tick();
+        h.advance(30001);
+        await h.engine.tick();
+      }
+      h.advance(Math.max(0, deadline - h.now()));
+    };
+    await supplyOne(h, ++n);
+    for (let i = 0; i < 22; i++) {
+      await dispatchThrough(start + (1.5 + 3 * i) * hour);
+      if (i >= 6 && i < 14) continue;
+      if (!advance && rows().filter(d => day(d.dueAt) === day(h.now())).length >= 2)
+        continue;
+      const policy = (await h.run("autonomy_list"))[0];
+      if (policy.stock[0].deficit) await supplyOne(h, ++n);
+    }
+    const verified = rows().filter(d => d.status === "published_verified");
+    assert.equal(verified.filter(d => day(d.dueAt) === 1).length, advance ? 2 : 0);
+    if (advance) {
+      assert.equal(verified.length, 6);
+      for (const [i, d] of verified.entries())
+        assert.equal(d.dueAt, start + 60001 + i * 12 * hour);
+    }
+  },
+);
