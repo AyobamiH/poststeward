@@ -40,6 +40,16 @@ export function matchesRoute(s: Sponsorship, store: Store) {
     a.identity.username.toLowerCase() === s.account.toLowerCase()
   );
 }
+// Buffering is opt-in at owner configuration, never inferred from a deficit.
+// Keep the existing single-item contract for all unpinned projects.
+function permittedStock(p: Pick<StandingAuthority, "stockFloor" | "intervalMinutes" | "selection">) {
+  if (p.stockFloor === 1) return true;
+  return p.stockFloor === 3 && p.intervalMinutes === 720 &&
+    p.selection?.sourceKind === "repository" &&
+    /^[0-9a-f]{40}$/.test(p.selection.releaseTag) &&
+    p.selection.allowPrivate === false && p.selection.allowUnreleased === false;
+}
+
 export function matchesPolicy(s: Sponsorship, p: StandingAuthority) {
   return (
     p.project === s.project &&
@@ -54,7 +64,7 @@ export function matchesPolicy(s: Sponsorship, p: StandingAuthority) {
     p.window.endsAt <= s.ends &&
     p.window.maxPosts <= 14 &&
     p.maxDailyDeliveries <= 2 &&
-    p.stockFloor === 1
+    permittedStock(p)
   );
 }
 export function matchesRefresh(s: Sponsorship, store: Store, account: Account) {
@@ -111,7 +121,7 @@ export function permits(
     input.window?.maxPosts <= 14 &&
     input.window?.durationHours <= 168 &&
     input.maxDailyDeliveries <= 2 &&
-    input.stockFloor === 1
+    permittedStock(input)
   );
 }
 export function assertSponsorRoute(s: Sponsorship, store: Store) {

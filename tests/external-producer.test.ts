@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
-import test from "node:test";
+import test, { type TestContext } from "node:test";
+import { runtime } from "./runtime-fixture.ts";
 import { Fault } from "../src/common.ts";
 import { Engine } from "../src/engine.ts";
 import type { Actor, Delivery } from "../src/types.ts";
@@ -58,9 +59,13 @@ const draft = {
 };
 
 type GrantFixture = { actor: Actor; until: number; revoked: boolean };
-async function fixture() {
+async function fixture(sponsored?: TestContext) {
   const h = harness();
-  await h.setup();
+  if (sponsored) {
+    h.advance(Date.now() - h.now());
+    h.provider.identity = async () => ({ id: "user-1", username: "account" });
+  }
+  await h.setup(sponsored ? "threads" : "x");
   h.env.ADVANCED_ENABLED = "true";
   h.store.put("entitlement", {
     kind: "subscription",
@@ -92,7 +97,8 @@ async function fixture() {
   const originalPublish = h.provider.publish;
   h.provider.publish = async (delivery, credential, part) => {
     published.push(structuredClone(delivery));
-    return originalPublish(delivery, credential, part);
+    const result = await originalPublish(delivery, credential, part);
+    return sponsored ? { ...result, id: "post-" + published.length } : result;
   };
   const liveGrant = (grant: string, workspace: string) => {
     const record = grants.get(grant);
@@ -103,8 +109,25 @@ async function fixture() {
       ? record
       : undefined;
   };
+  const sponsor = sponsored ? {
+    workspace: owner.workspace, project: "project", producer: producerGrant,
+    account: "account", identity: "user-1", binding: 1,
+    repository: selection.repository, starts: h.now(), ends: h.now() + 604800000,
+  } : undefined;
+  if (sponsored && sponsor) {
+    const { db, mf } = await runtime();
+    sponsored.after(() => mf.dispose());
+    h.store.delete("entitlement");
+    h.env.IDENTITY = db;
+    await db.prepare("INSERT INTO grants VALUES(?,?,?,?,?,NULL)")
+      .bind(producerGrant, owner.workspace, producer.id, JSON.stringify(producer.scopes), sponsor.ends).run();
+    await db.prepare("INSERT INTO sponsored_autonomy(workspace,project,producer,account,identity,binding,repository,starts,ends) VALUES(?,?,?,?,?,?,?,?,?)")
+      .bind(sponsor.workspace, sponsor.project, sponsor.producer, sponsor.account, sponsor.identity,
+        sponsor.binding, sponsor.repository, sponsor.starts, sponsor.ends).run();
+  }
   const options = {
     ...h.options,
+    sponsor,
     authorized: async (actor: Actor) => {
       await hooks.beforeAuthority?.(actor);
       if (!actor.grant)
@@ -1204,5 +1227,99 @@ test("a GitHub retry deadline survives restart and protects the exact failed pre
   assert.equal(ready.error, undefined);
   assert.equal(ready.status, "awaiting_submission");
   assert.equal(h.sourceReads(), 2);
+  noPublication(h);
+});
+
+const bufferedPolicy = {
+  intervalMinutes: 720, stockFloor: 3,
+  selection: { ...selection, sourceKind: "repository", releaseTag: "a".repeat(40) },
+  window: { durationHours: 168, maxPosts: 14 },
+};
+
+async function supplyOne(h: Fixture, n: number) {
+  const request = await h.request();
+  assert.ok(request.preparation, JSON.stringify(request));
+  await h.engine.preparation.tick();
+  const job = await h.exportJob(request.preparation);
+  const text = `Synthetic timeline entry ${n} failure${n} investigation${n} handover${n} recovery${n}`;
+  const input = h.inputFor(job, text);
+  await h.run("autonomy_submit", input, producer);
+  await h.run("autonomy_submit", input, producer);
+  h.advance(60001);
+  await h.engine.autonomy.tick();
+  const rows = h.store.list<Delivery>("delivery:");
+  assert.equal(rows.length, n, JSON.stringify(await h.run("autonomy_list")));
+  return rows[n - 1];
+}
+
+for (const stockFloor of [1, 3]) test(
+  `eight missed producer cycles and a restart with sponsored stock floor ${stockFloor}`,
+  async t => {
+    const h = await fixture(t);
+    const start = h.now();
+    const hour = 3600000;
+    await assert.rejects(h.configure({ ...bufferedPolicy, selection }), { status: 402 });
+    await assert.rejects(h.configure({ ...bufferedPolicy, intervalMinutes: 60 }), { status: 402 });
+    await h.configure({ ...bufferedPolicy, stockFloor });
+    let n = 0;
+    const rows = () => h.store.list<Delivery>("delivery:");
+    // Hosted delivery continues through a full day with no external requests.
+    for (let cycle = 0; cycle < 56; cycle++) {
+      h.advance(start + cycle * 3 * hour - h.now());
+      if (cycle === 32) h.restart();
+      const nextDue = Math.max(h.now(), ...rows().map(d => d.dueAt + 12 * hour));
+      if ((cycle < 32 || cycle >= 40) && nextDue + 60000 < start + 168 * hour) {
+        const policy = (await h.run("autonomy_list"))[0];
+        if (policy.stock[0].deficit && policy.windowState === "open")
+          await supplyOne(h, ++n);
+      }
+      for (const d of rows().filter(d => d.status === "scheduled" &&
+        d.dueAt < start + (cycle + 1) * 3 * hour)) {
+        h.advance(Math.max(0, d.dueAt - h.now()));
+        await h.engine.tick();
+        h.advance(30001);
+        await h.engine.tick();
+      }
+      if (cycle === 5 && stockFloor === 3) {
+        assert.equal((await h.request()).status, "stock_adequate");
+        await assert.rejects(h.configure(bufferedPolicy), { code: "SPONSOR_SCOPE" });
+      }
+    }
+    if (stockFloor === 1) {
+      // Same clock and schedule. The unbuffered control misses a slot.
+      assert.ok(rows().some((d, i, all) => i && d.dueAt - all[i - 1].dueAt >= 24 * hour));
+      assert.equal(h.calls.publish, 13);
+      return;
+    }
+    assert.equal(n, 14);
+    assert.equal(new Set(rows().map(d => d.postId)).size, 14);
+    assert.equal(h.calls.publish, 14);
+    assert.equal(new Set(h.published.map(d => d.id)).size, 14);
+    assert.equal(h.modelCalls(), 0);
+    const daily = new Map<number, number>();
+    for (const [i, d] of rows().entries()) {
+      assert.equal(d.status, "published_verified");
+      assert.equal(d.dueAt, start + 60001 + 12 * hour * i);
+      const day = Math.floor(d.dueAt / (24 * hour));
+      daily.set(day, 1 + (daily.get(day) ?? 0));
+    }
+    assert.equal(Math.max(...daily.values()), 2);
+    assert.equal((await h.request()).status, "exhausted");
+    h.advance(start + 168 * hour - h.now());
+    await assert.rejects(h.request(), denied);
+    assert.equal((await h.run("autonomy_list"))[0].windowState, "expired");
+  },
+);
+
+test("a buffered post cannot overtake an unresolved predecessor", async t => {
+  const h = await fixture(t);
+  await h.configure(bufferedPolicy);
+  const first = await supplyOne(h, 1);
+  const second = await supplyOne(h, 2);
+  h.store.put("delivery:" + first.id, { ...first, status: "ambiguous_effect" });
+  h.advance(second.dueAt - h.now());
+  await h.engine.tick();
+  const held = h.store.get<Delivery>("delivery:" + second.id)!;
+  assert.equal(held.reason, "STANDING_PREDECESSOR_UNVERIFIED");
   noPublication(h);
 });

@@ -245,6 +245,11 @@ export class Autonomy {
       "autonomy:" + project.id,
     );
     const sponsor = this.options.sponsor;
+    // A changed policy revision would invalidate queued deliveries and refund
+    // local reservations. Never switch into or out of buffering mid-sponsorship.
+    if (sponsor && previous?.sponsoredStart === sponsor.starts)
+      requireValue(previous.stockFloor === 1 && input.stockFloor === 1,
+        "SPONSOR_SCOPE", "Buffered runs require a fresh sponsorship.", 409);
     const policy: StandingAuthority = {
       ...(sponsor ? {sponsoredStart:sponsor.starts} : {}),
       project: project.id,
@@ -370,7 +375,16 @@ export class Autonomy {
     );
     this.assertCurrent(campaign.project, admission.revision);
   }
-  async freshSource(campaign: Campaign, admission: StandingAdmission) {
+  async freshSource(campaign: Campaign, admission: StandingAdmission, delivery: Delivery) {
+    const policy = this.assertCurrent(campaign.project, admission.revision);
+    if (policy.sponsoredStart !== undefined && policy.stockFloor > 1) {
+      // Never let queued work overtake a blocked or uncertain provider effect.
+      const earlier = this.store.list<Delivery>("delivery:").filter(d =>
+        d.project === policy.project && d.standing?.revision === policy.revision &&
+        d.id !== delivery.id && d.dueAt <= delivery.dueAt);
+      requireValue(earlier.every(d => d.status === "published_verified" && !!d.postId),
+        "STANDING_PREDECESSOR_UNVERIFIED", "An earlier delivery needs reconciliation.", 409);
+    }
     await this.assertAdmission(campaign, admission);
     await this.preparation.assertSourceCurrent(admission.preparation);
     await this.assertAdmission(campaign, admission);
